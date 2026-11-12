@@ -24,6 +24,7 @@ fn sample_args(name: &str) -> Value {
         "client.tab.goto" | crate::app::pinned_tabs::GOTO | crate::app::slots::workspaces::GOTO => {
             json!({"index": 2})
         }
+        "client.column.move" => json!({"direction": "left"}),
         "pane.send_key" => json!({"key": "ctrl+c"}),
         _ => Value::Null,
     }

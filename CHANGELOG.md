@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Scrolling column layout.** A tab can draw its side-by-side splits as columns in a strip that scrolls sideways: **Use scrolling layout** in its menu or Commands, or **Default layout** in Settings → Interface → Tab layout. Widths are saved on this computer; controls resize, cycle, maximize, center, move, consume and expel columns. Workspace slots stay tiled.
 - **Keep built-in Tailscale on after restarts.** On Linux, Settings → Server's built-in Tailscale card has **Keep on after restarts** for this machine's own server. It writes a `zz-tailscale.conf` drop-in for `rex.service` that starts the server with `--tailscale` and a tailnet device name you can change, keeping any drop-in that moves the `rex` binary, and offers to update the drop-in when that command changes. Rex Rune never restarts the server: changes apply at its next restart.
 - **Collapse sessions in the sidebar.** While the sidebar lists tabs, each session row has a disclosure chevron, and its menu has **Collapse session** / **Expand session**. A collapsed session shows its most pressing activity word and tab count instead of its tabs; the session on screen keeps its active tab listed. The state is saved per host and session. Host headers, session rows and tab rows now share one 32 pt height.
 - **Axel program icon.** Panes running [Axel](https://github.com/kitten-lily/axel), and panes whose status report names `app=axel` (Axel's agent hosts and swarm view), show Axel's ⌘ on its sunset gradient in tabs, headers, the sidebar and the switcher instead of Shell. The icon is drawn in the program icon set's tile shape and kept outside the generated catalog (`src/app/program_icons/extra.rs`), so refreshing the set keeps it.
@@ -952,6 +953,7 @@ Changes since the 0.2.0 public release on 2026-11-01. Many of them come from two
 
 - Chrome palettes, switchable live in Settings → Interface → Theme: Midnight (the default, unchanged), Rosé Pine, Rosé Pine Moon and Gruvbox Dark. (@joegoldin, @kitten-lily)
 - Program activity on tabs (OSC 7501: "Needs approval", "Error", "Done" and so on), program icons, and desktop notifications for tabs you aren't looking at.
+- Tabs can use a local horizontally scrolling column layout while preserving server-owned split order and ratios inside each column. Column widths persist; controls resize, maximize, center, reorder, consume and expel panes, with horizontal gesture snapping and focus reveal. (@kitten-lily)
 - Settings in sections (Interface, Terminal, Notifications, Integrations, Remote Hosts, Shortcuts), including adding, editing and removing hosts.
 - A single pane draws edge to edge; tabs and toolbar restyled.
 - Tabs in the sidebar: Settings → Interface → Tab position → Sidebar lists each session's tabs under it while the sidebar is open. (@joegoldin)

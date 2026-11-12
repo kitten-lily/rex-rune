@@ -71,6 +71,10 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   `pause_retries` is `true` on an `ssh://` host that connects only when you press
   Retry, for hardware keys that need a touch, and is omitted otherwise; see
   [Pause automatic retries](hosts.md#pause-automatic-retries);
+- the default tab layout (`tab_layout`: `"tiled"` or `"scrolling"`), when focus
+  centers a scrolling column (`focus_centering`: `"never"`, `"on_overflow"` or
+  `"always"`), tabs with their own layout (`tab_layouts`) and changed column
+  widths (`column_widths`), both by host, session and tab;
 - tab position (`vertical_tabs` and `tabs_by_state`), session list (`sidebar_sessions`:
   `"flat"`, `"auto"`, or absent for By host), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the

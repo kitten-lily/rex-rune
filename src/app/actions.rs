@@ -17,6 +17,9 @@ pub const PREVIOUS_GLOBAL: &str = "client.tab.previous_global";
 pub const HISTORY_BACK: &str = "client.history.back";
 pub const HISTORY_FORWARD: &str = "client.history.forward";
 pub const FOCUS_HISTORY_REVERSE: &str = "client.focus_history.reverse";
+pub const CYCLE_COLUMN: &str = "client.column.cycle_width";
+pub const MAXIMIZE_COLUMN: &str = "client.column.maximize";
+pub const MOVE_COLUMN: &str = "client.column.move";
 pub const DOWNLOAD: &str = "pane.download";
 pub const FULL_SCREEN: &str = "client.full_screen.toggle";
 pub const UNDO_CLOSE: &str = "client.undo_close";
@@ -93,6 +96,9 @@ enum Handler {
     Download,
     InsertPath,
     GoToDirectory,
+    CycleColumn,
+    MaximizeColumn,
+    MoveColumn,
     SelectAll,
     CopyPaneId,
     ClearTerminal,
@@ -203,6 +209,9 @@ specs! {
     DOWNLOAD => Download,
     super::directory::ACTION => InsertPath,
     super::directory::GO => GoToDirectory,
+    CYCLE_COLUMN => CycleColumn,
+    MAXIMIZE_COLUMN => MaximizeColumn,
+    MOVE_COLUMN => MoveColumn,
     "pane.select_all" => SelectAll,
     "pane.copy_id" => CopyPaneId,
     "pane.clear" => ClearTerminal,
@@ -393,6 +402,9 @@ impl Spec {
                 Remote::Never("Only the person at this computer can step through focus history.")
             }
             Reconnect => Remote::Never("Only the person at this computer can reconnect terminals."),
+            CycleColumn | MaximizeColumn | MoveColumn => Remote::Never(
+                "Only the person at this computer can change this client's scrolling columns.",
+            ),
             SelectAll => {
                 Remote::Never("Only the person at this computer can select terminal text.")
             }
@@ -613,6 +625,9 @@ impl Spec {
             Handler::Download => "Download file",
             Handler::InsertPath => "Insert path",
             Handler::GoToDirectory => "Go to directory",
+            Handler::CycleColumn => "Cycle column width",
+            Handler::MaximizeColumn => "Maximize or restore column",
+            Handler::MoveColumn => "Move column",
             Handler::SelectAll => "Select all",
             Handler::CopyPaneId => "Copy pane ID",
             Handler::ClearTerminal => "Clear terminal",
@@ -720,6 +735,9 @@ impl Spec {
             | Handler::InsertPath
             | Handler::GoToDirectory
             | Handler::Reconnect
+            | Handler::CycleColumn
+            | Handler::MaximizeColumn
+            | Handler::MoveColumn
             | Handler::CopyPaneId
             | Handler::ClearTerminal
             | Handler::ResetTerminal
@@ -811,6 +829,10 @@ impl Spec {
             }
             Handler::SendKey => ("key", json!({"type":"string"})),
             Handler::OpenUrl => ("url", json!({"type":"string"})),
+            Handler::MoveColumn => (
+                "direction",
+                json!({"type":"string","enum":["left","right"]}),
+            ),
             Handler::MoveTab => (
                 "direction",
                 json!({"type":"string","enum":["left","right","backward","forward"]}),
@@ -840,6 +862,7 @@ impl Spec {
                         | Handler::GotoPinned
                         | Handler::WorkspaceGoto
                         | Handler::SendKey
+                        | Handler::MoveColumn
                         | Handler::MoveTab
                 );
         };
@@ -872,6 +895,9 @@ impl Spec {
             }
             Handler::Split => object.len() == 1 && split_way(args).is_some(),
             Handler::OpenUrl => object.len() == 1 && args["url"].is_string(),
+            Handler::MoveColumn => {
+                object.len() == 1 && matches!(args["direction"].as_str(), Some("left" | "right"))
+            }
             Handler::FocusPane => {
                 object.len() == 1
                     && matches!(
@@ -1220,6 +1246,12 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
                 }
             }
         }
+        Handler::CycleColumn => s.perform(Intent::CycleColumnWidth, tx),
+        Handler::MaximizeColumn => s.perform(Intent::MaximizeColumn, tx),
+        Handler::MoveColumn => s.perform(
+            Intent::MoveColumn(if args["direction"] == "left" { -1 } else { 1 }),
+            tx,
+        ),
     }
     true
 }

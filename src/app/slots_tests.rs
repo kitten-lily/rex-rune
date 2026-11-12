@@ -4102,3 +4102,25 @@ fn a_slot_rails_arrows_never_decide_whether_they_are_needed() {
         "the widths crossed where the tabs stop fitting"
     );
 }
+
+#[test]
+fn a_scrolling_tab_is_tiled_in_a_workspace_slot() {
+    let (mut rt, _rx) = fixture();
+    rt.update(|s, tx| {
+        s.settings.tab_layout = rex_rune::settings::TabLayout::Scrolling;
+        assert!(s.strip_on_screen(), "a tab that fills the window scrolls");
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        s.focus_slot(SlotId(0), tx);
+    });
+    frames(&mut rt);
+    let s = &rt.state;
+    assert!(s.slots.in_workspace());
+    let window = s.model().window().expect("a tab");
+    assert_eq!(
+        s.tab_layout(window.window_id.as_deref().unwrap()),
+        rex_rune::settings::TabLayout::Scrolling
+    );
+    assert!(!s.strip_on_screen());
+    assert!(s.arrange(window, None).2.is_empty(), "no column boundaries");
+    assert_eq!(s.column_of(s.active, s.model().focused().unwrap()), None);
+}

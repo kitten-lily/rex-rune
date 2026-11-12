@@ -135,6 +135,28 @@ pub enum PaneHeader {
     Auto,
 }
 
+/// How a tab arranges its panes: tiled to the window, or as columns that scroll sideways.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabLayout {
+    #[default]
+    Tiled,
+    Scrolling,
+}
+
+/// When focus movement centers a column in a scrolling tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusCentering {
+    #[default]
+    Never,
+    OnOverflow,
+    Always,
+}
+
+/// Client-local column widths, keyed by host endpoint, session, window and column.
+pub type ColumnWidths = HashMap<String, HashMap<String, HashMap<String, HashMap<String, f64>>>>;
+
 /// What program activity shows in tabs and which changes become desktop notifications.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -529,6 +551,15 @@ pub struct Settings {
     /// Wait 10 s after a cancelled script prompt before another may auto-open.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub prompt_cancel_cooldown: bool,
+    /// The layout of tabs without their own choice.
+    pub tab_layout: TabLayout,
+    pub focus_centering: FocusCentering,
+    /// Tabs given their own layout, by host endpoint, session ID and Rex window ID.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub tab_layouts: HashMap<String, HashMap<String, HashMap<String, TabLayout>>>,
+    /// Widths changed from the half-window default, by host, session, window and column ID.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub column_widths: ColumnWidths,
     /// Tabs muted from their menu, until unmuted or closed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub muted_tabs: Vec<MutedTab>,
@@ -691,6 +722,10 @@ impl Default for Settings {
             terminal_theme_declared: false,
             generated_titles: false,
             prompt_cancel_cooldown: true,
+            tab_layout: TabLayout::default(),
+            focus_centering: FocusCentering::default(),
+            tab_layouts: HashMap::new(),
+            column_widths: HashMap::new(),
             muted_tabs: Vec::new(),
             pinned_tabs: Vec::new(),
             collapsed_sessions: Vec::new(),
@@ -937,6 +972,18 @@ impl Settings {
             &endpoints,
         );
         settings.ui_scale = normalize_ui_scale(settings.ui_scale);
+        for sessions in settings.column_widths.values_mut() {
+            for windows in sessions.values_mut() {
+                for columns in windows.values_mut() {
+                    for width in columns.values_mut() {
+                        *width = width.clamp(
+                            crate::layout::MIN_COLUMN_WIDTH,
+                            crate::layout::MAX_COLUMN_WIDTH,
+                        );
+                    }
+                }
+            }
+        }
         // Import before the first save loses nivox's unknown keybindings field.
         let imported = shortcuts::import_nivox(&value, &shortcuts::Shortcuts::path(path));
         settings.shortcut_file = shortcuts::Shortcuts::load(path);
@@ -1755,15 +1802,67 @@ mod tests {
         );
         assert_eq!(old.notice_position, NoticePosition::TopRight);
         assert_eq!(old.notifications, NotificationsConfig::default());
+        assert_eq!(old.tab_layout, TabLayout::Tiled);
+        assert_eq!(old.focus_centering, FocusCentering::Never);
+        assert!(old.tab_layouts.is_empty());
+        assert!(old.column_widths.is_empty());
         let partial: Settings =
             serde_json::from_str(r#"{"notifications":{"done":false}}"#).unwrap();
         assert!(!partial.notifications.done && partial.notifications.blocked);
         let mut s = old;
         s.notice_position = NoticePosition::BottomRight;
+        s.tab_layout = TabLayout::Scrolling;
+        s.focus_centering = FocusCentering::OnOverflow;
+        s.tab_layouts
+            .entry("unix:///run/rex.sock".into())
+            .or_default()
+            .entry("session:a".into())
+            .or_default()
+            .insert("window:a".into(), TabLayout::Tiled);
+        s.column_widths
+            .entry("unix:///run/rex.sock".into())
+            .or_default()
+            .entry("session:a".into())
+            .or_default()
+            .entry("window:a".into())
+            .or_default()
+            .insert("split:a".into(), 2. / 3.);
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["notice_position"], "bottom_right");
+        assert_eq!(json["tab_layout"], "scrolling");
+        assert_eq!(json["focus_centering"], "on_overflow");
         let back: Settings = serde_json::from_value(json).unwrap();
         assert_eq!(back.notice_position, NoticePosition::BottomRight);
+        assert_eq!(back.focus_centering, FocusCentering::OnOverflow);
+        assert_eq!(
+            back.tab_layouts["unix:///run/rex.sock"]["session:a"]["window:a"],
+            TabLayout::Tiled
+        );
+        assert_eq!(
+            back.column_widths["unix:///run/rex.sock"]["session:a"]["window:a"]["split:a"],
+            2. / 3.
+        );
+    }
+
+    #[test]
+    fn loaded_column_widths_are_held_to_supported_bounds() {
+        let path = std::env::temp_dir().join(format!(
+            "rex-linux-settings-columns-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+                "hosts":[{"label":"a","endpoint":"unix:///run/rex.sock"}],
+                "column_widths":{"unix:///run/rex.sock":{"s":{"w":{"narrow":0.01,"wide":4.0}}}}
+            }"#,
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let widths = &settings.column_widths["unix:///run/rex.sock"]["s"]["w"];
+        assert_eq!(widths["narrow"], crate::layout::MIN_COLUMN_WIDTH);
+        assert_eq!(widths["wide"], crate::layout::MAX_COLUMN_WIDTH);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

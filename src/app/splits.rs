@@ -70,7 +70,9 @@ impl SplitWay {
 }
 
 impl Workspace {
-    /// The `session.new_split` payload that puts `layout` beside `block` of `host`.
+    /// The `session.new_split` payload that puts `layout` beside `block` of `host`. In a
+    /// scrolling tab a side-by-side split makes a new column: its anchor is the whole column
+    /// holding `block`.
     pub(super) fn split_payload(
         &self,
         host: usize,
@@ -83,7 +85,11 @@ impl Workspace {
             .get(&(self.hosts[host].id, block.to_owned()))
             .map_or([0.; 2], |term| [term.rect[2], term.rect[3]]);
         let (direction, side) = way.place(size);
-        json!({"anchor_id":block,"direction":direction,"side":side,"layout":layout,"focus":true})
+        let column = (direction == "horizontal")
+            .then(|| self.column_of(host, block))
+            .flatten();
+        let anchor = column.as_deref().unwrap_or(block);
+        json!({"anchor_id":anchor,"direction":direction,"side":side,"layout":layout,"focus":true})
     }
 
     /// Move focus to the next (`forward`) or previous pane of the tab on screen, going round

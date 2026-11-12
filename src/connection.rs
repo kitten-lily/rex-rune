@@ -1682,6 +1682,12 @@ pub enum HostCommand {
         payload: Value,
         cwd_from: String,
     },
+    /// A mutating request whose caller needs to discard optimistic local state on failure.
+    RequestTracked {
+        method: String,
+        payload: Value,
+        reply: flume::Sender<std::result::Result<(), String>>,
+    },
     Terminal {
         session: String,
         block: String,
@@ -5147,6 +5153,9 @@ async fn run_host(
                 HostCommand::Ticket { reply, .. } => {
                     let _ = reply.send(Err("Host is reconnecting".into()));
                 }
+                HostCommand::RequestTracked { reply, .. } => {
+                    let _ = reply.send(Err("Host is reconnecting".into()));
+                }
                 HostCommand::Terminal { session, block, command } => {
                     if !dispatch_disconnected_terminal(&mut workers, &session, &block, command, in_backoff)
                         && in_backoff
@@ -6649,6 +6658,30 @@ async fn handle_command(
             let reply = request(control, &method, payload).await?;
             after_request(control, shared, workers, state, sweep, Some(&session)).await?;
             choose_requested_tab(shared, &session, &chosen, &reply, None);
+        }
+        HostCommand::RequestTracked {
+            method,
+            payload,
+            reply,
+        } => {
+            let session_id = payload["session_id"].as_str().map(str::to_owned);
+            let result = request(control, &method, payload).await;
+            let _ = reply.send(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}")),
+            );
+            result?;
+            after_request(
+                control,
+                shared,
+                workers,
+                state,
+                sweep,
+                session_id.as_deref(),
+            )
+            .await?;
         }
         HostCommand::Ticket {
             session,

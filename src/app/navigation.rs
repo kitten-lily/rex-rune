@@ -416,6 +416,7 @@ impl Workspace {
         }
         self.drag = None;
         self.layer_drag = None;
+        self.column_drag = None;
         self.settings.hosts[host].collapsed = false;
         if !self.slots.in_workspace() {
             self.update_visibility();

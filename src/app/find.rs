@@ -180,11 +180,12 @@ fn lowered_in(
             Placement::Slot => false,
             Placement::Row => {
                 use rex_rune::{layers, layout};
-                let Some(pane) = layout::placements(window, None)
-                    .0
-                    .into_iter()
-                    .find(|p| p.block == block)
-                else {
+                let panes = if cx.id.is_none() {
+                    s.arrange(window, None).0
+                } else {
+                    layout::placements(window, None).0
+                };
+                let Some(pane) = panes.into_iter().find(|p| p.block == block) else {
                     return false;
                 };
                 let bleed = pane_header::placement_full_bleed(s, window, &pane);

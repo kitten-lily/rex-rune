@@ -3,6 +3,8 @@
 //! in the gutters, and empty states. A tab with a single pane draws it edge to edge instead.
 //! Compact density removes card decorations and gaps from tiled panes. Where a header is,
 //! and whether it is a row or floats over the terminal, is `pane_header`'s to say.
+//! A scrolling tab that fills the window slides its columns sideways under the wheel, and to
+//! bring the focused pane into view; in a workspace slot every tab is tiled.
 //! Cards, grids and split handles share one layout, including during sidebar changes.
 use super::{
     activity::{PaneProgram, pane_activity, progress_bar, tab_progress, tab_word},
@@ -27,7 +29,10 @@ use rex_rune::{
     terminal::selection::Phase as SelectionPhase,
 };
 use rexrs::api::session::{LayerBlock, Window};
-use rune::{Cursor, El, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row, text};
+use rune::{
+    Cursor, El, GesturePhase, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row,
+    text,
+};
 use std::borrow::Cow;
 
 /// The area cards are laid out in, in the pane area's own points.
@@ -51,10 +56,18 @@ fn inner_in(s: &Workspace, area: [f32; 4]) -> [f32; 4] {
 /// A placement's card rect: its share of the inner area, inset by half a gutter wherever it
 /// meets another card.
 pub fn card_rect(s: &Workspace, rect: [f64; 4]) -> [f32; 4] {
-    card_rect_in(s, s.area, rect)
+    let [x, y, w, h] = rect;
+    let inner = [x > 1e-6, y > 1e-6, x + w < 1. - 1e-6, y + h < 1. - 1e-6];
+    card_rect_in(s, s.area, rect, inner)
 }
 
-fn card_rect_in(s: &Workspace, area: [f32; 4], rect: [f64; 4]) -> [f32; 4] {
+/// `inner` is the sides where the card meets another one, as [`layout::Placement`] has them.
+fn card_rect_in(
+    s: &Workspace,
+    area: [f32; 4],
+    rect: [f64; 4],
+    [l, t, r, b]: [bool; 4],
+) -> [f32; 4] {
     let [ix, iy, iw, ih] = inner_in(s, area);
     let [x, y, w, h] = rect;
     let half = if s.settings.pane_density == PaneDensity::Compact {
@@ -62,8 +75,6 @@ fn card_rect_in(s: &Workspace, area: [f32; 4], rect: [f64; 4]) -> [f32; 4] {
     } else {
         GUTTER / 2.
     };
-    let (l, t) = (x > 1e-6, y > 1e-6);
-    let (r, b) = (x + w < 1. - 1e-6, y + h < 1. - 1e-6);
     let mut c = [
         ix + x as f32 * iw,
         iy + y as f32 * ih,
@@ -110,7 +121,7 @@ pub(super) fn placement_rect(
             h as f32 * area[3],
         ]
     } else {
-        card_rect_in(s, area, placement.rect)
+        card_rect_in(s, area, placement.rect, placement.inner)
     }
 }
 
@@ -1037,6 +1048,18 @@ fn pane_card(
                     s.pane_menu(menu_block.clone(), Some((w.x, w.y)));
                 })
                 .on_wheel(move |s: &mut Workspace, e: WheelEvent, tx| {
+                    // Sideways scrolling and only the end of the precise gesture that panned
+                    // the strip belong to the pane area, so it can pan and snap that strip.
+                    if s.strip_on_screen() {
+                        let horizontal = e.dx.abs() > e.dy.abs();
+                        let ended = e.precise && e.phase == GesturePhase::Ended;
+                        if e.precise && !ended && !horizontal {
+                            s.strip_gesture = false;
+                        }
+                        if horizontal || (ended && s.strip_gesture) {
+                            return false;
+                        }
+                    }
                     let scale = if e.precise { s.ui_scale() } else { 1. };
                     let cell = s.metrics().cell;
                     let multiplier = s.settings.terminal.scroll_multiplier();
@@ -2138,9 +2161,43 @@ fn slot_area(
         .as_ref()
         .filter(|_| cx.focused)
         .map(|d| (d.divider.key(), d.ratio));
-    let (panes, dividers) =
-        layout::placements(current, preview.as_ref().map(|(k, r)| (k.as_str(), *r)));
+    let preview = preview.as_ref().map(|(k, r)| (k.as_str(), *r));
+    let (panes, dividers, column_edges) = if cx.id.is_none() {
+        s.arrange(current, preview)
+    } else {
+        let (panes, dividers) = layout::placements(current, preview);
+        (panes, dividers, Vec::new())
+    };
     let bleed = full_bleed(s, current);
+    if cx.id.is_none() && s.strip_on_screen() {
+        // Columns off either side are cut at the area's edges. Over a pane only sideways
+        // scrolling arrives here; over gutters and headers the plain wheel pans as well.
+        area = area
+            .clip_rounded(0.)
+            .on_wheel(|s: &mut Workspace, e: WheelEvent, tx: &mut Tx| {
+                let ended = e.precise && e.phase == GesturePhase::Ended;
+                let horizontal = e.dx.abs() >= e.dy.abs() && (e.dx != 0. || e.dy != 0.);
+                if e.precise && !ended && horizontal {
+                    s.strip_gesture = true;
+                }
+                let strip_gesture = ended && std::mem::take(&mut s.strip_gesture);
+                if ended && !strip_gesture {
+                    return false;
+                }
+                let delta = if horizontal { e.dx } else { e.dy };
+                let scale = if e.precise { s.ui_scale() } else { 1. };
+                let width = inner(s)[2] * scale;
+                let moved = width > 0. && s.scroll_strip(-f64::from(delta / width));
+                let snapped = strip_gesture && s.snap_strip();
+                if !moved && !snapped && !ended {
+                    return false;
+                }
+                if !ended {
+                    tx.instant();
+                }
+                true
+            });
+    }
     // Whether inactive panes fade here, from the placements just made: once for the slot.
     let fading = pane_focus::fading(s, panes.len());
     if cx.focused && cx.id.is_none() {
@@ -2390,6 +2447,45 @@ fn slot_area(
         )
     };
 
+    let [ix, iy, iw, ih] = inner_in(s, cx.area);
+    let emit_edge = |edge: &layout::ColumnEdge<'_>| {
+        let before = edge.before.to_owned();
+        let after = edge.after.to_owned();
+        let dragging = s
+            .column_drag
+            .as_ref()
+            .is_some_and(|drag| drag.before == before && drag.after == after);
+        let key = format!("column-divider:{before}:{after}");
+        let drag_before = before.clone();
+        let drag_after = after.clone();
+        divider_handle(
+            el().key(key)
+                .absolute(ix + edge.x as f32 * iw - 5., iy)
+                .w(10.)
+                .h(ih),
+            true,
+            dragging,
+            s.settings.pane_density == PaneDensity::Compact,
+        )
+        .on_drag(move |s: &mut Workspace, g, tx| {
+            let same = s
+                .column_drag
+                .as_ref()
+                .is_some_and(|drag| drag.before == drag_before && drag.after == drag_after);
+            if g.phase == Phase::Down || !same {
+                s.begin_column_drag(drag_before.clone(), drag_after.clone());
+            }
+            let width = inner(s)[2] * s.ui_scale();
+            if width > 0. {
+                s.update_column_drag(f64::from(g.dx / width));
+            }
+            tx.instant();
+            if g.phase == Phase::Up {
+                s.finish_column_drag(g.cancelled());
+            }
+        })
+    };
+
     let mut add = |area: El, child: El, floating: bool| {
         if cx.id.is_some() && floating {
             front.push(child);
@@ -2429,6 +2525,11 @@ fn slot_area(
                     emit_divider(divider, &controls),
                     layers::floating(layer),
                 );
+            }
+            if layer.kind == "tiled" {
+                for edge in &column_edges {
+                    area = add(area, emit_edge(edge), false);
+                }
             }
             for ring in rings {
                 area = add(area, ring, layers::floating(layer));

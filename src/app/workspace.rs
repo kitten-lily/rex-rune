@@ -17,11 +17,14 @@ use rex_rune::{
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
     },
-    layout::{Divider, shell_layout},
+    layout::{
+        COLUMN_WIDTH_PRESETS, ColumnEdge, DEFAULT_COLUMN_WIDTH, Divider, MAX_COLUMN_WIDTH,
+        MIN_COLUMN_WIDTH, Placement, Strip, shell_layout,
+    },
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, HostFilter, NoticePosition, SessionList, Settings, TabPosition, TerminalThemeChoice,
-        endpoint_label,
+        FocusCentering, Host, HostFilter, NoticePosition, SessionList, Settings, TabLayout,
+        TabPosition, TerminalThemeChoice, endpoint_label,
         interface::CloseConfirm,
         local_host_label,
         terminal::{
@@ -32,7 +35,7 @@ use rex_rune::{
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
 };
-use rexrs::api::terminal::SetTheme;
+use rexrs::api::{session::Window, terminal::SetTheme};
 use rune::{AppHandle, TextEdit, Tx};
 use serde_json::{Value, json};
 use std::{
@@ -112,6 +115,58 @@ pub struct DividerDrag {
     pub ratio: f64,
 }
 
+/// A boundary drag in a scrolling tab: it resizes only the column before the boundary; the
+/// columns after it keep their widths and move with it.
+pub struct ColumnDrag {
+    pub host: usize,
+    pub session: String,
+    pub window: String,
+    pub before: String,
+    pub after: String,
+    pub start: f64,
+    pub width: f64,
+}
+
+struct ActiveColumn {
+    session: String,
+    window: String,
+    block: String,
+    column: String,
+    width: f64,
+    resizable: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ColumnActions {
+    pub move_left: bool,
+    pub move_right: bool,
+    pub consume_left: bool,
+    pub consume_right: bool,
+    pub expel: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ColumnChangeKind {
+    Consume,
+    Expel,
+}
+
+struct PendingColumnChange {
+    host: HostId,
+    session: String,
+    window: String,
+    moved: String,
+    anchor: String,
+    survivor: Option<String>,
+    source: String,
+    target: Option<String>,
+    source_width: f64,
+    target_width: Option<f64>,
+    kind: ColumnChangeKind,
+    outcome: Option<flume::Receiver<std::result::Result<(), String>>>,
+    confirmed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeTone {
     Info,
@@ -179,6 +234,10 @@ pub struct Workspace {
     pub copy_mode: Option<super::copy_mode::Session>,
     /// Keys whose press went to a terminal, with what that press sent.
     pub forwarded: HashMap<super::bindings::Identity, super::input::Forwarded>,
+    /// Whether the current precise horizontal wheel gesture panned a scrolling strip.
+    pub strip_gesture: bool,
+    pub column_drag: Option<ColumnDrag>,
+    pending_column_change: Option<PendingColumnChange>,
     pub bindings: super::bindings::State,
     /// The client's own keymap without any server: the fallback while a host has none.
     pub local_keymap: rex_rune::keymap::Resolved,
@@ -376,6 +435,8 @@ pub struct Workspace {
     pub themes: Vec<ThemeInfo>,
     /// Imported terminal swatches use the same derivation as Ghostty chrome themes.
     pub theme_swatches: HashMap<String, [u32; 2]>,
+    /// Each scrolling tab's place along its strip, by host and Rex window ID.
+    pub strips: HashMap<HostId, HashMap<String, StripView>>,
     pub updates: super::updates::Updates,
     pub restart: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     /// What this launch's downloads have told the person, and what finished rows may offer.
@@ -386,6 +447,15 @@ pub struct Workspace {
     pub links: super::session_link::Links,
     /// The setup view a first launch shows instead of a connection failure; see `first_run.rs`.
     pub first_run: super::first_run::FirstRun,
+}
+
+/// A scrolling tab's place along its strip, and the pane it last brought into view.
+#[derive(Default)]
+pub struct StripView {
+    offset: f64,
+    revealed: Option<String>,
+    revealed_span: Option<[f64; 2]>,
+    restore_widths: HashMap<String, f64>,
 }
 
 /// Each horizontal strip owns its measurements and scroll position. Compare
@@ -593,6 +663,9 @@ impl Workspace {
             rearrange: Default::default(),
             copy_mode: None,
             forwarded: HashMap::new(),
+            strip_gesture: false,
+            column_drag: None,
+            pending_column_change: None,
             bindings: Default::default(),
             local_keymap,
             keymap_generation: 0,
@@ -707,6 +780,7 @@ impl Workspace {
             theme_dirs,
             themes: Vec::new(),
             theme_swatches: HashMap::new(),
+            strips: HashMap::new(),
             updates: Default::default(),
             restart: Default::default(),
             downloads: Default::default(),
@@ -904,6 +978,14 @@ impl Workspace {
         self.forget_host_prompts(id);
         self.forget_host_clipboard_read(id);
         self.sync_presence();
+        self.strips.remove(&id);
+        if self
+            .pending_column_change
+            .as_ref()
+            .is_some_and(|pending| pending.host == id)
+        {
+            self.pending_column_change = None;
+        }
     }
 
     /// Stop connecting to saved host `index` and drop it from the workspace. Its server, its
@@ -944,6 +1026,7 @@ impl Workspace {
         drop(self.take_panel());
         self.drag = None;
         self.layer_drag = None;
+        self.column_drag = None;
         if self.active == index {
             self.active = 0;
         } else if self.active > index {
@@ -1020,6 +1103,7 @@ impl Workspace {
                 self.clear_focus_history_walk();
                 self.drag = None;
                 self.layer_drag = None;
+                self.column_drag = None;
             }
             self.update_visibility();
         }
@@ -1382,6 +1466,8 @@ impl Workspace {
         }
         self.claims_refused(id, claim_failures);
         self.hosts[index].model = model;
+        let columns_changed =
+            self.apply_pending_column_change(index) | self.reconcile_column_state(index);
         self.publish_tailnet_relay();
         // Any host's keymap can change the map in effect on screen: this computer's is
         // layered over the others'.
@@ -1551,9 +1637,17 @@ impl Workspace {
         if index == self.active && old_session != self.hosts[index].model.selected {
             self.drag = None;
             self.layer_drag = None;
+            self.column_drag = None;
+            self.pending_column_change = None;
+        }
+        if columns_changed {
+            self.save();
         }
         if changed_session && self.hosts[index].model.selected.is_some() {
             self.save_state();
+        }
+        if index == self.active {
+            self.reveal_focus();
         }
         self.claim_visible();
         let cell = self.metrics().cell;
@@ -1571,6 +1665,172 @@ impl Workspace {
         }
         self.sync_prefetch();
         self.update_title(tx);
+    }
+
+    /// Carry local widths across a server-confirmed consume or expel operation.
+    pub(crate) fn apply_pending_column_change(&mut self, host: usize) -> bool {
+        let Some(mut pending) = self.pending_column_change.take() else {
+            return false;
+        };
+        if pending.host != self.hosts[host].id {
+            self.pending_column_change = Some(pending);
+            return false;
+        }
+        if !pending.confirmed {
+            match pending
+                .outcome
+                .as_ref()
+                .expect("column change outcome")
+                .try_recv()
+            {
+                Ok(Ok(())) => pending.confirmed = true,
+                Ok(Err(_)) | Err(flume::TryRecvError::Disconnected) => return false,
+                Err(flume::TryRecvError::Empty) => {
+                    self.pending_column_change = Some(pending);
+                    return false;
+                }
+            }
+        }
+        let found = self.hosts[host]
+            .model
+            .views
+            .get(&pending.session)
+            .and_then(|view| {
+                view.windows
+                    .iter()
+                    .find(|window| window.window_id.as_deref() == Some(&pending.window))
+            })
+            .and_then(|window| {
+                let strip = Strip::new(window, DEFAULT_COLUMN_WIDTH);
+                let moved = strip.column(&pending.moved)?.0.to_owned();
+                let anchor = strip.column(&pending.anchor)?.0.to_owned();
+                let survivor = pending
+                    .survivor
+                    .as_deref()
+                    .and_then(|block| strip.column(block))
+                    .map(|(column, _)| column.to_owned());
+                Some((moved, anchor, survivor))
+            });
+        let Some((moved, anchor, survivor)) = found else {
+            self.pending_column_change = Some(pending);
+            return false;
+        };
+        let complete = match pending.kind {
+            ColumnChangeKind::Consume => moved == anchor,
+            ColumnChangeKind::Expel => moved != anchor,
+        };
+        if !complete {
+            self.pending_column_change = Some(pending);
+            return false;
+        }
+
+        let endpoint = self.settings.hosts[host].endpoint.clone();
+        let widths = self
+            .settings
+            .column_widths
+            .entry(endpoint)
+            .or_default()
+            .entry(pending.session)
+            .or_default()
+            .entry(pending.window)
+            .or_default();
+        widths.remove(&pending.source);
+        if let Some(target) = &pending.target {
+            widths.remove(target);
+        }
+        match pending.kind {
+            ColumnChangeKind::Consume => {
+                widths.insert(moved, pending.target_width.unwrap_or(DEFAULT_COLUMN_WIDTH));
+                if let Some(survivor) = survivor {
+                    widths.insert(survivor, pending.source_width);
+                }
+            }
+            ColumnChangeKind::Expel => {
+                widths.insert(moved, pending.source_width);
+                widths.insert(anchor, pending.source_width);
+            }
+        }
+        true
+    }
+
+    /// Drop local widths and ephemeral state whose server-owned columns no longer exist.
+    pub(crate) fn reconcile_column_state(&mut self, host: usize) -> bool {
+        let endpoint = self.settings.hosts[host].endpoint.clone();
+        let host_id = self.hosts[host].id;
+        let model = &self.hosts[host].model;
+        if !model.connected {
+            return false;
+        }
+        let sessions: HashSet<String> = model
+            .sessions
+            .iter()
+            .map(|session| session.session_id.clone())
+            .collect();
+        let mut known: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
+        let mut known_windows: HashMap<String, HashSet<String>> = HashMap::new();
+        for (session, view) in &model.views {
+            let windows = known.entry(session.clone()).or_default();
+            for window in &view.windows {
+                let Some(window_id) = window.window_id.as_ref() else {
+                    continue;
+                };
+                let columns: HashSet<String> = Strip::new(window, DEFAULT_COLUMN_WIDTH)
+                    .column_ids()
+                    .map(str::to_owned)
+                    .collect();
+                if model.selected.as_deref() == Some(session) {
+                    known_windows.insert(window_id.clone(), columns.clone());
+                }
+                windows.insert(window_id.clone(), columns);
+            }
+        }
+
+        let mut changed = false;
+        if let Some(widths) = self.settings.column_widths.get_mut(&endpoint) {
+            let before = widths.len();
+            widths.retain(|session, windows| {
+                if !sessions.contains(session) {
+                    return false;
+                }
+                if let Some(known) = known.get(session) {
+                    let before = windows.len();
+                    windows.retain(|window, columns| {
+                        let Some(valid) = known.get(window) else {
+                            return false;
+                        };
+                        let before = columns.len();
+                        columns.retain(|column, _| valid.contains(column));
+                        changed |= before != columns.len();
+                        !columns.is_empty()
+                    });
+                    changed |= before != windows.len();
+                }
+                !windows.is_empty()
+            });
+            changed |= before != widths.len();
+        }
+        if self
+            .settings
+            .column_widths
+            .get(&endpoint)
+            .is_some_and(HashMap::is_empty)
+        {
+            self.settings.column_widths.remove(&endpoint);
+        }
+
+        if let Some(views) = self.strips.get_mut(&host_id) {
+            let before = views.len();
+            views.retain(|window, view| {
+                let Some(valid) = known_windows.get(window) else {
+                    return false;
+                };
+                view.restore_widths
+                    .retain(|column, _| valid.contains(column));
+                true
+            });
+            changed |= before != views.len();
+        }
+        changed
     }
 
     /// Blocks a claim left unclaimed: each may be asked for once more while it stays on
@@ -2103,6 +2363,649 @@ impl Workspace {
         }
         self.reconcile_copy_mode_wake(key);
         self.place_find(key);
+    }
+
+    fn tab_layout_for(&self, host: usize, session: &str, window: &str) -> TabLayout {
+        let endpoint = &self.settings.hosts[host].endpoint;
+        self.settings
+            .tab_layouts
+            .get(endpoint)
+            .and_then(|sessions| sessions.get(session))
+            .and_then(|windows| windows.get(window))
+            .copied()
+            .unwrap_or(self.settings.tab_layout)
+    }
+
+    /// The layout of a tab on any host and session: its own choice, else the default.
+    pub fn tab_layout_of(&self, target: &WindowTarget) -> TabLayout {
+        self.tab_layout_for(target.host, &target.session, &target.window)
+    }
+
+    /// `window` in the active host's selected session.
+    #[cfg(test)]
+    pub fn window_target(&self, window: String) -> Option<WindowTarget> {
+        Some(WindowTarget {
+            host: self.active,
+            session: self.model().selected.clone()?,
+            window,
+        })
+    }
+
+    /// The layout of `window` in the active host and session: its own choice, else the default.
+    pub fn tab_layout(&self, window: &str) -> TabLayout {
+        self.model()
+            .selected
+            .as_deref()
+            .map_or(self.settings.tab_layout, |session| {
+                self.tab_layout_for(self.active, session, window)
+            })
+    }
+
+    /// Whether tab `window` of the active host's `session` is drawn as a strip. Workspace
+    /// slots tile every tab, whatever its own layout.
+    fn strip_scrolls(&self, session: &str, window: &str) -> bool {
+        !self.slots.in_workspace()
+            && self.tab_layout_for(self.active, session, window) == TabLayout::Scrolling
+    }
+
+    /// Whether the tab on screen is drawn as a strip.
+    pub(super) fn strip_on_screen(&self) -> bool {
+        let model = self.model();
+        model
+            .selected
+            .as_deref()
+            .zip(model.window().and_then(|w| w.window_id.as_deref()))
+            .is_some_and(|(session, window)| self.strip_scrolls(session, window))
+    }
+
+    /// The column holding `block` in a scrolling tab of `host`: the block or split the server
+    /// takes as the anchor for a new column beside it.
+    pub(super) fn column_of(&self, host: usize, block: &str) -> Option<String> {
+        if self.slots.in_workspace() {
+            return None;
+        }
+        self.hosts[host]
+            .model
+            .views
+            .iter()
+            .flat_map(|(session, view)| view.windows.iter().map(move |window| (session, window)))
+            .filter(|(session, window)| {
+                window.window_id.as_deref().is_some_and(|id| {
+                    self.tab_layout_for(host, session, id) == TabLayout::Scrolling
+                })
+            })
+            .find_map(|(session, window)| {
+                self.strip_for(host, session, window)
+                    .column_anchor(block)
+                    .map(str::to_owned)
+            })
+    }
+
+    fn column_width_for(&self, host: usize, session: &str, window: &str, column: &str) -> f64 {
+        self.settings
+            .column_widths
+            .get(&self.settings.hosts[host].endpoint)
+            .and_then(|sessions| sessions.get(session))
+            .and_then(|windows| windows.get(window))
+            .and_then(|columns| columns.get(column))
+            .copied()
+            .unwrap_or(DEFAULT_COLUMN_WIDTH)
+    }
+
+    fn strip_for<'a>(&self, host: usize, session: &str, window: &'a Window) -> Strip<'a> {
+        let window_id = window.window_id.as_deref().unwrap_or_default();
+        let preview = self
+            .column_drag
+            .as_ref()
+            .filter(|d| d.host == host && d.session == session && d.window == window_id);
+        Strip::with_widths(window, |column| {
+            preview
+                .filter(|drag| column == drag.before)
+                .map(|drag| drag.width)
+                .unwrap_or_else(|| self.column_width_for(host, session, window_id, column))
+        })
+    }
+
+    /// `window`'s panes, server dividers and local column boundaries in window units.
+    pub fn arrange<'a>(
+        &self,
+        window: &'a Window,
+        drag: Option<(&str, f64)>,
+    ) -> (Vec<Placement>, Vec<Divider>, Vec<ColumnEdge<'a>>) {
+        let Some(session) = self.model().selected.as_deref() else {
+            let (panes, dividers) = rex_rune::layout::placements(window, drag);
+            return (panes, dividers, Vec::new());
+        };
+        let Some(id) = window
+            .window_id
+            .as_deref()
+            .filter(|id| self.strip_scrolls(session, id))
+        else {
+            let (panes, dividers) = rex_rune::layout::placements(window, drag);
+            return (panes, dividers, Vec::new());
+        };
+        let offset = self
+            .strips
+            .get(&self.hosts[self.active].id)
+            .and_then(|views| views.get(id))
+            .map_or(0., |v| v.offset);
+        let strip = self.strip_for(self.active, session, window);
+        let edges = if rex_rune::layout::any_zoomed(window) {
+            Vec::new()
+        } else {
+            strip.column_edges(offset)
+        };
+        let (panes, dividers) = strip.placements(offset, drag);
+        (panes, dividers, edges)
+    }
+
+    /// Scroll the active tab along its strip by `delta` window widths. False when the tab
+    /// doesn't scroll or its strip fits the window.
+    pub fn scroll_strip(&mut self, delta: f64) -> bool {
+        let host = &self.hosts[self.active];
+        let Some(session) = host.model.selected.as_deref() else {
+            return false;
+        };
+        let Some(window) = host.model.window() else {
+            return false;
+        };
+        let Some(id) = window.window_id.as_ref() else {
+            return false;
+        };
+        let strip = self.strip_for(self.active, session, window);
+        if !self.strip_scrolls(session, id) || strip.extent <= 1. {
+            return false;
+        }
+        let view = self
+            .strips
+            .entry(host.id)
+            .or_default()
+            .entry(id.clone())
+            .or_default();
+        let next = strip.clamp(strip.clamp(view.offset) + delta);
+        let changed = (next - view.offset).abs() > 1e-9;
+        view.offset = next;
+        changed
+    }
+
+    /// Snap the active tab to the nearest column edge after a precise scroll gesture.
+    pub fn snap_strip(&mut self) -> bool {
+        let host = &self.hosts[self.active];
+        let Some(session) = host.model.selected.as_deref() else {
+            return false;
+        };
+        let Some(window) = host.model.window() else {
+            return false;
+        };
+        let Some(id) = window.window_id.as_ref() else {
+            return false;
+        };
+        let strip = self.strip_for(self.active, session, window);
+        if !self.strip_scrolls(session, id) || strip.extent <= 1. {
+            return false;
+        }
+        let view = self
+            .strips
+            .entry(host.id)
+            .or_default()
+            .entry(id.clone())
+            .or_default();
+        let snapped = strip.snap(view.offset);
+        let changed = (snapped - view.offset).abs() > 1e-9;
+        view.offset = snapped;
+        changed
+    }
+
+    /// Bring the active tab's focused pane into view if focus or its column moved.
+    pub(crate) fn reveal_focus(&mut self) {
+        let host = &self.hosts[self.active];
+        let Some(session) = host.model.selected.as_deref() else {
+            return;
+        };
+        let (Some(window), Some(block)) = (host.model.window(), host.model.focused()) else {
+            return;
+        };
+        let Some(id) = window.window_id.as_ref() else {
+            return;
+        };
+        if !self.strip_scrolls(session, id) {
+            return;
+        }
+        let strip = self.strip_for(self.active, session, window);
+        let span = strip.column_span(block);
+        let policy = self.settings.focus_centering;
+        let view = self
+            .strips
+            .entry(host.id)
+            .or_default()
+            .entry(id.clone())
+            .or_default();
+        if view.revealed.as_deref() != Some(block) || view.revealed_span != span {
+            let center = match (policy, view.revealed_span, span) {
+                (FocusCentering::Always, _, _) => true,
+                (FocusCentering::OnOverflow, Some(previous), Some(next)) => {
+                    let left = previous[0].min(next[0]);
+                    let right = (previous[0] + previous[1]).max(next[0] + next[1]);
+                    right - left > 1. + 1e-9
+                }
+                _ => false,
+            };
+            view.offset = if center {
+                strip
+                    .center(block)
+                    .unwrap_or_else(|| strip.reveal(view.offset, block))
+            } else {
+                strip.reveal(view.offset, block)
+            };
+            view.revealed = Some(block.to_owned());
+            view.revealed_span = span;
+        }
+    }
+
+    fn active_column(&self) -> Option<ActiveColumn> {
+        let model = self.model();
+        let session = model.selected.as_deref()?;
+        let window = model.window()?;
+        let window_id = window.window_id.as_deref()?;
+        if !self.strip_scrolls(session, window_id) {
+            return None;
+        }
+        let block = model.focused()?;
+        let strip = self.strip_for(self.active, session, window);
+        let resizable = strip.column_ids().nth(1).is_some();
+        let (column, [_, width]) = strip.column(block)?;
+        Some(ActiveColumn {
+            session: session.to_owned(),
+            window: window_id.to_owned(),
+            block: block.to_owned(),
+            column: column.to_owned(),
+            width,
+            resizable,
+        })
+    }
+
+    pub fn active_column_width(&self) -> Option<f64> {
+        self.active_column()
+            .filter(|column| column.resizable)
+            .map(|column| column.width)
+    }
+
+    pub fn column_actions(&self) -> ColumnActions {
+        let Some(column) = self.active_column() else {
+            return ColumnActions::default();
+        };
+        let Some(window) = self.model().window() else {
+            return ColumnActions::default();
+        };
+        let strip = self.strip_for(self.active, &column.session, window);
+        ColumnActions {
+            move_left: strip.swap_target(&column.block, -1).is_some(),
+            move_right: strip.swap_target(&column.block, 1).is_some(),
+            consume_left: strip.consume_anchor(&column.block, -1).is_some(),
+            consume_right: strip.consume_anchor(&column.block, 1).is_some(),
+            expel: strip.expel_anchor(&column.block).is_some(),
+        }
+    }
+
+    pub fn move_column(&mut self, direction: i8) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        let Some(window) = self.model().window() else {
+            return;
+        };
+        let Some(target) = self
+            .strip_for(self.active, &column.session, window)
+            .swap_target(&column.block, direction)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.request(
+            "session.swap_blocks",
+            json!({"block_id":column.block,"other_block_id":target}),
+        );
+        self.request("session.focus_block", json!({"block_id":column.block}));
+    }
+
+    fn request_column_change(&mut self, mut pending: PendingColumnChange, mut payload: Value) {
+        payload["session_id"] = json!(pending.session);
+        let (reply, outcome) = flume::bounded(1);
+        pending.outcome = Some(outcome);
+        self.pending_column_change = Some(pending);
+        self.send(
+            self.active,
+            HostCommand::RequestTracked {
+                method: "session.move_block".into(),
+                payload,
+                reply,
+            },
+        );
+    }
+
+    pub fn consume_pane(&mut self, direction: i8) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        let Some(window) = self.model().window() else {
+            return;
+        };
+        let strip = self.strip_for(self.active, &column.session, window);
+        let Some(anchor) = strip
+            .consume_anchor(&column.block, direction)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some((target, [_, target_width])) = strip.column(&anchor) else {
+            return;
+        };
+        let survivor = strip.expel_anchor(&column.block).map(str::to_owned);
+        self.request_column_change(
+            PendingColumnChange {
+                host: self.hosts[self.active].id,
+                session: column.session,
+                window: column.window,
+                moved: column.block.clone(),
+                anchor: anchor.clone(),
+                survivor,
+                source: column.column,
+                target: Some(target.to_owned()),
+                source_width: column.width,
+                target_width: Some(target_width),
+                kind: ColumnChangeKind::Consume,
+                outcome: None,
+                confirmed: false,
+            },
+            json!({
+                "block_id":column.block,
+                "anchor_block_id":anchor,
+                "direction":"vertical",
+                "side":"after"
+            }),
+        );
+    }
+
+    pub fn expel_pane(&mut self, direction: i8) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        let Some(window) = self.model().window() else {
+            return;
+        };
+        let Some(anchor) = self
+            .strip_for(self.active, &column.session, window)
+            .expel_anchor(&column.block)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.request_column_change(
+            PendingColumnChange {
+                host: self.hosts[self.active].id,
+                session: column.session,
+                window: column.window,
+                moved: column.block.clone(),
+                anchor: anchor.clone(),
+                survivor: Some(anchor.clone()),
+                source: column.column,
+                target: None,
+                source_width: column.width,
+                target_width: None,
+                kind: ColumnChangeKind::Expel,
+                outcome: None,
+                confirmed: false,
+            },
+            json!({
+                "block_id":column.block,
+                "anchor_block_id":anchor,
+                "direction":"horizontal",
+                "side":if direction < 0 {"before"} else {"after"}
+            }),
+        );
+    }
+
+    fn remember_column_width(
+        &mut self,
+        host: usize,
+        session: &str,
+        window: &str,
+        column: &str,
+        width: f64,
+    ) {
+        let endpoint = self.settings.hosts[host].endpoint.clone();
+        self.settings
+            .column_widths
+            .entry(endpoint)
+            .or_default()
+            .entry(session.to_owned())
+            .or_default()
+            .entry(window.to_owned())
+            .or_default()
+            .insert(
+                column.to_owned(),
+                width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH),
+            );
+    }
+
+    /// Ctrl Shift S: 1/3 → 1/2 → 2/3 for the focused scrolling column.
+    pub fn cycle_column_width(&mut self) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        if !column.resizable {
+            return;
+        }
+        let current = COLUMN_WIDTH_PRESETS
+            .iter()
+            .position(|preset| (column.width - preset).abs() < 0.02);
+        let width = COLUMN_WIDTH_PRESETS[current.map_or(0, |i| (i + 1) % 3)];
+        if let Some(view) = self
+            .strips
+            .get_mut(&self.hosts[self.active].id)
+            .and_then(|views| views.get_mut(&column.window))
+        {
+            view.restore_widths.remove(&column.column);
+        }
+        self.remember_column_width(
+            self.active,
+            &column.session,
+            &column.window,
+            &column.column,
+            width,
+        );
+        self.reveal_focus();
+        self.save();
+    }
+
+    /// Ctrl Shift M: maximize the focused scrolling column, or restore its previous width.
+    pub fn maximize_column(&mut self) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        if !column.resizable {
+            return;
+        }
+        let view = self
+            .strips
+            .entry(self.hosts[self.active].id)
+            .or_default()
+            .entry(column.window.clone())
+            .or_default();
+        let width = if column.width >= MAX_COLUMN_WIDTH - 0.01 {
+            view.restore_widths
+                .remove(&column.column)
+                .unwrap_or(DEFAULT_COLUMN_WIDTH)
+        } else {
+            view.restore_widths
+                .insert(column.column.clone(), column.width);
+            MAX_COLUMN_WIDTH
+        };
+        self.remember_column_width(
+            self.active,
+            &column.session,
+            &column.window,
+            &column.column,
+            width,
+        );
+        self.reveal_focus();
+        self.save();
+    }
+
+    /// Center the focused scrolling column in the viewport.
+    pub fn center_column(&mut self) {
+        let Some(column) = self.active_column() else {
+            return;
+        };
+        let Some(window) = self.model().window() else {
+            return;
+        };
+        let strip = self.strip_for(self.active, &column.session, window);
+        let Some(offset) = strip.center(&column.block) else {
+            return;
+        };
+        let span = strip.column_span(&column.block);
+        let view = self
+            .strips
+            .entry(self.hosts[self.active].id)
+            .or_default()
+            .entry(column.window)
+            .or_default();
+        view.offset = offset;
+        view.revealed = Some(column.block);
+        view.revealed_span = span;
+    }
+
+    pub fn begin_column_drag(&mut self, before: String, after: String) {
+        let Some(session) = self.model().selected.as_deref() else {
+            return;
+        };
+        let Some(window) = self.model().window() else {
+            return;
+        };
+        let Some(window_id) = window.window_id.as_deref() else {
+            return;
+        };
+        if !self.strip_scrolls(session, window_id) {
+            return;
+        }
+        let strip = self.strip_for(self.active, session, window);
+        let (Some(width), Some(_)) = (strip.column_width(&before), strip.column_width(&after))
+        else {
+            return;
+        };
+        self.column_drag = Some(ColumnDrag {
+            host: self.active,
+            session: session.to_owned(),
+            window: window_id.to_owned(),
+            before,
+            after,
+            start: width,
+            width,
+        });
+    }
+
+    pub fn update_column_drag(&mut self, delta: f64) {
+        let Some(drag) = &mut self.column_drag else {
+            return;
+        };
+        drag.width = (drag.start + delta).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+    }
+
+    pub fn finish_column_drag(&mut self, cancelled: bool) {
+        let Some(drag) = self.column_drag.take() else {
+            return;
+        };
+        if cancelled {
+            return;
+        }
+        self.remember_column_width(
+            drag.host,
+            &drag.session,
+            &drag.window,
+            &drag.before,
+            drag.width,
+        );
+        if let Some(view) = self
+            .strips
+            .get_mut(&self.hosts[drag.host].id)
+            .and_then(|views| views.get_mut(&drag.window))
+        {
+            view.restore_widths.remove(&drag.before);
+        }
+        self.reveal_focus();
+        self.save();
+    }
+
+    /// Switch a tab between tiled and scrolling, for that tab only.
+    pub fn toggle_tab_layout(&mut self, target: WindowTarget) {
+        let next = match self.tab_layout_of(&target) {
+            TabLayout::Scrolling => TabLayout::Tiled,
+            TabLayout::Tiled => TabLayout::Scrolling,
+        };
+        let endpoint = self.settings.hosts[target.host].endpoint.clone();
+        let WindowTarget {
+            host,
+            session,
+            window,
+        } = target;
+        if next == self.settings.tab_layout {
+            if let Some(sessions) = self.settings.tab_layouts.get_mut(&endpoint) {
+                if let Some(windows) = sessions.get_mut(&session) {
+                    windows.remove(&window);
+                }
+                sessions.retain(|_, windows| !windows.is_empty());
+            }
+            self.settings
+                .tab_layouts
+                .retain(|_, sessions| !sessions.is_empty());
+        } else {
+            self.settings
+                .tab_layouts
+                .entry(endpoint)
+                .or_default()
+                .entry(session)
+                .or_default()
+                .insert(window.clone(), next);
+        }
+        // A tab that scrolls again starts at its focused pane.
+        if let Some(views) = self.strips.get_mut(&self.hosts[host].id) {
+            views.remove(&window);
+        }
+        self.reveal_focus();
+        self.save();
+    }
+
+    /// The layout of tabs without their own choice.
+    pub fn set_tab_layout(&mut self, layout: TabLayout) {
+        if self.settings.tab_layout != layout {
+            self.settings.tab_layout = layout;
+            for sessions in self.settings.tab_layouts.values_mut() {
+                for windows in sessions.values_mut() {
+                    windows.retain(|_, tab| *tab != layout);
+                }
+                sessions.retain(|_, windows| !windows.is_empty());
+            }
+            self.settings
+                .tab_layouts
+                .retain(|_, sessions| !sessions.is_empty());
+            self.strips.clear();
+            self.reveal_focus();
+            self.save();
+        }
+    }
+
+    pub fn set_focus_centering(&mut self, policy: FocusCentering) {
+        if self.settings.focus_centering != policy {
+            self.settings.focus_centering = policy;
+            for views in self.strips.values_mut() {
+                for view in views.values_mut() {
+                    view.revealed = None;
+                }
+            }
+            self.reveal_focus();
+            self.save();
+        }
     }
 
     pub fn update_title(&mut self, tx: &mut Tx) {
@@ -2897,6 +3800,7 @@ impl Workspace {
         self.active = host;
         self.drag = None;
         self.layer_drag = None;
+        self.column_drag = None;
         self.update_visibility();
         self.observe_navigation();
         self.save_state();
@@ -3421,6 +4325,13 @@ impl Workspace {
                 ),
             },
             Intent::Window(target, action) => self.tab_action(target, action, tx),
+            Intent::TabLayout(target) => self.toggle_tab_layout(target),
+            Intent::CycleColumnWidth => self.cycle_column_width(),
+            Intent::MaximizeColumn => self.maximize_column(),
+            Intent::CenterColumn => self.center_column(),
+            Intent::MoveColumn(direction) => self.move_column(direction),
+            Intent::ConsumePane(direction) => self.consume_pane(direction),
+            Intent::ExpelPane(direction) => self.expel_pane(direction),
             Intent::Zoom => {
                 if !self.input_waits_for_pane()
                     && let Some(block) = self.input_block()
@@ -3595,6 +4506,7 @@ impl Workspace {
         self.active = host;
         self.drag = None;
         self.layer_drag = None;
+        self.column_drag = None;
         self.update_visibility();
         self.save_state();
         self.update_title(tx);

@@ -181,7 +181,8 @@ pub fn target_outline(s: &Workspace) -> Option<El> {
     }
     let target = panel.target.as_ref()?;
     let current = s.model().window()?;
-    let placement = rex_rune::layout::placements(current, None)
+    let placement = s
+        .arrange(current, None)
         .0
         .into_iter()
         .find(|p| p.block == target.block)?;
