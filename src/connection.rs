@@ -3572,6 +3572,9 @@ async fn run_host(
                 m.view_fetches.clear();
                 m.focus_history_result = None;
                 m.auto_close = None;
+                m.client_actions.clear();
+                m.notices.clear();
+                m.bells.clear();
                 m.client_id = identity.id.clone();
                 m.protocol.api_revision = Some(control.welcome().api_revision);
                 m.server_info = server_info::ServerInfo::welcomed(control.welcome());
@@ -4709,6 +4712,9 @@ async fn run_host(
         shared.update(|m| {
             m.performs.clear();
             m.view_fetches.clear();
+            m.client_actions.clear();
+            m.notices.clear();
+            m.bells.clear();
             m.ssh_problem = result
                 .as_ref()
                 .err()
