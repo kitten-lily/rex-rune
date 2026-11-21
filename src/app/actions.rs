@@ -11,6 +11,7 @@ pub const MUTE_TAB: &str = "client.tab.mute";
 pub const MOVE_TAB_PREVIOUS: &str = "client.tab.move_to_previous_session";
 pub const MOVE_TAB_NEXT: &str = "client.tab.move_to_next_session";
 pub const OPEN_URL: &str = "client.url.open";
+pub const LAST_SESSION: &str = "client.session.last";
 pub const NEXT_GLOBAL: &str = "client.tab.next_global";
 pub const PREVIOUS_GLOBAL: &str = "client.tab.previous_global";
 pub const HISTORY_BACK: &str = "client.history.back";
@@ -62,6 +63,7 @@ enum Handler {
     ProgramResume,
     PairDevice,
     PairingOpen,
+    LastSession,
     StopServer,
     SelectSession,
     OpenUrl,
@@ -159,6 +161,7 @@ specs! {
     super::program_resume::ACTION => ProgramResume,
     super::pair_device::ACTION => PairDevice,
     super::server_pairing::ACTION => PairingOpen,
+    LAST_SESSION => LastSession,
     super::server_page::STOP => StopServer,
     SELECT_SESSION => SelectSession,
     "session.new" => NewSession,
@@ -383,7 +386,7 @@ impl Spec {
             ZoomIn | ZoomOut | ZoomReset => Remote::Never(
                 "Only the person at this computer can change saved interface preferences.",
             ),
-            NextGlobal | PreviousGlobal | Back | Forward => {
+            NextGlobal | PreviousGlobal | Back | Forward | LastSession => {
                 Remote::Never("Use rex do session.select on the target host instead.")
             }
             FocusHistoryReverse => {
@@ -567,6 +570,7 @@ impl Spec {
             Handler::ProgramResume => "Show program resume",
             Handler::PairDevice => "Pair device…",
             Handler::PairingOpen => "Pair new device…",
+            Handler::LastSession => "Last session",
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
             Handler::OpenUrl => "Open URL",
@@ -686,6 +690,7 @@ impl Spec {
             | Handler::Activity
             | Handler::Ports
             | Handler::ProgramResume
+            | Handler::LastSession
             | Handler::SelectSession
             | Handler::GotoTab
             | Handler::GotoPinned
@@ -1000,6 +1005,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::ProgramResume => s.show_program_resume(None),
         Handler::PairDevice => s.pair_device(),
         Handler::PairingOpen => s.open_server_pairing(),
+        Handler::LastSession => s.last_session(tx),
         Handler::StopServer => s.stop_server(),
         Handler::SelectSession => {
             let visit = s.session_visit(s.active, args);
