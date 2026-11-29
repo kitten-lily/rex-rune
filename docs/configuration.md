@@ -12,21 +12,28 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 
 | Option | Meaning |
 | --- | --- |
-| `--endpoint <URL>` | `unix:///absolute/path.sock`, `https://…`, `http://…`, `wss://…`, `ws://…` or `ssh://[user@]host[:port][/socket]` (see [Hosts](hosts.md)). Defaults to `$REX_SERVER`, then `unix://$XDG_RUNTIME_DIR/rex/server.sock` (or `unix:///run/user/<uid>/rex/server.sock` if `XDG_RUNTIME_DIR` is unset); on macOS, `unix://$HOME/Library/Application Support/rex/server.sock`. On Windows, set `REX_SERVER` or name a network endpoint; the default local placeholder reports that Unix sockets are unavailable. |
+| `--endpoint <URL>` | Override the active host with `unix:///absolute/path.sock`, `https://…`, `http://…`, `wss://…`, `ws://…` or `ssh://[user@]host[:port][/socket]` (see [Hosts](hosts.md)). This flag takes precedence over `REX_SERVER`. Without either override, Rex Rune uses the last active saved host, even with `--session` or `--new`. |
 | `--session <LABEL\|ID>` | Select a session by exact label or ID. Missing or ambiguous names never pick an arbitrary session. |
 | `--new <LABEL>` | Explicitly create a persistent session (conflicts with `--session`). Ordinary attachment never creates or destroys sessions. |
 | `--block <ID>` | Initially focus this terminal block. |
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
-| `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. fontconfig's fallbacks for the terminal family and system script/symbol fallbacks remain available. |
+| `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
 | `--font-size <PT>` | Override the saved terminal size (8–48 pt, initially 15). |
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
 
-Without `--session`, the workspace restores the saved host and session; on a new
-host it selects the first listed session. Rune's own developer flags go after `--`
-(for example `-- --snap out.png`). `REX_FRAME_STATS=1` prints per-frame CPU
-percentiles.
+On first run, the default host uses a nonblank `REX_SERVER` if set, otherwise
+`unix://$XDG_RUNTIME_DIR/rex/server.sock` (or `unix:///run/user/<uid>/rex/server.sock`
+when `XDG_RUNTIME_DIR` is unset). On macOS the socket is at
+`unix://$HOME/Library/Application Support/rex/server.sock`. On Windows, set
+`REX_SERVER` or pass a network endpoint; the local placeholder reports that Unix
+sockets are unavailable and can be removed once another host is saved.
+
+Without an endpoint override, a plain launch also restores the active host's
+saved session. If there is no saved session, it selects the first listed session.
+Rune's own developer flags go after `--` (for example `-- --snap out.png`).
+`REX_FRAME_STATS=1` prints per-frame CPU percentiles.
 
 ## Files and preferences
 
@@ -49,12 +56,15 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   vertical padding (`interface.pane_padding_vertical`; absent follows the legacy
   horizontal value on all four sides);
 - terminal font family (`font_family`), ordered fallback families
-  (`font_fallbacks`), font size, the chrome palette (`chrome_theme`:
-  `"midnight"`, `"rose_pine"`, `"rose_pine_moon"` or `"gruvbox_dark"`; an unknown
-  value is Midnight), the terminal theme (`terminal_theme`: `"follow_server"`,
+  (`font_fallbacks`), font size, the manual chrome palette (`chrome_theme`:
+  a [built-in, custom or Ghostty palette ID](#themes), with `"midnight"` as the
+  default and fallback), and the optional system appearance switch
+  (`match_system_appearance`) and `light_chrome_theme` and `dark_chrome_theme`
+  slots. The terminal theme
+  (`terminal_theme`: `"follow_server"`,
   `"builtin_default"` for Rex's own colours, `"follow_chrome"`, or
-  `"named:<name>"` with `rex/midnight`, `rex/rose-pine`, `rex/rose-pine-moon`,
-  `rex/gruvbox-dark` or a Ghostty theme's file name), whether you have picked a
+  `"named:rex/<id>"` for a paired terminal theme, or `"named:<name>"` for a
+  Ghostty theme's file name), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
 - interface zoom (`ui_scale`), the corner notices appear in (`notice_position`),
@@ -287,26 +297,92 @@ limits](parity-2026-11/M2.8-tab-fill.md).
 
 ## Themes
 
-Chrome palettes (Settings → Interface → Theme): **Midnight** (the default), **Rosé
-Pine**, **Rosé Pine Moon** and **Gruvbox Dark**, all dark, applied at once without
-restarting. Each pairs with a built-in terminal theme of the same name whose
-background is the chrome's ground. Until you pick a terminal theme yourself,
-choosing a palette moves the terminal theme from Follow server to **Follow
+Settings → Interface → Appearance offers **35 dark and 15 light** built-in chrome palettes:
+**S2Code Dark** (`s2-dark`), the four classics (Midnight, Rosé Pine, Rosé Pine Moon
+and Gruvbox Dark), all four Catppuccin flavours and 41 Rex macOS palettes. Search
+by name, ID, appearance (`dark` or `light`), or source (`custom` or `ghostty`).
+The swatches show the canvas and accent. The
+[built-in catalogue](../src/chrome_theme/catalog.rs) lists each chrome ID,
+terminal ID and display name in that order. Midnight is the default.
+Choosing a palette applies it immediately. Each built-in pairs with a terminal
+theme whose background is the chrome's ground. Until you pick a terminal theme yourself,
+choosing a palette for the active appearance moves the terminal theme from Follow server to **Follow
 chrome**, which declares the palette's paired theme to the server as below; a
 terminal theme you picked is left alone.
+
+**Match system appearance** is off by default. Turn it on to choose separate
+**Light theme** and **Dark theme** palettes. The first time, your current theme
+is copied into the matching slot; the defaults are Merino Light and Midnight.
+The app switches to the corresponding slot when the operating system changes
+appearance, including the paired terminal colours if you use **Follow chrome**.
+Turning the switch off returns to your manual **Theme** without forgetting either slot.
+
+**Custom themes.** Put files in `themes/` beside your `workspace.json`, usually
+`~/.config/rex-rune/themes/` on Linux. `REX_CONFIG_DIR` changes the default
+configuration folder; `--config <path>` uses the `themes/` folder beside that
+specific settings file. Reopen the picker after adding or editing files. It
+shows custom files first and installed Ghostty themes last. Ghostty files
+listed in the **Ghostty** group do not need to be copied to the custom folder.
+
+For example, save `after-hours.toml`:
+
+```toml
+name = "After Hours"
+appearance = "dark"
+ground = "#161d28"
+ink = "#e6ebf2"
+accent = "#97baff"
+
+[terminal]
+cursor = "#97baff"
+palette.4 = "#97baff"
+```
+
+- `.toml` supports quoted strings, `#` comments, and optional `[terminal]`
+  colours. Set `ansi = ["#000000", "#ff8080"]` (which can span several lines)
+  or use indexed `palette.0 = "#000000"` entries.
+- `.json` uses the same chrome keys and an optional `"terminal"` object. That
+  object can contain `"ansi": ["#000000", "#ff8080"]` or
+  `"palette": {"4": "#97baff"}`. Indexed entries take precedence over the array.
+- Ghostty `key = value` files, including extensionless files, `.ghostty` and
+  `.conf`, derive chrome from their existing terminal colours.
+- `.itermcolors` reads iTerm2 XML plists with RGB background, foreground, cursor,
+  selection and ANSI colours.
+
+The chrome keys are optional. `appearance` is `light` or `dark`; without it,
+the background determines the appearance. In addition to `ground`, `ink` and
+`accent`, you can set `card`, `sidebar`, `popover`, `muted`, `accent2`, `live`,
+`warning`, `danger`, `on_accent`, `terminal_selection`, `border_subtle`,
+`border_strong` and `surface_raised`. Unset colours are derived in OKLab,
+and chrome colours are adjusted as needed for contrast. The optional terminal
+keys are `background`, `foreground`, `cursor`, `cursor_text`,
+`selection_background`, `selection_foreground`, `ansi` and `palette`. The
+paired terminal keeps its supplied colours; a custom file without terminal
+background or foreground uses the derived `ground` and `ink`.
+
+A custom file is saved as `custom:<filename-stem>` (for example,
+`custom:after-hours`) and uses `name` as its label if supplied. If two readable
+themes have the same stem, the first filename in sort order wins. Invalid
+files and files over 256 KiB are skipped; symlinks to readable regular files
+are allowed. A direct Ghostty choice is saved as `ghostty:<filename>`.
+Missing imports fall back to Midnight without erasing the saved ID.
 
 Terminal themes (Settings → Terminal → Theme). **Follow server**, the default,
 declares nothing and shows whatever colours the server has, as long as this client
 has never declared a theme. **Rex default colours**, **Follow chrome** (the chrome
-palette's paired theme), the built-in **Midnight**, **Rosé Pine**, **Rosé Pine
-Moon** and **Gruvbox Dark**, or any Ghostty theme file are declared to the server
+palette's paired theme), any of the 50 built-ins, or a Ghostty theme file can
+be declared. To pin a built-in independently of the chrome, use `named:rex/<id>`,
+for example `named:rex/catppuccin_latte` or `named:rex/merino-light`. The ID is
+the chrome ID except for `rose_pine`, `rose_pine_moon` and `gruvbox_dark`, whose
+terminal IDs use hyphens instead of underscores. Themes are sent to the server
 with Rex's `set_theme`, which the server applies to panes this client owns or
 nobody owns; while another client owns a pane, the server keeps that client's
 colours and applies ours when this client takes the pane. New tabs and splits are
-created with the theme. Ghostty themes are read from
+created with the theme. Both pickers read Ghostty themes from
 `$XDG_CONFIG_HOME/ghostty/themes` (default `~/.config/ghostty/themes`), then
 `$GHOSTTY_RESOURCES_DIR/themes`, then `ghostty/themes` under each
-`$XDG_DATA_DIRS` entry; the first file with a name wins. Selection and cursor-text
+`$XDG_DATA_DIRS` entry, and on macOS also from `/Applications/Ghostty.app`.
+The first readable theme with a name wins. Selection and cursor-text
 colours from a theme are drawn by this client. Rex keeps this client's last theme
 for each pane across launches and applies it whenever this client owns the pane,
 so once this client has declared any theme (remembered as
@@ -356,11 +432,10 @@ effect when you reopen the client; they do not restart the server or its session
 The initial family is `JetBrainsMono Nerd Font`. An unavailable family uses SF
 Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows; and bundled
 IBM Plex Mono on Linux, keeping the saved choice for when it is installed. Missing
-glyphs come from the named fallbacks in order, then (on Linux and the BSDs) the
-fonts fontconfig orders after the terminal family (as `fc-match -s` lists them, so
-Nerd Font symbols or scripts installed alongside it are found), then bundled IBM
-Plex Mono, then the bundled Symbols Nerd Font, then automatic system fallbacks for
-other scripts and symbols; an empty fallback list uses only the latter four. The symbols font draws Powerline and Nerd Font icons in a prompt
+glyphs come from the named fallbacks in order, then bundled IBM Plex Mono, then the
+bundled Symbols Nerd Font, then automatic system fallbacks for other scripts and
+symbols (on Linux and the BSDs, fontconfig's match for the character's script and
+language); an empty fallback list uses only the latter three. The symbols font draws Powerline and Nerd Font icons in a prompt
 when the terminal font has none; its wide icons (a folder, say) extend into the
 next cell, as in a Nerd Font, so prompts leave a space after them, and Powerline
 separators are a little shorter than the row. The launch font stack resolves only

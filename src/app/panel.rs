@@ -6,13 +6,14 @@ use super::workspace::{HostId, Workspace};
 use rex_rune::{
     layers,
     settings::{ChromeTheme, TerminalThemeChoice},
-    terminal_theme::{BUILTIN_PREFIX, builtins, paired},
+    terminal_theme::{BUILTIN_PREFIX, BUILTINS},
 };
 use rune::TextEdit;
 use serde_json::Value;
 
 #[derive(Clone, Debug)]
 pub enum Intent {
+    InspectProgramResume,
     Select(usize, String),
     Tab(String),
     Port(super::ports::PortKey),
@@ -78,6 +79,7 @@ pub enum Intent {
     Theme(TerminalThemeChoice),
     /// The chrome palette picker, from Settings.
     ChooseChrome,
+    ChooseChromeSlot(super::appearance::ChromeSlot),
     /// Draw the chrome in this palette from now on, then return to Settings.
     Chrome(ChromeTheme),
     /// The SSH agent picker, from Settings → Remote Hosts.
@@ -135,6 +137,7 @@ impl Intent {
                 PaneAction::Reconnect => ("pane.reconnect", Value::Null),
                 PaneAction::Download => (super::actions::DOWNLOAD, Value::Null),
                 PaneAction::Ports => (super::ports::ACTION, Value::Null),
+                PaneAction::ProgramResume => (super::program_resume::ACTION, Value::Null),
                 PaneAction::InsertPath => (super::directory::ACTION, Value::Null),
                 PaneAction::GoToDirectory => (super::directory::GO, Value::Null),
                 PaneAction::Close => ("pane.close", Value::Null),
@@ -159,7 +162,7 @@ impl Intent {
             Intent::InsertPath(_)
                 | Intent::Switcher
                 | Intent::ClientAction(
-                    "client.settings" | "session.switch" | super::ports::ACTION | super::about::ABOUT | super::recorder::EDIT,
+                    "client.settings" | "session.switch" | super::ports::ACTION | super::program_resume::ACTION | super::about::ABOUT | super::recorder::EDIT,
                     _
                 )
                 | Intent::Shortcuts(super::recorder::Menu::ResetAll)
@@ -199,6 +202,7 @@ impl Intent {
                 | Intent::ClientLabel
                 | Intent::ChooseTheme
                 | Intent::ChooseChrome
+                | Intent::ChooseChromeSlot(_)
                 | Intent::ChooseSshAgent
                 | Intent::SshAgentCustom
                 | Intent::AddHost
@@ -209,7 +213,7 @@ impl Intent {
                 | Intent::RemoveHost(_)
                 | Intent::Pane(
                     _,
-                    PaneAction::Rename | PaneAction::Close | PaneAction::Download | PaneAction::Ports | PaneAction::InsertPath | PaneAction::GoToDirectory
+                    PaneAction::Rename | PaneAction::Close | PaneAction::Download | PaneAction::Ports | PaneAction::ProgramResume | PaneAction::InsertPath | PaneAction::GoToDirectory
                 )
                 | Intent::Session(_, SessionAction::Rename | SessionAction::Close)
         )
@@ -317,6 +321,7 @@ pub enum PaneAction {
     /// The same browser over folders only; it types `cd <folder>` without Enter.
     GoToDirectory,
     Ports,
+    ProgramResume,
     /// The pane's selected text to the clipboard.
     Copy,
     /// The clipboard into the pane, as Ctrl Shift V does for the focused one.
@@ -423,6 +428,7 @@ pub enum PanelKind {
     /// `true`: the session switcher; `false`: Commands.
     Picker(bool),
     Ports(super::ports::Target),
+    ProgramResume(super::program_resume::Target),
     Hosts(String),
     SwitchHost,
     MovePane,
@@ -441,7 +447,7 @@ pub enum PanelKind {
     Themes,
     Fonts(super::font_picker::FontPick),
     /// The chrome palettes.
-    Chromes,
+    Chromes(super::appearance::ChromeSlot),
     /// The SSH agent choices (System default, detected agents, Custom socket…).
     SshAgents,
     /// The values of one setting, from a Settings `select_row`.
@@ -566,6 +572,7 @@ impl Panel {
                 | PanelKind::MovePane
                 | PanelKind::Picker(_)
                 | PanelKind::Ports(_)
+                | PanelKind::ProgramResume(_)
                 | PanelKind::Hosts(_)
                 | PanelKind::Pane
                 | PanelKind::Layer
@@ -574,7 +581,7 @@ impl Panel {
                 | PanelKind::Window
                 | PanelKind::Themes
                 | PanelKind::Fonts(_)
-                | PanelKind::Chromes
+                | PanelKind::Chromes(_)
                 | PanelKind::SshAgents
                 | PanelKind::Choice(_)
                 | PanelKind::Discover
@@ -586,6 +593,7 @@ impl Panel {
 
 pub struct Entry {
     pub port: Option<super::ports::Presentation>,
+    pub program_resume: Option<super::program_resume::Presentation>,
     /// The row's own identity across a rebuild, where the list has one (`Command.id`): a
     /// host wake that reorders the list finds the same row by this, not by its position.
     pub id: Option<std::borrow::Cow<'static, str>>,
@@ -625,6 +633,7 @@ impl Entry {
     ) -> Self {
         Self {
             port: None,
+            program_resume: None,
             id: None,
             label: label.into(),
             detail: detail.into(),
@@ -852,13 +861,22 @@ impl Workspace {
         );
         add(
             "Follow chrome",
-            paired(self.settings.chrome_theme).name,
+            &self.chrome.active_theme(&self.settings).name,
             "Built in",
             TerminalThemeChoice::FollowChrome,
         );
-        for builtin in builtins() {
+        for builtin in BUILTINS {
             let id = format!("{BUILTIN_PREFIX}{}", builtin.id);
             add(builtin.name, "", "Built in", TerminalThemeChoice::Named(id));
+        }
+        for theme in rex_rune::dracula_pro::THEMES {
+            let id = format!("{BUILTIN_PREFIX}{}", theme.id);
+            add(
+                theme.name,
+                "",
+                "Dracula Pro",
+                TerminalThemeChoice::Named(id),
+            );
         }
         for (group, light) in [("Dark", false), ("Light", true)] {
             for theme in self.themes.iter().filter(|t| t.light == light) {
@@ -885,6 +903,9 @@ impl Workspace {
         if let PanelKind::Ports(target) = &panel.kind {
             return self.ports_entries(target, &lower);
         }
+        if let PanelKind::ProgramResume(target) = &panel.kind {
+            return self.program_resume_entries(target, &lower);
+        }
         if let PanelKind::Fonts(pick) = panel.kind {
             return self.font_entries(pick);
         }
@@ -894,14 +915,26 @@ impl Workspace {
         if matches!(panel.kind, PanelKind::Discover) {
             return self.discovery_entries(&lower);
         }
-        if matches!(panel.kind, PanelKind::Chromes) {
-            let shown = self.settings.chrome_theme.effective();
-            return ChromeTheme::all()
-                .into_iter()
-                .map(|chrome| {
-                    let mut e = Entry::new(chrome.name(), "", "", Intent::Chrome(chrome));
-                    e.current = chrome == shown;
-                    e
+        if let PanelKind::Chromes(slot) = panel.kind {
+            let (current, _) = self.chrome_choice(slot);
+            return self
+                .chrome
+                .library
+                .entries()
+                .filter(|(group, id, theme)| {
+                    let search = format!(
+                        "{} {} {group} {}",
+                        id.id(),
+                        theme.name,
+                        theme.palette.scheme()
+                    )
+                    .to_lowercase();
+                    lower.split_whitespace().all(|word| search.contains(word))
+                })
+                .map(|(group, id, theme)| {
+                    let mut entry = Entry::new(&theme.name, "", group, Intent::Chrome(id.clone()));
+                    entry.current = id == current;
+                    entry
                 })
                 .collect();
         }
@@ -1101,13 +1134,22 @@ impl Workspace {
                 ("Copy pane ID", 2, PaneAction::CopyId),
                 ("Download file…", 2, PaneAction::Download),
                 ("Listening ports…", 2, PaneAction::Ports),
+                ("Program resume…", 2, PaneAction::ProgramResume),
                 ("Clear terminal", 3, PaneAction::Clear),
                 ("Reset terminal", 3, PaneAction::Reset),
                 ("Reconnect terminal", 3, PaneAction::Reconnect),
                 ("Close pane…", 4, PaneAction::Close),
             ]);
             for (label, section, action) in rows {
-                let mut entry = Entry::new(label, "", "", Intent::Pane(target.clone(), action))
+                let detail = if matches!(action, PaneAction::ProgramResume) {
+                    let Some(detail) = self.program_resume_menu_detail(&target) else {
+                        continue;
+                    };
+                    detail
+                } else {
+                    ""
+                };
+                let mut entry = Entry::new(label, detail, "", Intent::Pane(target.clone(), action))
                     .in_section(section);
                 entry.danger = matches!(action, PaneAction::Close);
                 entry.enabled = self.pane_verb_available(&target, action);
@@ -1299,7 +1341,10 @@ impl Workspace {
                 let keys = self.shortcut_chords(name, &args);
                 // An unbound action leaves the row's own words alone: a pointer hint (Mouse
                 // Back) or the reason the row cannot run now.
-                if keys.is_empty() {
+                if keys.is_empty()
+                    || (matches!(entry.action, Intent::Pane(_, PaneAction::ProgramResume))
+                        && !entry.detail.is_empty())
+                {
                     continue;
                 }
                 entry.detail = super::keycaps::spell(&keys);

@@ -14,7 +14,7 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::{
-    layout,
+    layers, layout,
     settings::{PaneDensity, PaneHeader},
 };
 use rexrs::api::session::Window;
@@ -94,8 +94,8 @@ pub fn glyph_fits(width: f32, lead: f32, buttons: usize, extras: f32) -> bool {
 
 /// A header's leading pad: clear of a card's 12 pt corner, or lined up with the terminal's text
 /// under a header drawn edge to edge.
-pub fn lead(s: &Workspace, window: &Window) -> f32 {
-    if full_bleed(s, window) {
+pub fn lead(s: &Workspace, full_bleed: bool) -> f32 {
+    if full_bleed {
         s.settings.padding().0.max(8.)
     } else {
         HEADER_LEAD
@@ -188,6 +188,29 @@ pub fn full_bleed(s: &Workspace, window: &Window) -> bool {
     single(window) && (s.settings.pane_header != PaneHeader::Always || in_title(s, window))
 }
 
+/// A floating layer does not take the edge-to-edge layout away from a sole tiled pane.
+pub fn tiled_full_bleed(s: &Workspace, window: &Window) -> bool {
+    !layout::any_zoomed(window)
+        && layers::tiled(window).is_some_and(|layer| {
+            layer.blocks.len() == 1
+                && layer
+                    .layout
+                    .as_ref()
+                    .is_some_and(|root| root.block_id.is_some())
+        })
+        && s.settings.pane_header != PaneHeader::Always
+}
+
+/// A pane can fill the area on its own or occupy it beneath floating cards.
+pub fn placement_full_bleed(s: &Workspace, window: &Window, placement: &layout::Placement) -> bool {
+    full_bleed(s, window)
+        || (window
+            .layers
+            .get(placement.layer_index)
+            .is_some_and(|layer| !layers::floating(layer))
+            && tiled_full_bleed(s, window))
+}
+
 /// Room kept above the header, a row or a floating one, of a pane whose top is the top of
 /// the window: `rect` is the pane's, within the pane area. That happens only while the
 /// toolbar has no row of its own, for a lone pane and for the top panes of a Compact tab.
@@ -208,6 +231,7 @@ pub fn placement(s: &Workspace, window: &Window, block: &str) -> Placement {
         Placement::Row
     } else if s.header_reveal.pinned
         || s.grabbed_header() == Some(block)
+        || s.rearrange.held_pane() == Some(block)
         || s.settings.pane_header == PaneHeader::OnHover
             && s.header_reveal.hover.as_deref() == Some(block)
     {
@@ -252,7 +276,7 @@ pub fn zoomed_chip(window: &Window, block: &str) -> Option<El> {
             .px(7.)
             .center()
             .radius(9.)
-            .fill(white(KEYCAP_FILL))
+            .fill(tint(KEYCAP_FILL))
             .help(help)
             .child(text("Zoomed").font(medium(10.5)).color(rgb(keycap_ink())))
     })
@@ -286,7 +310,7 @@ fn button(
     let (hover, press) = if destructive {
         (rgb(danger()).alpha(0.22), rgb(danger()).alpha(0.3))
     } else {
-        (white(0.09), white(0.13))
+        (tint(0.09), tint(0.13))
     };
     b.cursor(Cursor::Pointer)
         .hover(hover)
@@ -409,13 +433,13 @@ pub fn floating(header: El, carded: bool, top: f32) -> El {
         .corners([radius, radius, 0., 0.])
         .continuous_corners()
         .fill(rgb(popover()))
-        .box_shadow(shadow(0., 6., 16., black(0.35)))
+        .box_shadow(shadow(0., 6., 16., drop_shadow(0.35)))
         .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, SNAPPY)))
         .child(header)
         .child(
             el().pin(Some(0.), None, Some(0.), Some(0.))
                 .h(1.)
-                .fill(white(0.09)),
+                .fill(tint(0.09)),
         )
 }
 

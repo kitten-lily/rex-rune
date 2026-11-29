@@ -1,18 +1,12 @@
 //! Bundled chrome fonts, the terminal family and the user's ordered fallbacks as the
-//! platform resolves them, then fontconfig's own fallback chain for the terminal family where
-//! there is one, and a bundled symbols font after them; and the installed families, for the
-//! font pickers in Settings. Where families are found is [`super::platform::fonts`].
+//! platform resolves them, and a bundled symbols font after them; and the installed
+//! families, for the font pickers in Settings. Where families are found is
+//! [`super::platform::fonts`].
 use super::platform::fonts as system;
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::PathBuf,
-    sync::OnceLock,
-};
+use std::{collections::BTreeMap, sync::OnceLock};
 
 pub struct Fonts {
     pub files: &'static [&'static [u8]],
-    /// System font files Rune registers by path, without copying them into heap buffers.
-    pub paths: &'static [PathBuf],
     pub families: (&'static str, &'static str),
     /// The resolved primary family, for Settings; the grid uses the mono slot's full stack.
     pub terminal: Option<&'static str>,
@@ -44,6 +38,12 @@ fn leak(s: String) -> &'static str {
 }
 
 fn css_family(family: &str) -> String {
+    if matches!(
+        family,
+        "ui-monospace" | "monospace" | "sans-serif" | "serif"
+    ) {
+        return family.to_owned();
+    }
     format!("'{}'", family.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
@@ -63,29 +63,6 @@ fn add_name(names: &mut Vec<String>, name: &str) {
         .any(|existing| existing.eq_ignore_ascii_case(name))
     {
         names.push(name.to_owned());
-    }
-}
-
-/// Appends a sorted chain's families in order, registering each file by path once. Bundled
-/// families keep their embedded faces, so IBM Plex Mono stays after the system's fonts.
-fn add_sorted(
-    chain: &str,
-    names: &mut Vec<String>,
-    paths: &mut Vec<PathBuf>,
-    seen: &mut HashSet<PathBuf>,
-) {
-    for line in chain.lines() {
-        let Some((family, file)) = line.split_once('\t') else {
-            continue;
-        };
-        let file = PathBuf::from(file.trim());
-        if family.is_empty() || bundled(family).is_some() || !file.is_file() {
-            continue;
-        }
-        if seen.insert(file.clone()) {
-            paths.push(file);
-        }
-        add_name(names, family);
     }
 }
 
@@ -138,18 +115,18 @@ pub fn catalog<'a>(listed: impl IntoIterator<Item = (&'a str, bool)>) -> Vec<Fam
 static CATALOG: OnceLock<Vec<Family>> = OnceLock::new();
 
 /// The families installed on this machine and the bundled ones, read once per run. Without
-/// the platform's list (no `fc-list` on Linux) only the bundled families are listed.
+/// the platform's list, only the bundled families are listed.
 pub fn read_installed() -> &'static [Family] {
-    CATALOG.get_or_init(|| {
-        let listed = system::installed();
-        catalog(listed.iter().map(|(name, mono)| (name.as_str(), *mono)))
-    })
+    CATALOG.get_or_init(|| catalog(system::installed()))
 }
 
 /// [`read_installed`] once it has been read. The first call starts reading it on a thread of
 /// its own, which calls `ready` when it has: a first scan after boot takes a quarter of a
 /// second on macOS.
 pub fn installed(ready: impl FnOnce() + Send + 'static) -> Option<&'static [Family]> {
+    if let Some(catalog) = CATALOG.get() {
+        return Some(catalog);
+    }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new()
@@ -172,16 +149,18 @@ pub fn installed(ready: impl FnOnce() + Send + 'static) -> Option<&'static [Fami
 /// first time it is drawn: a name can be shown in its own face. A family name has no comma,
 /// so Rune reads it as one literal name. Each name is kept for the life of the process, once.
 pub fn named(family: &str) -> rune::Family {
+    if system::uses_system_mono(family) {
+        return rune::Family::SystemMono;
+    }
     thread_local! {
         static NAMES: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
             Default::default();
     }
     NAMES.with_borrow_mut(|names| {
-        rune::Family::Named(names.entry(family.to_owned()).or_insert_with(|| {
-            leak(match bundled(family) {
-                Some(name) => name.to_owned(),
-                None => system::stack_name(family),
-            })
+        rune::Family::Named(bundled(family).unwrap_or_else(|| {
+            names
+                .entry(family.to_owned())
+                .or_insert_with(|| leak(family.to_owned()))
         }))
     })
 }
@@ -201,52 +180,31 @@ pub fn stand_in_words() -> String {
 }
 
 pub fn load(terminal_family: &str, fallbacks: &[String]) -> Fonts {
-    load_with(terminal_family, fallbacks, system::sorted_fallbacks)
-}
-
-/// The terminal stack: the primary, the named fallbacks, the `sorted` chain for the primary,
-/// then bundled IBM Plex Mono and the bundled symbols font.
-fn load_with(
-    terminal_family: &str,
-    fallbacks: &[String],
-    sorted: impl FnOnce(&str) -> String,
-) -> Fonts {
-    let mut paths = Vec::new();
-    let mut seen = HashSet::new();
     let mut names = Vec::new();
     let mut terminal = None;
     let mut stand_in = None;
-    let mut resolve = |family: &str, paths: &mut Vec<PathBuf>| {
+    let resolve = |family: &str| {
         if let Some(name) = bundled(family) {
-            return Some((name.to_owned(), name.to_owned()));
+            return Some((name, name));
         }
-        let found = system::resolve(family)?;
-        for file in found.files {
-            if seen.insert(file.clone()) {
-                paths.push(file);
-            }
-        }
-        Some((found.name, found.stack))
+        system::resolve(family)
     };
     for (index, family) in std::iter::once(terminal_family)
         .chain(fallbacks.iter().map(String::as_str))
         .enumerate()
     {
-        match resolve(family, &mut paths) {
+        match resolve(family) {
             Some((name, stack)) => {
                 if index == 0 {
-                    terminal = Some(leak(name));
+                    terminal = Some(name);
                 }
-                add_name(&mut names, &stack);
+                add_name(&mut names, stack);
             }
             None if index == 0 => {
-                let found = system::STAND_INS
-                    .iter()
-                    .find_map(|family| resolve(family, &mut paths));
+                let found = system::STAND_INS.iter().find_map(|family| resolve(family));
                 let using = match found {
                     Some((name, stack)) => {
-                        add_name(&mut names, &stack);
-                        let name = leak(name);
+                        add_name(&mut names, stack);
                         stand_in = Some(name);
                         name
                     }
@@ -260,7 +218,6 @@ fn load_with(
             None => eprintln!("Terminal font {family:?} not found; skipping this fallback."),
         }
     }
-    add_sorted(&sorted(terminal_family), &mut names, &mut paths, &mut seen);
     add_name(&mut names, "IBM Plex Mono");
     add_name(&mut names, SYMBOLS_FAMILY);
     let mono = names
@@ -270,11 +227,49 @@ fn load_with(
         .join(", ");
     Fonts {
         files: files(),
-        paths: Box::leak(paths.into_boxed_slice()),
         families: (rune_theme_opencode::FAMILIES.0, leak(mono)),
         terminal,
         stand_in,
     }
+}
+
+/// A non-bundled launch stack must be resolved before the first terminal frame.
+/// Scan on the same named worker as the picker, before starting the UI.
+pub fn launch(terminal_family: &str, fallbacks: &[String]) -> Fonts {
+    if bundled(terminal_family).is_some() && fallbacks.iter().all(|name| bundled(name).is_some()) {
+        return load(terminal_family, fallbacks);
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("rex-fonts".into())
+            .spawn_scoped(scope, || {
+                read_installed();
+                load(terminal_family, fallbacks)
+            });
+        match worker {
+            Ok(worker) => worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(error) => {
+                eprintln!("Could not start the font worker ({error}); reading fonts now.");
+                load(terminal_family, fallbacks)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+pub const TEST_FAMILIES: (&str, &str) = ("Inter", "ui-monospace");
+
+#[cfg(test)]
+pub fn test_runtime<S: 'static>(
+    state: S,
+    view: fn(&S, &mut rune::Cx<S>) -> rune::El,
+    size: (f32, f32),
+    env: rune::Env,
+) -> rune::Runtime<S> {
+    let text = rune::text::TextSystem::new(rune_theme_opencode::FONTS, TEST_FAMILIES);
+    rune::Runtime::with_text(state, view, size, env, text)
 }
 
 #[cfg(test)]
@@ -283,11 +278,7 @@ mod tests {
 
     #[test]
     fn font_stack_keeps_chrome_separate_and_preserves_fallback_order() {
-        let fonts = load_with(
-            "IBM Plex Mono",
-            &["Inter".into(), "ibm plex mono".into()],
-            |_| String::new(),
-        );
+        let fonts = load("IBM Plex Mono", &["Inter".into(), "ibm plex mono".into()]);
         assert_eq!(fonts.families.0, rune_theme_opencode::FAMILIES.0);
         assert_eq!(
             fonts.families.1,
@@ -299,61 +290,18 @@ mod tests {
             &fonts.files[..fonts.files.len() - 1],
             rune_theme_opencode::FONTS
         );
-        assert!(fonts.paths.is_empty(), "bundled faces are not re-read");
-    }
-
-    #[test]
-    fn fontconfig_chain_follows_the_named_families_once_per_file_before_plex() {
-        let dir = std::env::temp_dir().join(format!(
-            "rex-font-chain-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let (symbols, emoji) = (dir.join("symbols.ttf"), dir.join("emoji.ttf"));
-        std::fs::write(&symbols, b"").unwrap();
-        std::fs::write(&emoji, b"").unwrap();
-        let chain = [
-            format!("IBM Plex Mono\t{}", symbols.display()),
-            format!("Noto Sans Symbols\t{}", symbols.display()),
-            format!("Noto Sans Tamil\t{}", dir.join("missing.ttf").display()),
-            "no file".into(),
-            format!("noto sans symbols\t{}", symbols.display()),
-            // The bundled copy stands in for an installed one, last.
-            format!("Symbols Nerd Font\t{}", emoji.display()),
-            format!("Noto Color Emoji\t{}", emoji.display()),
-        ]
-        .join("\n");
-        let mut asked = None;
-        let fonts = load_with("Inter", &[], |family| {
-            asked = Some(family.to_owned());
-            chain
-        });
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(asked.as_deref(), Some("Inter"));
-        assert_eq!(
-            fonts.families.1,
-            "'Inter', 'Noto Sans Symbols', 'Noto Color Emoji', 'IBM Plex Mono', 'Symbols Nerd Font'"
-        );
-        assert_eq!(fonts.paths, [symbols, emoji]);
-        assert_eq!(fonts.terminal, Some("Inter"));
     }
 
     #[test]
     fn the_symbols_font_follows_named_fallbacks_and_plex_once() {
-        let fonts = load_with(
+        let fonts = load(
             "IBM Plex Mono",
             &["symbols nerd font".into(), "Inter".into()],
-            |_| String::new(),
         );
         assert_eq!(
             fonts.families.1, "'IBM Plex Mono', 'Symbols Nerd Font', 'Inter'",
             "a named place is kept; the bundled copy is not added twice"
         );
-        assert!(fonts.paths.is_empty());
     }
 
     #[test]
@@ -515,11 +463,9 @@ mod tests {
 
     #[test]
     fn nerd_glyphs_come_from_the_bundled_symbols_font_without_changing_ascii_cells() {
-        // Without fontconfig's chain, which could bring an installed Nerd Font first.
-        let fonts = load_with("IBM Plex Mono", &[], |_| String::new());
+        let fonts = load("IBM Plex Mono", &[]);
         let _families = rune::text::with_families("Inter", fonts.families.1);
-        let mut ts =
-            rune::text::TextSystem::new_with_paths(fonts.files, fonts.paths, fonts.families);
+        let mut ts = rune::text::TextSystem::new(fonts.files, fonts.families);
         let style = rune::TextStyle::new(15., 400.).mono();
         // Branch, Powerline arrow, folder and GitHub: what prompts draw.
         let glyphs = shaped(&mut ts, "\u{e0a0}\u{e0b0}\u{f07b}\u{f113}", style);
@@ -549,38 +495,19 @@ mod tests {
     }
 
     #[test]
-    fn native_font_paths_shape_from_the_file_without_an_embedded_copy() {
-        let _families = rune::text::with_families("Inter", "Inter");
-        const PLEX: &[u8] =
-            include_bytes!("../../vendor/rune/crates/rune/assets/IBMPlexMono-Regular.ttf");
-        let path = std::env::temp_dir().join(format!(
-            "rex-font-path-{}-{}.ttf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, PLEX).unwrap();
+    fn installed_mono_slot_shapes_from_the_system_face() {
+        let Some(family) = ["DejaVu Sans Mono", "Menlo", "Consolas"]
+            .into_iter()
+            .find(|family| system::resolve(family).is_some())
+        else {
+            return;
+        };
+        let fonts = load(family, &[]);
+        let _families = rune::text::with_families(fonts.families.0, fonts.families.1);
+        let mut ts = rune::text::TextSystem::new(fonts.files, fonts.families);
         let style = rune::TextStyle::new(13., 400.).mono();
-        let mut without_path =
-            rune::text::TextSystem::new_with_paths(&[], &[], ("Inter", "IBM Plex Mono"));
-        let fallback_width = without_path
-            .layout_rich("MMMM", &[], style, 1., None)
-            .full_width();
-        let mut with_path = rune::text::TextSystem::new_with_paths(
-            &[],
-            std::slice::from_ref(&path),
-            ("Inter", "IBM Plex Mono"),
-        );
-        let plex_width = with_path
-            .layout_rich("MMMM", &[], style, 1., None)
-            .full_width();
-        std::fs::remove_file(path).unwrap();
-        assert!(
-            (plex_width - fallback_width).abs() > 0.5,
-            "path font was not selected: {plex_width} vs {fallback_width}"
-        );
+        let mut plex = rune::text::TextSystem::new(fonts.files, ("Inter", "IBM Plex Mono"));
+        assert_ne!(shaped(&mut ts, "M0", style), shaped(&mut plex, "M0", style));
     }
 
     #[test]
@@ -588,8 +515,7 @@ mod tests {
     fn fontconfig_cjk_fallback_has_real_glyphs_and_keeps_ascii_metrics() {
         let _families = rune::text::with_families("Inter", "Inter");
         let fonts = load("IBM Plex Mono", &[]);
-        let mut ts =
-            rune::text::TextSystem::new_with_paths(fonts.files, fonts.paths, fonts.families);
+        let mut ts = rune::text::TextSystem::new(fonts.files, fonts.families);
         let style = rune::TextStyle::new(15., 400.).mono();
         let text = rune::text::Run::new("世界 日本語 한글");
         let shaped = ts.run_layout(&text, style, 1.);

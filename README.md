@@ -74,10 +74,18 @@ client, launcher and icons, never the `rex` server.
   bind address. Ctrl+Enter (Cmd+Enter on macOS) opens supported ports on Unix-socket
   hosts or copies an `ssh -L` command for SSH hosts.
   [Scope and limits](docs/parity-2026-11/listening-ports.md#slice-2-ui).
-- **Fonts and themes.** Chrome palettes, terminal themes declared to the server
-  including Ghostty files, installed fonts with a picker and ordered fallbacks,
-  fontconfig's fallback chain, bundled IBM Plex Mono and Symbols Nerd Font, font
-  size and live metrics. Licensees can build in their Dracula Pro themes; see
+- **Program resume.** **Show program resume…** in Commands lists resume
+  records by pane (API 24+), including the detected source on API 27;
+  the pane menu puts that pane first. On Rex snapshot
+  2670 with restore enabled, the server resumes trusted chosen programs after
+  restart. Rex Rune shows metadata and trust reasons, never launch arguments.
+  [Scope and limits](docs/parity-2026-11/program-resume.md).
+- **Fonts and themes.** 50 built-in chrome palettes, custom TOML, JSON, Ghostty
+  and `.itermcolors` themes, and optional **Match system appearance** with
+  separate light and dark choices. Optional terminal themes are declared to the server.
+  Installed fonts have a picker and ordered fallbacks, alongside
+  bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
+  Licensees can build in their Dracula Pro themes; see
   [Building](docs/building.md#optional-dracula-pro-themes-licensees-only).
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
   header fading, tab icon count and colour, tab fill, toolbar visibility, full
@@ -144,7 +152,7 @@ development](docs/building.md) for exact platform steps and
 ## Usage
 
 ```sh
-# Create a persistent session on the local Rex server.
+# Create a persistent session on the active host (local on first run).
 rex-rune --new work
 
 # Attach to an existing session by exact label or ID.
@@ -157,16 +165,20 @@ rex-rune --endpoint https://my-host.example.ts.net --session work
 rex-rune --endpoint ssh://me@my-host.example.ts.net --session work
 ```
 
-Without `--session`, the workspace restores the saved host and session. Missing
-or ambiguous session names never pick an arbitrary session. `--check-update`
-verifies the signed manifest and exits without starting the UI. The full option
-table is in [Configuration and settings](docs/configuration.md#command-line-options).
+`--endpoint` overrides a nonblank `REX_SERVER`, which overrides the last active
+saved host. With neither override, a plain launch also restores that host's saved
+session. Missing or ambiguous session names never pick an arbitrary session.
+`--check-update` verifies the signed manifest and exits without starting the UI.
+The full option table is in [Configuration and settings](docs/configuration.md#command-line-options).
 
 ## Configuration
 
 Preferences live in `$XDG_CONFIG_HOME/rex-rune/workspace.json` (on macOS,
 `~/Library/Application Support/rex-rune/workspace.json`); shortcut overrides live
 in `shortcuts.json` beside it. Use `--config <path>` for a separate workspace.
+Put custom palettes in `themes/` beside the settings file, such as
+`~/.config/rex-rune/themes/` on Linux. The Chrome picker also finds installed
+Ghostty themes without copying them. See [theme formats and an example](docs/configuration.md#themes).
 Paths, keys and per-page behaviour are in [Configuration and
 settings](docs/configuration.md) and [Shortcuts](docs/shortcuts.md).
 
@@ -185,9 +197,13 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
+The Rune toolkit is pinned to `e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b`.
+The [vendoring notes](vendor/rune/README.md) cover the presentation override,
+system appearance, GSettings bus handling and native titlebar drag threshold.
+
 ## Documentation
 
-- [Docs index](docs/README.md) — every document and verification record.
+- [Docs index](docs/README.md) with every document and verification record.
 - [Installing](docs/install.md), [building and development](docs/building.md), [configuration](docs/configuration.md) and [shortcuts](docs/shortcuts.md).
 - [Hosts and connections](docs/hosts.md), [terminal and clipboard](docs/terminal.md) and [downloading files](docs/downloads.md).
 - [Accessibility](docs/accessibility.md), [renamed from Rex Linux](docs/legacy-rex-linux.md), [Nix](docs/nix.md), [self-updates](docs/self-updates.md) and [server compatibility](docs/README.md#server-compatibility).
@@ -225,7 +241,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 21, with revisions 10-20 also
+and protocol this client follows (API revision 27, with revisions 0-26 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
+
+See [the API compatibility record](docs/server-api27.md) for the tested Rex
+snapshots and their wire behavior.

@@ -621,7 +621,7 @@ mod tests {
         let (wake, woken) = flume::unbounded();
         let shared = crate::connection::Shared {
             model: std::sync::Arc::new(std::sync::Mutex::new(model("s1", &[("s1", &["b1"])]))),
-            wake,
+            wake: crate::connection::title_wake::HostWake::new(wake),
         };
         let mut probes = Probes::default();
         let failed = Finished {

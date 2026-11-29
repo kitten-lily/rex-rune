@@ -3,7 +3,7 @@
 use super::{
     input::{list_key, rename_key},
     keycaps::keycap,
-    panel::{Intent, PanelKind},
+    panel::{Intent, PaneAction, PanelKind},
     theme::*,
     widgets::{Row, SEPARATOR, glyph, list_row, row_action, separator},
     workspace::Workspace,
@@ -145,7 +145,7 @@ pub fn target_outline(s: &Workspace) -> Option<El> {
         .into_iter()
         .find(|p| p.block == target.block)?;
     let [ax, ay, aw, ah] = s.area;
-    let bleed = super::pane_header::full_bleed(s, current);
+    let bleed = super::pane_header::placement_full_bleed(s, current, &placement);
     let ([x, y, w, h], radius) = if bleed {
         ([0., 0., aw, ah], 0.)
     } else {
@@ -167,7 +167,8 @@ pub fn target_outline(s: &Workspace) -> Option<El> {
 }
 
 pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let panel = s.panel.as_ref().expect("list panel");
     let sessions = matches!(panel.kind, PanelKind::Picker(true) | PanelKind::Hosts(_));
     // Context menus (a pane's, a tab's, a sidebar session's) share one shape.
@@ -181,8 +182,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     );
     let commands = matches!(panel.kind, PanelKind::Picker(false));
     let ports = matches!(panel.kind, PanelKind::Ports(_)).then(|| s.ports_coverage());
+    let resume = s
+        .program_resume_target()
+        .map(|target| s.program_resume_coverage(target));
+    let inspector = ports.is_some() || resume.is_some();
     // The values of one setting: a short list with the current one checked.
-    let values = matches!(panel.kind, PanelKind::Choice(_) | PanelKind::Chromes);
+    let values = matches!(panel.kind, PanelKind::Choice(_) | PanelKind::Chromes(_));
     // Lists that mark the current value keep the check's column on every row, so names align.
     let checks = values || matches!(panel.kind, PanelKind::Themes | PanelKind::SshAgents);
     let [vw, vh] = viewport;
@@ -200,7 +205,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     });
     // Add host: machines in columns, each name whole.
     let discover = matches!(panel.kind, PanelKind::Discover);
-    let width = (if values {
+    let width = (if matches!(panel.kind, PanelKind::Chromes(_)) {
+        272.
+    } else if values {
         220.
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
@@ -240,7 +247,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     // A machine already added carries a chip, in a column every row of the list keeps.
     let added_column = discover && entries.iter().any(|e| e.current);
     let name_limit = super::discover::name_limit(width, added_column);
-    let row_height = if ports.is_some() {
+    let row_height = if inspector {
         44.
     } else if commands {
         30.
@@ -270,6 +277,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .count() as f32
             + if p.locality.is_some() { 29. } else { 0. }
     });
+    let resume_extra = resume
+        .as_ref()
+        .map_or(0., |coverage| 27. + 24. * coverage.footer.len() as f32);
     let mut list_max = match room {
         Some((below, above)) => (below.max(above) - input_height - 42.).clamp(60., 360.),
         None => (vh
@@ -278,8 +288,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             - input_height
             - directory_extra
             - ports_extra
+            - resume_extra
             - footer_count as f32 * 29.
-            - if ports.is_some() { 0. } else { 56. })
+            - if inspector { 0. } else { 56. })
         .max(60.),
     };
     if commands {
@@ -293,11 +304,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let mut footer = col().w_full().gap(1.);
     let surface_id = match panel.kind {
         PanelKind::Ports(_) => "ports",
+        PanelKind::ProgramResume(_) => "program-resume",
         PanelKind::Picker(true) => "switcher",
         PanelKind::Picker(false) => "commands",
         PanelKind::Hosts(_) => "hosts",
         PanelKind::Themes => "themes",
-        PanelKind::Chromes => "chromes",
+        PanelKind::Chromes(_) => "chromes",
         PanelKind::SshAgents => "ssh-agents",
         PanelKind::Choice(_) => "choice",
         PanelKind::Discover => "discover",
@@ -347,8 +359,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                                 .mr(-4.)
                                 .center()
                                 .radius(6.)
-                                .hover(white(0.08))
-                                .press(white(0.12))
+                                .hover(tint(0.08))
+                                .press(tint(0.12))
                                 .cursor(rune::Cursor::Pointer)
                                 .preserve_focus_on_press(true)
                                 .tab_index(-1)
@@ -384,12 +396,16 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .as_ref()
                 .filter(|(t, _)| t.host == *host && &t.session == session)
         });
-        let r = if let Some(port) = &entry.port {
-            let selected = panel
+        let inspector_selected = || {
+            panel
                 .row
                 .as_ref()
-                .is_some_and(|(_, id)| entry.id.as_deref() == Some(id));
-            super::ports::port_row(entry, port, i, selected)
+                .is_some_and(|(_, id)| entry.id.as_deref() == Some(id))
+        };
+        let r = if let Some(port) = &entry.port {
+            super::ports::port_row(entry, port, i, inspector_selected())
+        } else if let Some(summary) = &entry.program_resume {
+            super::program_resume::resume_row(entry, summary, i, inspector_selected())
         } else if let Some((_, edit)) = renaming {
             rename_row(edit, row_height, entry.current, surface_id)
         } else {
@@ -419,10 +435,22 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     surface: surface_id,
                     program: entry.program,
                     icon: None,
+                    leading: match &entry.action {
+                        Intent::Chrome(chrome) => {
+                            Some(swatch(&s.chrome.library.resolve(chrome).1.palette))
+                        }
+                        _ => None,
+                    },
                     subtitle: None,
                     label: &entry.label,
                     detail: &entry.detail,
-                    detail_max_w: None,
+                    detail_max_w: match &entry.action {
+                        Intent::Pane(_, PaneAction::ProgramResume) => Some(100.),
+                        Intent::ClientAction(super::program_resume::ACTION, _) if !enabled => {
+                            Some(230.)
+                        }
+                        _ => None,
+                    },
                     keys: &entry.keys,
                     height: if entry.footer { 28. } else { row_height },
                     // The Add host list marks an added machine with its chip instead.
@@ -483,11 +511,12 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     if list_rows == 0 {
         let empty = match panel.kind {
             PanelKind::Ports(_) => ports.as_ref().unwrap().empty.into(),
+            PanelKind::ProgramResume(_) => resume.as_ref().unwrap().empty.clone(),
             PanelKind::Directory(_) => panel
                 .error
                 .clone()
                 .unwrap_or_else(|| "Reading folder…".into()),
-            PanelKind::Themes => "No matching themes.".to_owned(),
+            PanelKind::Themes | PanelKind::Chromes(_) => "No matching themes.".to_owned(),
             PanelKind::Discover => s.discovery_empty_message(),
             _ => "No matches. Try another name or create a session.".to_owned(),
         };
@@ -500,9 +529,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         y += 52.;
     }
     let content = y;
-    // Let a short Ports list use the available space. Reserve the overflow hint only
+    // Let a short inspector list use the available space. Reserve the overflow hint only
     // when rows actually scroll, so it doesn't displace a row that already fits.
-    if ports.is_some() && content > list_max + 1. {
+    if inspector && content > list_max + 1. {
         list_max = (list_max - 24.).max(60.);
     }
     let overflow = content > list_max + 1.;
@@ -589,7 +618,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     )
     .clip_rounded(12.)
     .transition(pop_in());
-    if matches!(panel.kind, PanelKind::Directory(_) | PanelKind::Ports(_)) {
+    if inspector || matches!(panel.kind, PanelKind::Directory(_)) {
         surface = surface.child(
             row().h(26.).px(10.).center_y().child(
                 text(panel.title.clone())
@@ -609,12 +638,13 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             ),
         );
     } else if titled {
-        let active_descendant = match &ports {
-            Some(_) => panel
+        let active_descendant = if inspector {
+            panel
                 .row
                 .as_ref()
-                .and_then(|(_, id)| entries.iter().position(|e| e.id.as_deref() == Some(id))),
-            None => Some(panel.selected),
+                .and_then(|(_, id)| entries.iter().position(|e| e.id.as_deref() == Some(id)))
+        } else {
+            Some(panel.selected)
         };
         let placeholder = panel
             .fields
@@ -630,7 +660,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .center_y()
                 .radius(8.)
                 .continuous_corners()
-                .fill(white(0.045))
+                .fill(tint(0.045))
                 .child(
                     TextInput::new(&panel.inputs[0])
                         .placeholder(placeholder)
@@ -683,16 +713,25 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     }
     if footer_count > 0 {
         surface = surface
-            .child(el().h(1.).mx(8.).my(3.).fill(white(0.07)))
+            .child(el().h(1.).mx(8.).my(3.).fill(tint(0.07)))
             .child(footer.px(0.).py(0.));
     }
     if let Some(ports) = &ports {
         surface = surface.child(super::ports::ports_footer(ports));
     }
+    if let Some(resume) = &resume {
+        surface = surface.children(
+            resume
+                .footer
+                .iter()
+                .map(|line| super::ports::coverage_line(line)),
+        );
+    }
     // Keep the whole surface on screen: an estimate of its height bounds the anchor.
     let estimated = input_height
         + directory_extra
         + ports_extra
+        + resume_extra
         + view_h
         + if pane { 24. } else { 0. }
         + footer_count as f32 * 29.
@@ -752,7 +791,7 @@ fn rename_row(edit: &TextEdit, height: f32, current: bool, surface: &str) -> El 
         .center_y()
         .radius(7.)
         .continuous_corners()
-        .fill(white(0.05))
+        .fill(tint(0.05))
         .border(1., rgb(accent()).alpha(0.55))
         .child(el().w(14.).center().child(if current {
             glyph(&CHECK, 14., rgb(accent()))
@@ -768,7 +807,7 @@ fn rename_row(edit: &TextEdit, height: f32, current: bool, surface: &str) -> El 
                 .on_edit(|s: &mut Workspace| s.rename_input())
                 .on_key(rename_key)
                 .width(None)
-                .build(kit())
+                .build(palette().kit())
                 .key("session-rename")
                 // The field's own inset, so the name stays where the row's label was.
                 .ml(-8.)

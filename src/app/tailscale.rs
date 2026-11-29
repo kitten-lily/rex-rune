@@ -60,7 +60,7 @@ pub(super) fn rows(s: &Workspace, host: usize) -> Vec<El> {
             .label(format!("Tailscale for {}", saved.label))
             .hide_label()
             .on_toggle(move |s: &mut Workspace| s.toggle_tailscale(host))
-            .build(kit())
+            .build(palette().kit())
             .key(format!("tailscale:{host}")),
     );
     let mut rows = vec![setting_with(
@@ -105,7 +105,7 @@ pub(super) fn rows(s: &Workspace, host: usize) -> Vec<El> {
             .label(format!("Keep Tailscale on for {}", saved.label))
             .hide_label()
             .on_toggle(move |s: &mut Workspace| s.toggle_keep_tailscale(host))
-            .build(kit())
+            .build(palette().kit())
             .key(format!("tailscale-keep:{host}")),
     ));
     rows.extend(pairing);

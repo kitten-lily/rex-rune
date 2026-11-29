@@ -52,7 +52,7 @@ fn fixture() -> Workspace {
     ws.settings.hosts[0].label = "Build machine".into();
     ws.settings.hosts[0].endpoint = "ssh://user@build.example/run/rex.sock".into();
     ws.hosts[0].model.connected = true;
-    ws.hosts[0].model.protocol.api_revision = 13;
+    ws.hosts[0].model.protocol.api_revision = Some(13);
     ws.hosts[0].model.server_info = reported("0.1.0-preview.15");
     ws
 }
@@ -84,7 +84,7 @@ fn prepare(ws: &mut Workspace, size: (f32, f32)) {
 
 fn open(mut ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
     prepare(&mut ws, size);
-    let mut rt = Runtime::new(ws, page_view, size, Env::new(true, 1.));
+    let mut rt = crate::app::fonts::test_runtime(ws, page_view, size, Env::new(true, 1.));
     rt.on_key = Some(crate::app::input::on_key);
     settle(&mut rt);
     rt
@@ -155,7 +155,7 @@ fn reported_facts_are_cached_not_live_and_sensitive_members_are_not_rendered() {
 fn pending_partial_refused_and_unknown_fields_remain_distinct() {
     let mut ws = fixture();
     ws.hosts[0].model.server_info = ServerInfo::default();
-    ws.hosts[0].model.protocol.api_revision = 0;
+    ws.hosts[0].model.protocol.api_revision = None;
     let mut rt = open(ws, (1024., 700.));
     assert!(shows(&rt, "Waiting for report"));
     for label in ["Built-in Tailscale", "Tailscale HTTPS", "Tailscale address"] {
@@ -176,7 +176,7 @@ fn pending_partial_refused_and_unknown_fields_remain_distinct() {
     assert!(!shows(&rt, "0") && !shows(&rt, "Disabled"));
 
     rt.update(|s, _| {
-        s.hosts[0].model.protocol.api_revision = 10;
+        s.hosts[0].model.protocol.api_revision = Some(10);
         s.hosts[0].model.server_info = ServerInfo {
             build: Answer::Reported(Build {
                 rex_version: Some("old-server".into()),
@@ -272,7 +272,7 @@ fn active_hosts_with_same_server_ids_never_share_facts_or_copy_payloads() {
         ws.settings.hosts[i].endpoint =
             format!("https://user:password@{name}.example?token=secret");
         ws.hosts[i].model.connected = true;
-        ws.hosts[i].model.protocol.api_revision = 13;
+        ws.hosts[i].model.protocol.api_revision = Some(13);
         ws.hosts[i].model.server_info = reported(name);
     }
     let mut rt = open(ws, (1024., 700.));
@@ -531,7 +531,7 @@ fn draw(case: &str) {
     let mut ws = fixture();
     match case {
         "older" => {
-            ws.hosts[0].model.protocol.api_revision = 10;
+            ws.hosts[0].model.protocol.api_revision = Some(10);
             ws.hosts[0].model.server_info = ServerInfo {
                 build: Answer::Unreported,
                 process: Answer::Reported(Process::default()),
@@ -590,4 +590,33 @@ fn server_disconnected_draw() {
 #[test]
 fn server_nohost_draw() {
     draw("nohost");
+}
+#[test]
+fn negotiated_api_revision_zero_is_distinct_from_unreported() {
+    let mut ws = fixture();
+    ws.hosts[0].model.protocol.api_revision = None;
+    ws.hosts[0].model.server_info.api_revisions = None;
+    let mut rt = open(ws, (1024., 700.));
+    assert!(
+        page_text(&rt).contains("Negotiated API revision\nNot reported"),
+        "{}",
+        page_text(&rt)
+    );
+    assert!(!shows(&rt, "0"));
+
+    rt.update(|s, _| {
+        s.hosts[0].model.protocol.api_revision = Some(0);
+        s.hosts[0].model.server_info.api_revisions = Some((0, 24));
+    });
+    settle(&mut rt);
+    assert!(
+        page_text(&rt).contains("Negotiated API revision\n0"),
+        "{}",
+        page_text(&rt)
+    );
+    assert!(
+        page_text(&rt).contains("Supported API revisions\n0–24"),
+        "{}",
+        page_text(&rt)
+    );
 }

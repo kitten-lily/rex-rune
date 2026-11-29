@@ -719,6 +719,11 @@ pub struct Create {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub initial_windows: Vec<CreateInitialWindow>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl Create {
@@ -727,6 +732,7 @@ impl Create {
         Self {
             label: Default::default(),
             initial_windows: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -741,6 +747,14 @@ impl Create {
     /// of them fails, the server creates no session.
     pub fn initial_windows(mut self, value: impl IntoIterator<Item = CreateInitialWindow>) -> Self {
         self.initial_windows = value.into_iter().collect();
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2235,6 +2249,11 @@ pub struct NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewBlock {
@@ -2245,6 +2264,7 @@ impl NewBlock {
             flavor: flavor.into(),
             options: Default::default(),
             label: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2258,6 +2278,14 @@ impl NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     pub fn label(mut self, value: impl Into<String>) -> Self {
         self.label = Some(value.into());
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2342,6 +2370,11 @@ pub struct NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewLayer {
@@ -2353,6 +2386,7 @@ impl NewLayer {
             bounds,
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2365,6 +2399,14 @@ impl NewLayer {
     /// Whether to make the window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2473,6 +2515,11 @@ pub struct NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewSplit {
@@ -2492,6 +2539,7 @@ impl NewSplit {
             ratio: Default::default(),
             layout: Some(layout),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2519,6 +2567,14 @@ impl NewSplit {
     /// Whether to make the anchor's window active and focus the first new block. Defaults to false.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -2606,6 +2662,11 @@ pub struct NewWindow {
     /// window always makes the new one active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 impl NewWindow {
@@ -2616,6 +2677,7 @@ impl NewWindow {
             window_label: Default::default(),
             layout: Default::default(),
             focus: Default::default(),
+            idempotency_key: Default::default(),
         }
     }
 
@@ -2638,6 +2700,14 @@ impl NewWindow {
     /// window always makes the new one active.
     pub fn focus(mut self, value: bool) -> Self {
         self.focus = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
         self
     }
 }
@@ -3292,6 +3362,106 @@ impl SwapBlocks {
 impl crate::api::Method for SwapBlocks {
     const NAME: &'static str = "session.swap_blocks";
     type Response = SwapBlocksResponse;
+}
+
+/// The result of [`TransferWindow`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct TransferWindowResponse {
+    /// The revision of the session the window left, after it left.
+    pub revision: u64,
+    /// The revision of the destination session, after the window arrived.
+    pub to_revision: u64,
+}
+
+/// Move a window, with its blocks still running, to another session.
+///
+/// - The window keeps its ID, label, layout, focused block and zoom, and its blocks keep their
+///   IDs and go on running. A terminal keeps its program and its scrollback.
+/// - The session the window leaves sends `window_closed` and a `block_closed` for each block, as
+///   if the window had closed. The destination sends a `block_created` for each block and then
+///   `window_created`. A client that is attached to both sees the same IDs close in one and open
+///   in the other.
+/// - Streams opened on the window's blocks through the session it left end. Open them again
+///   through the destination session.
+/// - The calling client becomes the owner of the blocks if it is attached to the destination
+///   session. Otherwise they have no owner until a client claims them.
+/// - A program already running in a terminal keeps the `REX_SESSION` value it started with, which
+///   names the session the window left.
+/// - If the window's session has no other window, it is left with none, as after
+///   `session.close_window`.
+/// - To reorder windows within one session, use `session.move_window`. If `to_session_id` equals
+///   `session_id`, the call fails with `bad_request`.
+/// - If the destination already has its maximum number of windows, or a block of the window is
+///   still starting or is being moved by another call, the call fails with `conflict` and the
+///   window stays where it is.
+/// - If either session doesn't exist, the call fails with `session_not_found`, and the message
+///   says which one. If `window_id` isn't in the session, or `before_window_id` isn't in the
+///   destination, it fails with `not_found`.
+///
+/// Wire method: `session.transfer_window`.
+///
+/// # Example
+///
+/// ```json
+/// {
+///   "session_id": "session:01234567-89ab-cdef-0123-456789abcde1",
+///   "window_id": "window:01234567-89ab-cdef-0123-456789abcde3",
+///   "to_session_id": "session:01234567-89ab-cdef-0123-456789abcde2"
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct TransferWindow {
+    /// The session that holds the window.
+    pub session_id: String,
+    /// The window to move.
+    pub window_id: String,
+    /// The session to move the window to. It must be a different session.
+    pub to_session_id: String,
+    /// The window in the destination session to place it just before. Leave it out to put the
+    /// window at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_window_id: Option<String>,
+    /// Whether to make the window the destination session's active window. Defaults to false. A
+    /// session with no active window always makes it active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+}
+
+impl TransferWindow {
+    /// Creates a `TransferWindow` with its required fields.
+    pub fn new(
+        session_id: impl Into<String>,
+        window_id: impl Into<String>,
+        to_session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            window_id: window_id.into(),
+            to_session_id: to_session_id.into(),
+            before_window_id: Default::default(),
+            focus: Default::default(),
+        }
+    }
+
+    /// The window in the destination session to place it just before. Leave it out to put the
+    /// window at the end.
+    pub fn before_window_id(mut self, value: impl Into<String>) -> Self {
+        self.before_window_id = Some(value.into());
+        self
+    }
+
+    /// Whether to make the window the destination session's active window. Defaults to false. A
+    /// session with no active window always makes it active.
+    pub fn focus(mut self, value: bool) -> Self {
+        self.focus = Some(value);
+        self
+    }
+}
+
+impl crate::api::Method for TransferWindow {
+    const NAME: &'static str = "session.transfer_window";
+    type Response = TransferWindowResponse;
 }
 
 /// How this node divides in two. Set only when block_id isn't.

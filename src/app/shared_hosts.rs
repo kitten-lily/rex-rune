@@ -654,7 +654,7 @@ impl Workspace {
         }
         self.stop_install_for_host(index);
         self.navigation.cancel();
-        if self.ports_target().is_some() {
+        if self.session_inspector_open() {
             self.close_panel(tx);
         }
         let state = self.hosts.remove(index);
@@ -669,7 +669,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| !matches!(p.kind, PanelKind::Settings))
         {
-            self.panel = None;
+            drop(self.take_panel());
         }
         self.drag = None;
         self.layer_drag = None;
@@ -1063,7 +1063,7 @@ pub fn section(s: &Workspace) -> El {
                 .on_toggle_tx(|s: &mut Workspace, tx: &mut Tx| {
                     s.set_sync_shared_hosts(!s.settings.sync_shared_hosts, tx)
                 })
-                .build(kit())
+                .build(palette().kit())
                 .key("sync-shared-hosts"),
         ),
         setting(

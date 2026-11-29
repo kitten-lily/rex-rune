@@ -40,8 +40,7 @@ pub struct FontPick {
 
 /// What the font settings keep beside the saved preferences.
 pub struct FontState {
-    /// The families a picker lists: read the first time one is needed, on a thread of its
-    /// own (`fonts::installed`); None until then.
+    /// The families a picker lists: read on the `rex-fonts` thread; None until then.
     pub catalog: Option<Vec<Family>>,
     /// The catalog's families the open picker lists, in order: those of its scope that
     /// match its search.
@@ -100,8 +99,8 @@ const SCOPE: f32 = 26.;
 const SAMPLE: f32 = 52.;
 
 impl Workspace {
-    /// The families a picker can list, once read. The first call starts reading them, and
-    /// an open picker lists them when they arrive.
+    /// Start loading the families off-thread at launch, or return them once ready.
+    /// An open picker lists them when they arrive.
     pub fn font_catalog(&mut self) -> Option<&[Family]> {
         if self.fonts.catalog.is_none() {
             #[cfg(not(test))]
@@ -316,7 +315,8 @@ fn picker_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Monospaced | All fonts. Not a Tab stop: the search field keeps the keyboard, and Tab
 /// switches between the two.
 fn scope_switch(mono: bool, width: f32) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let c = &k.c;
     let each = width / 2.;
     let hairline = |color| Shadow {
@@ -401,6 +401,7 @@ fn font_row(s: &Workspace, index: usize) -> El {
             key: format!("font:{index}"),
             surface: "fonts",
             program: None,
+            leading: None,
             icon: None,
             subtitle: None,
             label: &family.name,
@@ -425,7 +426,8 @@ fn font_row(s: &Workspace, index: usize) -> El {
 /// The picker, against the control it was opened from and over the Settings page, which
 /// stays where it was and takes no input until the picker closes.
 pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let panel = s.panel.as_ref().expect("font picker");
     let PanelKind::Fonts(pick) = panel.kind else {
         return popups::overlay();
@@ -489,7 +491,7 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
             .center_y()
             .radius(8.)
             .continuous_corners()
-            .fill(white(0.045))
+            .fill(tint(0.045))
             .child(
                 TextInput::new(&panel.inputs[0])
                     .placeholder("Search fonts")
@@ -587,7 +589,7 @@ pub fn popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         .key("font-family-sample")
                         .font(rune::TextStyle::new(16., 400.).family(fonts::named(&family.name)))
                         .color(rgb(ink()))
-                        .no_wrap(),
+                        .nowrap(),
                 ),
         );
     } else {

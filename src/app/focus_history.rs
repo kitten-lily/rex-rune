@@ -58,7 +58,10 @@ impl Workspace {
         let model = self.model();
         if !model.connected {
             Some(FOCUS_HISTORY_DISCONNECTED)
-        } else if model.protocol.api_revision < FOCUS_HISTORY_MIN_API_REVISION {
+        } else if !model
+            .protocol
+            .api_revision_at_least(FOCUS_HISTORY_MIN_API_REVISION)
+        {
             Some(FOCUS_HISTORY_REQUIRES_API)
         } else {
             None
@@ -79,6 +82,7 @@ impl Workspace {
         }
         self.exit_copy_mode();
         self.cancel_layer_drag();
+        self.cancel_rearrange();
         self.navigation.cancel();
 
         let host_id = self.hosts[self.active].id;
@@ -166,13 +170,10 @@ impl Workspace {
                 walk.pending_deadline = None;
                 walk.cursor = result.cursor;
             }
-            if self
-                .ports_target()
-                .is_some_and(|target| !self.ports_in_context(target))
-            {
+            if self.session_inspector_out_of_context() {
                 self.close_panel(tx);
             }
-            self.refresh_ports_watch();
+            self.refresh_session_inspector_watches();
             self.observe_navigation();
         } else {
             self.focus_history.clear();

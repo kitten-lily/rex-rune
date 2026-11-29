@@ -13,8 +13,12 @@ mod fetch_view_tests;
 mod focus_history_tests;
 #[path = "hosts_tests.rs"]
 mod hosts_tests;
+#[path = "input_tests.rs"]
+mod input_tests;
 #[path = "keymap_tests.rs"]
 mod keymap_tests;
+#[path = "layout_drop_tests.rs"]
+mod layout_drop_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
 #[path = "notification_queue_tests.rs"]
@@ -23,17 +27,23 @@ mod notification_queue_tests;
 mod perform_tests;
 #[path = "ports_tests.rs"]
 mod ports_tests;
+#[path = "program_resume_tests.rs"]
+mod program_resume_tests;
 #[path = "prompt_wire_tests.rs"]
 mod prompt_wire_tests;
 #[path = "server_controls_tests.rs"]
 mod server_controls_tests;
 #[path = "server_info_tests.rs"]
 mod server_info_tests;
+#[path = "session_close_tests.rs"]
+mod session_close_tests;
 #[cfg(unix)]
 #[path = "ssh_agent_tests.rs"]
 mod ssh_agent_tests;
 #[path = "tailscale_tests.rs"]
 mod tailscale_tests;
+#[path = "title_wake_tests.rs"]
+mod title_wake_tests;
 #[path = "undo_close_tests.rs"]
 mod undo_close_tests;
 #[path = "verb_tests.rs"]
@@ -144,15 +154,33 @@ fn selection_and_bootstrap_preserve_explicit_intent() {
         (None, true, Some(json!([]))),
         (Some(SESSION), false, Some(json!([SESSION]))),
     ] {
-        let request =
-            serde_json::to_value(bootstrap_request(wanted, creating, std::iter::empty())).unwrap();
+        let request = serde_json::to_value(bootstrap_request(
+            wanted,
+            creating,
+            std::iter::empty(),
+            true,
+        ))
+        .unwrap();
         assert_eq!(request.get("attach_session_ids").cloned(), expected);
         assert_eq!(request["data_tickets"][0]["subprotocol"], wire::PROTOCOL);
+        let unbundled = serde_json::to_value(bootstrap_request(
+            wanted,
+            creating,
+            std::iter::empty(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(unbundled.get("attach_session_ids").cloned(), expected);
+        assert!(
+            unbundled.get("data_tickets").is_none(),
+            "pre-rev-8 bootstrap omits data_tickets: {unbundled}"
+        );
     }
     let retained = bootstrap_request(
         Some(SESSION),
         false,
         [SESSION.to_owned(), SESSION.to_owned()].into_iter(),
+        true,
     );
     assert_eq!(retained.attach_session_ids, Some(vec![SESSION.into()]));
 }
@@ -233,8 +261,8 @@ async fn send(ws: &mut WebSocketStream<TcpStream>, value: Value) {
 
 async fn welcome(ws: &mut WebSocketStream<TcpStream>, revision: u32) -> Value {
     let hello = recv(ws).await;
-    assert_eq!(hello["api_revision"], 21);
-    assert_eq!(hello["api_min_revision"], 10);
+    assert_eq!(hello["api_revision"], transport::API_REVISION);
+    assert_eq!(hello["api_min_revision"], 0);
     send(ws, json!({"type":"welcome", "protocol":"rex.control.v1", "api_revision":revision,
         "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}})).await;
     hello
@@ -311,7 +339,7 @@ async fn bootstrap_is_first_and_newer_pre_response_events_survive() {
 
 #[tokio::test]
 async fn unsupported_negotiated_revision_is_rejected() {
-    for revision in [9, 22] {
+    for revision in [transport::API_REVISION + 1, 99] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -321,15 +349,42 @@ async fn unsupported_negotiated_revision_is_rejected() {
         let error = transport::control(&endpoint, None).await.err().unwrap();
         assert_eq!(
             error.to_string(),
-            format!("Rex negotiated API revision {revision}; this client supports 10–21")
+            format!(
+                "Rex negotiated API revision {revision}; this client supports 0–{}",
+                transport::API_REVISION
+            )
         );
         server.await.unwrap();
     }
+    // Lower max revision caps the accepted upper bound too.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        let hello = recv(&mut ws).await;
+        assert_eq!(hello["api_min_revision"], 0);
+        assert_eq!(hello["api_revision"], 4);
+        send(
+            &mut ws,
+            json!({"type":"welcome", "protocol":"rex.control.v1", "api_revision":5,
+                "limits":{"max_message_bytes":65536}, "client":{"id":"client:test", "reconnect_token":"test-token"}}),
+        )
+        .await;
+    });
+    let error = transport::control_with_max_revision(&endpoint, None, "test", 4)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Rex negotiated API revision 5; this client supports 0–4"
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
 async fn supported_revisions_negotiate() {
-    for revision in 10..=21 {
+    for revision in 0..=transport::API_REVISION {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -341,6 +396,260 @@ async fn supported_revisions_negotiate() {
         assert_eq!(control.welcome().api_revision, revision);
         control.close().await.unwrap();
         server.await.unwrap();
+    }
+}
+
+const CREATION_METHODS: [&str; 5] = [
+    "session.create",
+    "session.new_window",
+    "session.new_split",
+    "session.new_layer",
+    "session.new_block",
+];
+
+#[test]
+fn creation_keys_preserve_caller_keys_only_on_supported_revisions() {
+    for method in CREATION_METHODS {
+        for revision in 0..=transport::API_REVISION {
+            let original = json!({"idempotency_key": "caller", "label": "fixture"});
+            let mut payload = original.clone();
+            prepare_creation_request(revision, method, &mut payload).unwrap();
+            if revision < 26 {
+                assert_eq!(payload, json!({"label": "fixture"}));
+            } else {
+                assert_eq!(payload, original);
+            }
+        }
+    }
+    let mut payload = json!({"label": "fixture"});
+    prepare_creation_request(transport::API_REVISION, "session.set_label", &mut payload).unwrap();
+    assert_eq!(payload, json!({"label": "fixture"}));
+}
+
+#[tokio::test]
+async fn creation_requests_send_distinct_keys_from_revision_26() {
+    for revision in [24, 25, 26, 27] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let mut keys = HashSet::new();
+            for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+                let req = recv(&mut ws).await;
+                assert_eq!(req["method"], method);
+                assert_eq!(req["payload"]["label"], "fixture");
+                if revision >= 26 {
+                    let key = req["payload"]["idempotency_key"].as_str().unwrap();
+                    assert_eq!(key.len(), 22);
+                    assert!(keys.insert(key.to_owned()));
+                } else {
+                    assert!(req["payload"].get("idempotency_key").is_none());
+                }
+                reply(&mut ws, &req, 1, json!({"created": method})).await;
+            }
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut control = transport::control(&endpoint, None).await.unwrap();
+        for method in CREATION_METHODS.into_iter().chain(CREATION_METHODS) {
+            let result = request(&mut control, method, json!({"label": "fixture"}))
+                .await
+                .unwrap();
+            assert_eq!(result["created"], method);
+        }
+        control.close().await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[test]
+fn translate_request_rewrites_split_anchor_only_on_revision_zero() {
+    let mut rev0 =
+        json!({"session_id": SESSION, "anchor_id": "block:1", "direction": "horizontal"});
+    translate_request_for_revision(0, "session.new_split", &mut rev0);
+    assert_eq!(rev0["anchor_block_id"], "block:1");
+    assert!(rev0.get("anchor_id").is_none());
+
+    // Already translated payload is left alone.
+    let mut already =
+        json!({"session_id": SESSION, "anchor_id": "block:old", "anchor_block_id": "block:2"});
+    translate_request_for_revision(0, "session.new_split", &mut already);
+    assert_eq!(already["anchor_block_id"], "block:2");
+    assert_eq!(already["anchor_id"], "block:old");
+
+    // Revision 1+ keeps anchor_id.
+    let mut rev1 = json!({"session_id": SESSION, "anchor_id": "block:1"});
+    translate_request_for_revision(1, "session.new_split", &mut rev1);
+    assert_eq!(rev1["anchor_id"], "block:1");
+    assert!(rev1.get("anchor_block_id").is_none());
+
+    // Other methods are never rewritten.
+    let mut other = json!({"session_id": SESSION, "anchor_id": "block:1"});
+    translate_request_for_revision(0, "session.focus_block", &mut other);
+    assert_eq!(other["anchor_id"], "block:1");
+    assert!(other.get("anchor_block_id").is_none());
+}
+
+#[tokio::test]
+async fn rev0_and_rev1_wire_compatibility_covers_bootstrap_and_split_anchor() {
+    for revision in [0u32, 1u32] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            assert!(
+                boot_req["payload"].get("data_tickets").is_none(),
+                "rev {revision} must omit data_tickets on bootstrap"
+            );
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+
+            // 1. HostCommand::Request("session.new_split")
+            let split_req = next(&mut ws).await;
+            assert_eq!(split_req["method"], "session.new_split");
+            if revision == 0 {
+                assert_eq!(split_req["payload"]["anchor_block_id"], "block:req");
+                assert!(split_req["payload"].get("anchor_id").is_none());
+            } else {
+                assert_eq!(split_req["payload"]["anchor_id"], "block:req");
+                assert!(split_req["payload"].get("anchor_block_id").is_none());
+            }
+            reply(&mut ws, &split_req, 2, json!({})).await;
+            let view1 = next(&mut ws).await;
+            assert_eq!(view1["method"], "session.view");
+            reply(
+                &mut ws,
+                &view1,
+                2,
+                json!({"revision": 2, "session_id": SESSION, "windows": []}),
+            )
+            .await;
+
+            // 2. HostCommand::NewTerminal("session.new_split")
+            let proc_req = next(&mut ws).await;
+            assert_eq!(proc_req["method"], "com.superlogical.terminal.process");
+            reply(&mut ws, &proc_req, 2, json!({})).await;
+            let split_new = next(&mut ws).await;
+            assert_eq!(split_new["method"], "session.new_split");
+            if revision == 0 {
+                assert_eq!(split_new["payload"]["anchor_block_id"], "block:new");
+                assert!(split_new["payload"].get("anchor_id").is_none());
+            } else {
+                assert_eq!(split_new["payload"]["anchor_id"], "block:new");
+                assert!(split_new["payload"].get("anchor_block_id").is_none());
+            }
+            reply(&mut ws, &split_new, 3, json!({})).await;
+            let view2 = next(&mut ws).await;
+            assert_eq!(view2["method"], "session.view");
+            reply(
+                &mut ws,
+                &view2,
+                3,
+                json!({"revision": 3, "session_id": SESSION, "windows": []}),
+            )
+            .await;
+
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        {
+            let model = host.model.lock().unwrap();
+            assert_eq!(model.protocol.api_revision, Some(revision));
+        }
+        host.commands
+            .send(HostCommand::Request {
+                method: "session.new_split".into(),
+                payload: json!({
+                    "session_id": SESSION,
+                    "anchor_id": "block:req",
+                    "direction": "horizontal",
+                    "side": "after",
+                    "layout": crate::layout::shell_layout(None, None),
+                    "focus": true,
+                }),
+            })
+            .unwrap();
+        host.commands
+            .send(HostCommand::NewTerminal {
+                method: "session.new_split".into(),
+                payload: json!({
+                    "session_id": SESSION,
+                    "anchor_id": "block:new",
+                    "direction": "vertical",
+                    "side": "after",
+                    "layout": crate::layout::shell_layout(None, None),
+                    "focus": true,
+                }),
+                cwd_from: "block:new".into(),
+            })
+            .unwrap();
+        until(&host, |m| {
+            m.views.get(SESSION).is_some_and(|v| v.revision == 3)
+        })
+        .await;
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn disconnect_clears_api_revision_and_reconnect_restores_it() {
+    for revision in [0u32, 24u32] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reconnect_tx, reconnect_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+            drop_rx.await.unwrap();
+            drop(ws);
+
+            // Hold the second accept until the client observes the disconnected None state.
+            reconnect_rx.await.unwrap();
+            let mut ws = accept(&listener, "rex.control.v1").await;
+            welcome(&mut ws, revision).await;
+            let boot_req = next(&mut ws).await;
+            assert_eq!(boot_req["method"], "session.bootstrap");
+            reply(&mut ws, &boot_req, 1, serde_json::to_value(boot()).unwrap()).await;
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+        connected(&host).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            Some(revision)
+        );
+
+        drop_tx.send(()).unwrap();
+        until(&host, |m| !m.connected).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            None,
+            "disconnect must clear api_revision on rev {revision}"
+        );
+
+        reconnect_tx.send(()).unwrap();
+        until(&host, |m| m.connected && m.connection_epoch == 2).await;
+        assert_eq!(
+            host.model.lock().unwrap().protocol.api_revision,
+            Some(revision),
+            "reconnect must restore api_revision on rev {revision}"
+        );
+        drop(host);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -2513,7 +2822,7 @@ async fn copy_mode_worker_round_trip_yank_generation_guard_and_auto_exit() {
     let pane = PaneShared {
         model: model.clone(),
         wake: wake_tx,
-        host_wake: host_wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
     };
 
     async fn wait_for(
@@ -2786,7 +3095,7 @@ async fn copy_mode_and_pointer_selection_coordinate_without_clobber_or_orphans()
     let pane = PaneShared {
         model: model.clone(),
         wake: wake_tx,
-        host_wake: host_wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
     };
 
     async fn wait_for(
@@ -3015,7 +3324,7 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
     let pane = PaneShared {
         model: model.clone(),
         wake: wake_tx,
-        host_wake: host_wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
     };
 
     async fn wait_for(
@@ -3244,7 +3553,7 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
     let pane = PaneShared {
         model: model.clone(),
         wake: wake_tx,
-        host_wake: host_wake_tx,
+        host_wake: title_wake::HostWake::new(host_wake_tx),
     };
 
     async fn wait_for(

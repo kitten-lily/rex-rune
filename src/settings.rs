@@ -383,109 +383,7 @@ pub struct DownloadsConfig {
     pub directory: Option<String>,
 }
 
-/// The palette the chrome is drawn in. A value this version doesn't know is kept as
-/// `Unavailable`, drawn as Midnight and saved back unchanged.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ChromeTheme {
-    RosePine,
-    RosePineMoon,
-    GruvboxDark,
-    #[default]
-    Midnight,
-    /// An index into `dracula_pro::THEMES`, a theme with a chrome palette.
-    Generated(u8),
-    /// A saved id this build can't draw (an older or newer version's, or a generated theme
-    /// that isn't in this build).
-    Unavailable(&'static str),
-}
-
-// By hand: the derive would tie `'de` to `'static` because of `Unavailable`'s string.
-impl Serialize for ChromeTheme {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        String::from(*self).serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for ChromeTheme {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::from)
-    }
-}
-
-/// Leaks each distinct string once, so `ChromeTheme` stays `Copy`.
-fn intern(s: String) -> &'static str {
-    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&known) = seen.iter().find(|&&k| k == s) {
-        return known;
-    }
-    let leaked: &'static str = Box::leak(s.into_boxed_str());
-    seen.push(leaked);
-    leaked
-}
-
-impl From<String> for ChromeTheme {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "midnight" => Self::Midnight,
-            "rose_pine" => Self::RosePine,
-            "rose_pine_moon" => Self::RosePineMoon,
-            "gruvbox_dark" => Self::GruvboxDark,
-            _ => match crate::dracula_pro::chrome_index(&value) {
-                Some(i) => Self::Generated(i),
-                None => Self::Unavailable(intern(value)),
-            },
-        }
-    }
-}
-impl From<ChromeTheme> for String {
-    fn from(chrome: ChromeTheme) -> Self {
-        match chrome {
-            ChromeTheme::Midnight => "midnight".into(),
-            ChromeTheme::RosePine => "rose_pine".into(),
-            ChromeTheme::RosePineMoon => "rose_pine_moon".into(),
-            ChromeTheme::GruvboxDark => "gruvbox_dark".into(),
-            ChromeTheme::Generated(i) => {
-                crate::dracula_pro::THEMES[i as usize].id.replace('-', "_")
-            }
-            ChromeTheme::Unavailable(s) => s.into(),
-        }
-    }
-}
-impl ChromeTheme {
-    /// The four palettes that always ship.
-    pub const ALL: [ChromeTheme; 4] = [
-        ChromeTheme::Midnight,
-        ChromeTheme::RosePine,
-        ChromeTheme::RosePineMoon,
-        ChromeTheme::GruvboxDark,
-    ];
-    /// Every palette this build can draw: the shipped four, then each generated theme that
-    /// has a chrome.
-    pub fn all() -> Vec<ChromeTheme> {
-        let generated = crate::dracula_pro::THEMES
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.chrome.is_some())
-            .map(|(i, _)| ChromeTheme::Generated(i as u8));
-        Self::ALL.into_iter().chain(generated).collect()
-    }
-    /// What to draw: an unavailable palette draws as Midnight.
-    pub fn effective(self) -> ChromeTheme {
-        match self {
-            ChromeTheme::Unavailable(_) => ChromeTheme::Midnight,
-            other => other,
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            ChromeTheme::Midnight | ChromeTheme::Unavailable(_) => "Midnight",
-            ChromeTheme::RosePine => "Rosé Pine",
-            ChromeTheme::RosePineMoon => "Rosé Pine Moon",
-            ChromeTheme::GruvboxDark => "Gruvbox Dark",
-            ChromeTheme::Generated(i) => crate::dracula_pro::THEMES[i as usize].name,
-        }
-    }
-}
+pub use crate::chrome_theme::ChromeTheme;
 
 /// The terminal theme this client declares to the server, saved as `follow_server`,
 /// `builtin_default`, `follow_chrome` or `named:<id>`. An id is a Ghostty theme's file name,
@@ -574,6 +472,15 @@ pub struct Settings {
     /// Passed to `rex skill setup` as `--session-naming`, always explicitly.
     pub agent_session_naming: bool,
     pub chrome_theme: ChromeTheme,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub match_system_appearance: bool,
+    #[serde(skip_serializing_if = "ChromeTheme::is_default")]
+    pub dark_chrome_theme: ChromeTheme,
+    #[serde(skip_serializing_if = "ChromeTheme::is_light_default")]
+    pub light_chrome_theme: ChromeTheme,
+    /// Seed from the manual theme only once, even when both slots are still defaults.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub appearance_slots_seeded: bool,
     pub terminal_theme: TerminalThemeChoice,
     /// The user picked a terminal theme themselves at least once, so choosing a chrome
     /// palette leaves it alone. Until then a palette brings its paired theme (Follow chrome).
@@ -604,10 +511,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             hosts: vec![Host {
-                label: std::fs::read_to_string("/etc/hostname")
-                    .unwrap_or_else(|_| "Local".into())
-                    .trim()
-                    .to_owned(),
+                label: local_host_label(),
                 endpoint: crate::transport::local_endpoint(),
                 remote_control: false,
                 keep_tailscale: false,
@@ -644,6 +548,10 @@ impl Default for Settings {
             ssh: ssh::SshConfig::default(),
             agent_session_naming: false,
             chrome_theme: ChromeTheme::default(),
+            match_system_appearance: false,
+            dark_chrome_theme: ChromeTheme::Midnight,
+            light_chrome_theme: ChromeTheme::light_default(),
+            appearance_slots_seeded: false,
             terminal_theme: TerminalThemeChoice::default(),
             terminal_theme_chosen: false,
             terminal_theme_declared: false,
@@ -686,7 +594,16 @@ impl Settings {
             .with_context(|| format!("Unable to read {}", path.display()))?;
         let mut settings: Self = serde_json::from_value(value.clone())
             .with_context(|| format!("Unable to read {}", path.display()))?;
-        for host in &settings.hosts {
+        for host in &mut settings.hosts {
+            if host.label.trim().is_empty() {
+                host.label = if host.endpoint == crate::platform::local::default_socket_endpoint()
+                    || host.endpoint == crate::transport::local_endpoint()
+                {
+                    local_host_label()
+                } else {
+                    endpoint_label(&host.endpoint)
+                };
+            }
             validate_host(&host.label, &host.endpoint)?;
         }
         ensure!(
@@ -727,13 +644,21 @@ pub fn hostname() -> String {
     hostname_label(&gethostname::gethostname().to_string_lossy())
 }
 
+pub fn local_host_label() -> String {
+    local_host_label_from(&gethostname::gethostname().to_string_lossy())
+}
+
+fn local_host_label_from(name: &str) -> String {
+    host_label_or(name, "Local")
+}
+
 fn hostname_label(name: &str) -> String {
+    host_label_or(name, "Rex Rune")
+}
+
+fn host_label_or(name: &str, fallback: &str) -> String {
     let name = name.trim();
-    if name.is_empty() {
-        "Rex Rune".into()
-    } else {
-        name.to_owned()
-    }
+    if name.is_empty() { fallback } else { name }.to_owned()
 }
 
 pub fn parse_font_family(family: &str) -> std::result::Result<String, String> {
@@ -788,12 +713,16 @@ pub fn validate_host(label: &str, endpoint: &str) -> Result<()> {
 /// A name for a host from its endpoint alone: the machine for a URL or SSH target, the socket
 /// path otherwise.
 pub fn endpoint_label(endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return "Host".into();
+    }
     if let Ok(Some(target)) = crate::ssh::Target::parse(endpoint) {
         return target.host;
     }
     if !endpoint.starts_with("unix://")
         && let Ok(url) = url::Url::parse(endpoint)
-        && let Some(host) = url.host_str()
+        && let Some(host) = url.host_str().filter(|h| !h.is_empty())
     {
         return host.to_owned();
     }
@@ -821,6 +750,55 @@ mod tests {
             serde_json::to_string(&hidden)
                 .unwrap()
                 .contains(r#""hidden_offline":true"#)
+        );
+    }
+
+    #[test]
+    fn local_host_labels_trim_and_fall_back_when_blank() {
+        assert_eq!(local_host_label_from(""), "Local");
+        assert_eq!(local_host_label_from("  \n "), "Local");
+        assert_eq!(local_host_label_from("fedora\n"), "fedora");
+    }
+
+    #[test]
+    fn load_repairs_blank_saved_host_labels_but_still_validates_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let mut saved = serde_json::json!({
+            "hosts": [
+                {"label": "", "endpoint": crate::platform::local::default_socket_endpoint()},
+                {"label": "", "endpoint": "ssh://user@example.ac.in"},
+                {"label": " \t ", "endpoint": "https://other.example"}
+            ]
+        });
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.hosts[0].label, local_host_label());
+        assert_eq!(settings.hosts[1].label, "example.ac.in");
+        assert_eq!(settings.hosts[2].label, "other.example");
+
+        for invalid in [" ", "foo:///bar"] {
+            saved["hosts"][1]["endpoint"] = serde_json::json!(invalid);
+            std::fs::write(&path, saved.to_string()).unwrap();
+            assert_eq!(
+                Settings::load(&path).err().unwrap().to_string(),
+                "Use an https://, ssh:// or unix:// endpoint"
+            );
+        }
+        assert_eq!(
+            validate_host("", "https://box").unwrap_err().to_string(),
+            "Enter a host name"
+        );
+    }
+
+    #[test]
+    fn endpoint_labels_ignore_surrounding_space_and_fall_back_when_blank() {
+        assert_eq!(endpoint_label(""), "Host");
+        assert_eq!(endpoint_label(" \t\n "), "Host");
+        assert_eq!(endpoint_label("foo:///bar"), "foo:///bar");
+        assert_eq!(
+            endpoint_label(" ssh://user@example.ac.in\n"),
+            "example.ac.in"
         );
     }
 
@@ -1285,7 +1263,7 @@ mod tests {
             (ChromeTheme::GruvboxDark, "gruvbox_dark"),
         ] {
             let s = Settings {
-                chrome_theme: chrome,
+                chrome_theme: chrome.clone(),
                 terminal_theme_chosen: true,
                 ..Settings::default()
             };
@@ -1298,45 +1276,30 @@ mod tests {
         let s: Settings =
             serde_json::from_value(serde_json::json!({ "chrome_theme": "solarized_light" }))
                 .unwrap();
-        assert_eq!(s.chrome_theme, ChromeTheme::Unavailable("solarized_light"));
-        assert_eq!(s.chrome_theme.effective(), ChromeTheme::Midnight);
-        assert_eq!(s.chrome_theme.name(), "Midnight");
+        assert_eq!(s.chrome_theme, ChromeTheme::Midnight);
     }
 
     #[test]
-    fn an_unknown_chrome_survives_a_save() {
-        let path =
-            std::env::temp_dir().join(format!("rex-unknown-chrome-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"chrome_theme":"not_a_real_chrome"}"#).unwrap();
+    fn a_dracula_pro_chrome_this_build_lacks_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(&path, r#"{"chrome_theme":"dracula_pro_not_built"}"#).unwrap();
         let loaded = Settings::load(&path).unwrap();
-        assert_eq!(
-            loaded.chrome_theme,
-            ChromeTheme::Unavailable("not_a_real_chrome")
-        );
+        assert_eq!(loaded.chrome_theme.id(), "dracula_pro_not_built");
+        assert_eq!(loaded.chrome_theme.name(), "Midnight");
         loaded.save(&path).unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(json["chrome_theme"], "not_a_real_chrome");
+        assert_eq!(json["chrome_theme"], "dracula_pro_not_built");
     }
 
     #[test]
     fn generated_chromes_round_trip() {
-        let all = ChromeTheme::all();
-        // The shipped four plus every generated theme with a chrome (six under the fixture).
-        let generated = crate::dracula_pro::THEMES
-            .iter()
-            .filter(|t| t.chrome.is_some())
-            .count();
-        assert_eq!(all.len(), 4 + generated);
-        for chrome in all {
+        for (chrome, theme) in crate::dracula_pro::chromes() {
             let json = serde_json::to_value(chrome).unwrap();
             let back: ChromeTheme = serde_json::from_value(json).unwrap();
-            assert_eq!(back, chrome);
-            if let ChromeTheme::Generated(i) = chrome {
-                assert_eq!(chrome.name(), crate::dracula_pro::THEMES[i as usize].name);
-                assert_eq!(chrome.effective(), chrome);
-            }
+            assert_eq!(&back, chrome);
+            assert_eq!(chrome.name(), theme.name);
         }
     }
 

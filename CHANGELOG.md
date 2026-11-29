@@ -17,6 +17,7 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - With upstream 0.10.1: upstream's Activity popup (now with a toolbar chip, elapsed times and grouping by session), its session words in Switch session, its once-per-connection status sweep, its local activity sound player and its Pair device dialog are left out; the Activity view, its paced status probes, notification sounds and the Tailscale pairing QR code cover them. Program icons, the macOS title row, Stop server, the key-mode chip, bundled Nerd Font symbols and the rest are merged. The launcher badge and sound hints move to the D-Bus notification backend, and the badge's desktop entry is now `dev.shuv.rex-rune.desktop`. fontconfig's sorted fallback chain still follows your fallbacks, ahead of IBM Plex Mono and the bundled symbols. A local Dracula Pro checkout is now looked for in `~/.local/share/rex-rune/dracula-pro-ghostty`; `mise run build` fetches it there.
 - With upstream 0.11.0: copy mode, the shared Rex host list, floating pane drag and resize, the SSH agent picker, program backgrounds and the rest are merged. Upstream's Activity chip stays out, as its popup does.
 - With upstream 0.12.0 and its unreleased focus history, listening ports, undo close and `rex.ui` prompts: all merged. Upstream's background status sweep stays out, so these use this fork's paced probes and prefetch: a block that leaves a view and comes back, or one a dropped event was about, is probed again, and on-demand view fetches and passive refreshes go through the same detached reads. Upstream's Activity chip, Activity popup and Pair device dialog stay out; the waiting prompt chip and Listening ports popup are in. A muted tab still counts toward its session's activity word, as before.
+- With upstream 0.13.0 to 0.14.0 and its unreleased API 27 support: program resume, terminal input pipelining, opt-in local echo, title-wake coalescing, workspace drag and drop, closing verified-empty sessions without asking, the 50-theme catalogue, custom and Ghostty chrome themes and Match system appearance are all merged. Dracula Pro builds add their themes to the new theme library as a Dracula Pro group. Font lookup now goes through Rune's in-process font catalogue, whose per-script fontconfig fallback replaces this fork's `fc-match -s` chain. Upstream's background status sweep and Activity chip stay out; the batched metadata reads keep only its theme declarations, since this fork's paced probes read status, titles and processes.
 
 ### Added
 
@@ -24,14 +25,6 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - **Last session** in Commands goes back to the session you were in before this one, including on another host, and pressing it again returns. It opens the session's current tab, not the tab you last had there. Nothing is bound by default; bind `client.session.last` in Settings → Shortcuts. It is refused remotely. From [rollsrobby](https://github.com/rollsrobby)'s fork.
 - Activity view: panes of the same tab are drawn as one entry named after the tab, with a thin line between them, when they sit together in the list (always when grouped by session; within one priority section when grouped by priority). Each pane is still pressed on its own.
 - Hide an offline host: the × on an offline host's sidebar header (or **Hide until it reconnects** in its menu) takes it out of the host list until it connects again, when it returns by itself. It stays in Find a session, the identity menu and Settings, and connection attempts carry on unchanged. New per-host setting `hidden_offline`.
-
-- **Focus history (Rex Server API 19+).** Step back through server-side focus history across panes, tabs, and sessions via **Previous focus**, **Previous focused pane in tab**, **Previous focused tab**, and **Previous focused session** in Commands (backed by `focus_history.reverse`). Consecutive keybinding presses of the same scope walk deeper through history using the server's cursor; any other input, navigation, or panel (including opening Commands) resets the walk so the next invocation toggles between the two most recent focuses. `client.focus_history.reverse` is local-only (`Remote::Never`), unbound by default, and supports optional `scope` arguments (`any`, `pane`, `tab`, `tab_any_session`, `session`) in keymaps and Settings -> Shortcuts. Passive refreshes of already-attached sessions use `session.attach` on API 19+ so they do not record focus (avoiding focus-history overwrites from background pane exits or idle clients on attached sessions), while unattached background sweeps keep using `session.view` so Rex Rune never joins unopened sessions. Existing local Back/Forward navigation (`client.history.back` / `client.history.forward`) is unchanged.
-
-- **Listening ports (Rex Server API 15+).** Find listening TCP ports in the current session from Commands or the pane menu. Copy an address anywhere, open a local port, or copy an SSH forwarding command without running it.
-
-- **Undo close (Rex Server API 20+).** Choose **Undo close** in Commands to reopen the last eligible pane, tab, or session closed on the active host. Rex Rune brings it back into view and reconnects to its running terminal. The action is local-only and has no default shortcut; assign one in Settings → Shortcuts.
-
-- **Interactive `rex.ui` script prompts (Closes [#144](https://github.com/shuv1337/rex-rune/issues/144)).** Completes `rex.ui` support (API 17+) across both `input` and `pick` (single, multiple, and `allow_other`) prompts. Adds an arrival-ordered prompt queue per host with calm auto-open rules (never clobbering open local dialogs, waiting during active typing unless triggered by this client's own in-flight `client.action`, and respecting a 10-second per-host post-cancel cool-down), demotion draft preservation, and a 300 ms accidental-submit guard plus Enter repeat suppression. Renders an anti-spoofing modal over a persistent dark scrim (clicking outside does nothing; Escape/Cancel ends the prompt) with client-owned `Question from <saved host label>` attribution, medium 15 pt script title, mono action subline, destination footnote, 16 authored 20x20 stroke icons plus generic fallback, 4,096-character input cap, inline `bad_request` rejection errors without losing drafts, and 640x480 minimum-window fit. Adds a `WARNING` waiting toolbar chip (`Question · <host>` / `<N> questions`, floating when the toolbar is hidden), a Commands entry (`Answer question from <host>…`), a per-host **Allow script prompts** switch in Settings -> Remote Hosts (default on, opt-out persisted in `settings::Host.prompts`), and zero-PTY-leak input guards. [Scope, captures, and live X11 checks](docs/parity-2026-11/rex-ui.md).
 
 ### Fixed
 
@@ -43,7 +36,73 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - Clearing a terminal theme while attached now gives the same default foreground and background as attaching afresh, when the server's theme event leaves them out. Colours a program set itself are kept. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
 - Actions returned by a host, program notifications and bells still waiting when a connection ends are dropped, not handled as if they belonged to the next connection. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
 
+## 0.14.0 - 2026-11-27
+
+50 paired dark and light Chrome + terminal themes including `S2Code Dark` (#202), custom Chrome themes, Ghostty theme derivation, and Match system appearance (#203), closing verified-empty sessions without confirmation (#200), and an upstream Rune upgrade to `f1b079cc` (#201).
+
+### Added
+
+- **50 paired dark and light Chrome + terminal themes and `S2Code Dark` (#202, #199):** Full light and dark Chrome support (polarity-aware surfaces, borders, keycaps, shadows, native window appearance sync, and light-surface tab/header icon contrast), the new `S2Code Dark` (`s2-dark`) theme with sidebar, search input, and tab pill polish, Catppuccin (Latte, Frappé, Macchiato, Mocha), all 41 Rex macOS themes, and the 4 classic Rex Rune palettes (Midnight remains the default) in a searchable two-tone swatch picker in Settings -> Interface -> Theme. Thanks to @ukaiser (#199).
+
+- **Custom Chrome themes, Ghostty Chrome derivation, and Match system appearance (#203, #199):** Load custom Chrome themes from `<config_dir>/themes/` (`.toml`, `.json`, Ghostty `key = value`, and `.itermcolors` files, 256 KiB cap) or pick any installed Ghostty theme directly in the Chrome picker; omitted Chrome tokens are derived in OKLab with WCAG contrast checks and paired terminal themes follow automatically under Follow chrome. Added opt-in **Match system appearance** in Settings -> Interface to switch automatically between separate Light and Dark theme choices with the OS. Thanks to @ukaiser (#199).
+
+- **Close empty sessions without asking (#200, #198):** Closing a session with 0 tabs now verifies via fail-closed `session.list_blocks` that no detached or background blocks remain before skipping confirmation (preserving API 20+ undo-close and showing accurate copy instead of "0 tabs" when background programs remain), and adds a **Close session** button beside **New tab** on the empty-session card. Thanks to @aptinio (#198).
+
+### Changed
+
+- **Upgraded Rune to `f1b079cc` (#201):** Updated `rune`, `rune-kit`, `rune-theme-opencode`, and patched crates to upstream `f1b079ccad541008073e73d0987b876f4c99c322`, dropping upstreamed titlebar cancellation, double-click, and menu patches while keeping Wayland Mailbox presentation, GSettings bus-loss handling (#79), and the 3 pt native drag threshold cleanly rebased.
+
+- **Compatibility note:** Returning to an older Rex Rune version after saving a `custom:` or `ghostty:` Chrome theme falls back to Midnight on load.
+
+## 0.13.1 - 2026-11-26
+
+Rex Server API revisions 0 through 24 compatibility (#192) and five community bug fixes (#188, #190, #191, #193, #194).
+
+### Changed
+
+- Lowered the minimum negotiated Rex Server API revision from 10 to 0 (now 0 through 24, matching the official `rex` CLI floor). Added revision-0 `session.new_split` `anchor_block_id` translation, gated `server.stop` on API revision 4 or newer, gated `session.bootstrap` bundled `data_tickets` on API revision 8 or newer (falling back to `data.connect` on revisions 0 through 7), and fixed API revision `0` and `0–24` range reporting on Server, About, version, and debug info views. [Compatibility record](docs/server-api24.md).
+
+### Fixed
+
+- Use the system hostname for the local host and repair blank saved host labels. Thanks to @satyamjay-iitd (#191).
+- Keep a removed local host off the saved list. `--session` and `--new` use the last active saved host unless `--endpoint` or `REX_SERVER` overrides it. Thanks to @nemofq (#190).
+- Keep a lone tiled pane edge to edge when a floating pane opens above it. Thanks to @LoricAndre (#193).
+- Honor xkb layout remaps (such as `caps:escape`) for non-text named keys sent to the terminal, while keeping keypad Enter/Backspace distinct and preserving physical codes for printable keys and shortcuts. Thanks to @nolith (#194).
+- Forward single-chord Copy shortcuts (such as `Ctrl+Shift+C`) to the terminal program when Rex Rune has no text selected, while keeping active selections, copy mode, and exclusive modes local. Thanks to @aptinio (#188).
+
+## 0.13.0 - 2026-11-25
+
+Rex Server API revision 24 support (`0.1.0-snapshot.2670`) with read-only OSC 7577 Program Resume inspection, interactive `rex.ui` script prompts (`#144`), API 20 Undo close, API 15 listening TCP ports, API 19 server-side focus history, upstream Rune `983e33b9` upgrade, pipelined high-latency terminal input (`#179`), opt-in render-only local echo (`#180`), and throttled hidden-tab title redraws (`#181`).
+
+### Added
+
+- **Program resume (Rex Server API 24).** Open **Show program resume…** in Commands or **Program resume…** in the pane menu to see reported programs, Rex's chosen record, and trust reasons. Snapshot 2670 resumes trusted chosen programs with server restore enabled. The view never shows, copies or runs launch arguments.
+
+- **Local echo** in Settings → Terminal can show pending keystrokes on slow links after the terminal echoes ordinary text. It defaults to Off. Thanks to @johnknott (#180).
+
+- **Focus history (Rex Server API 19+).** Step back through server-side focus history across panes, tabs, and sessions via **Previous focus**, **Previous focused pane in tab**, **Previous focused tab**, and **Previous focused session** in Commands (backed by `focus_history.reverse`). Consecutive keybinding presses of the same scope walk deeper through history using the server's cursor; any other input, navigation, or panel (including opening Commands) resets the walk so the next invocation toggles between the two most recent focuses. `client.focus_history.reverse` is local-only (`Remote::Never`), unbound by default, and supports optional `scope` arguments (`any`, `pane`, `tab`, `tab_any_session`, `session`) in keymaps and Settings -> Shortcuts. Passive refreshes of already-attached sessions use `session.attach` on API 19+ so they do not record focus (avoiding focus-history overwrites from background pane exits or idle clients on attached sessions), while unattached background sweeps keep using `session.view` so Rex Rune never joins unopened sessions. Existing local Back/Forward navigation (`client.history.back` / `client.history.forward`) is unchanged.
+
+- **Listening ports (Rex Server API 15+).** Find listening TCP ports in the current session from Commands or the pane menu. Copy an address anywhere, open a local port, or copy an SSH forwarding command without running it.
+
+- **Undo close (Rex Server API 20+).** Choose **Undo close** in Commands to reopen the last eligible pane, tab, or session closed on the active host. Rex Rune brings it back into view and reconnects to its running terminal. The action is local-only and has no default shortcut; assign one in Settings → Shortcuts.
+
+- **Interactive `rex.ui` script prompts (Closes [#144](https://github.com/shuv1337/rex-rune/issues/144)).** Completes `rex.ui` support (API 17+) across both `input` and `pick` (single, multiple, and `allow_other`) prompts. Adds an arrival-ordered prompt queue per host with calm auto-open rules (never clobbering open local dialogs, waiting during active typing unless triggered by this client's own in-flight `client.action`, and respecting a 10-second per-host post-cancel cool-down), demotion draft preservation, and a 300 ms accidental-submit guard plus Enter repeat suppression. Renders an anti-spoofing modal over a persistent dark scrim (clicking outside does nothing; Escape/Cancel ends the prompt) with client-owned `Question from <saved host label>` attribution, medium 15 pt script title, mono action subline, destination footnote, 16 authored 20x20 stroke icons plus generic fallback, 4,096-character input cap, inline `bad_request` rejection errors without losing drafts, and 640x480 minimum-window fit. Adds a `WARNING` waiting toolbar chip (`Question · <host>` / `<N> questions`, floating when the toolbar is hidden), a Commands entry (`Answer question from <host>…`), a per-host **Allow script prompts** switch in Settings -> Remote Hosts (default on, opt-out persisted in `settings::Host.prompts`), and zero-PTY-leak input guards. [Scope, captures, and live X11 checks](docs/parity-2026-11/rex-ui.md).
+
+### Changed
+
+- Negotiates Rex Server API revisions 10 through 24 and refreshes the SDK capture from snapshot 2670. [Compatibility record](docs/server-api24.md).
+
+- Terminal input no longer waits a round trip per keystroke on slow links. Adjacent resizes and matching mouse motions coalesce, and multi-pane metadata and themes load in batches. Thanks to @johnknott (#179).
+
+- Upgraded Rune to `983e33b9`. The client now uses Rune's native window chrome, keyboard, IME, and system font APIs, including the X11 window menu. Release builds still include screenshot and acceptance scripting tools.
+
+### Fixed
+
+- Animated terminal titles no longer redraw the workspace on every change. Switching tabs or hosts still shows the latest title immediately. [#181](https://github.com/shuv1337/rex-rune/issues/181), reported by @samth.
+
 - **Lua actions no longer stall their own prompt.** The control worker keeps listening for `rex.ui` while `client.action` is pending, so it can decline or answer immediately and still apply the action's eventual response.
+
+- Cached session view labels stay in sync with `session.list` even if a rename event is dropped. Unix socket and SSH agent probes report clearer messages instead of raw OS errors ([#170](https://github.com/shuv1337/rex-rune/pull/170)).
 
 ## 0.12.0 - 2026-11-24
 

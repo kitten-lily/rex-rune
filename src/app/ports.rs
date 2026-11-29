@@ -107,7 +107,7 @@ fn blocks(model: &HostModel) -> impl Iterator<Item = (&Window, &LayerBlock, &str
 }
 
 fn supported(model: &HostModel) -> bool {
-    model.connected && model.protocol.api_revision >= PORTS_MIN_API_REVISION
+    model.connected && model.protocol.api_revision_at_least(PORTS_MIN_API_REVISION)
 }
 
 fn reach(endpoint: &str, locality: HostLocality, entry: &ports::PortEntry) -> Option<Reach> {
@@ -297,7 +297,9 @@ impl Workspace {
             return coverage;
         }
         coverage.locality = Some(locality);
-        coverage.api15 = model.protocol.api_revision < PORTS_EVENTS_MIN_API_REVISION;
+        coverage.api15 = !model
+            .protocol
+            .api_revision_at_least(PORTS_EVENTS_MIN_API_REVISION);
         let mut count = 0;
         let mut unsupported = 0;
         let mut reading = false;
@@ -481,9 +483,9 @@ fn port_button(label: &'static str, key: PortKey, alternate: bool) -> El {
         .px(6.)
         .center()
         .radius(4.)
-        .fill(white(0.065))
-        .hover(white(0.12))
-        .press(white(0.16))
+        .fill(tint(0.065))
+        .hover(tint(0.12))
+        .press(tint(0.16))
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .cursor(Cursor::Pointer)

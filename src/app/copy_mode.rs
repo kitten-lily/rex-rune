@@ -224,6 +224,7 @@ impl Workspace {
         // mode (such as Ctrl/Shift from Ctrl+Shift+X on kitty key-release clients) still drain.
         self.exit_copy_mode();
         self.cancel_layer_drag();
+        self.cancel_rearrange();
         self.drop_hover = None;
         self.bindings.clear_modes();
         self.bindings.sequence.clear();
@@ -424,12 +425,6 @@ impl Workspace {
         if matches!(ev.key, Key::Modifier { .. }) {
             return true;
         }
-        // Dead keys never reach the PTY.
-        if matches!(ev.key, Key::Dead(_)) {
-            self.bindings.consumed.insert(identity, true);
-            return true;
-        }
-
         let mods = modifiers_on(ev.mods, rex_rune::keymap::command_key());
         let plain_mods = !mods.ctrl && !mods.alt && !mods.logo;
         let ctrl_only = mods.ctrl && !mods.alt && !mods.logo && !mods.shift;

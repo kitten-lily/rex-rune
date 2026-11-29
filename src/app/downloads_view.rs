@@ -51,7 +51,8 @@ fn folder_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// The Download from <host> dialog: ask, wait for Rex, question, or an error before any bytes.
 pub fn dialog(s: &Workspace, d: &Dialog) -> El {
     let panel = s.panel.as_ref().expect("download panel");
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let host = panel
         .target
         .as_ref()
@@ -228,7 +229,7 @@ pub fn dialog(s: &Workspace, d: &Dialog) -> El {
 }
 
 /// One row of the popover: name, host and state, and the buttons that state allows.
-fn download_row(r: &Row<'_>) -> El {
+fn download_row(s: &Workspace, r: &Row<'_>) -> El {
     let t = r.transfer;
     let name = t.display_name();
     let id = t.id;
@@ -319,14 +320,14 @@ fn download_row(r: &Row<'_>) -> El {
             Some(f) => {
                 let f = f.clamp(0.02, 1.);
                 bar.range_value(f64::from(f), 0., 1.)
-                    .fill(white(0.08))
+                    .fill(tint(0.08))
                     .child(el().grow(f).h_full().radius(1.5).fill(rgb(accent())))
                     .child(el().grow((1. - f).max(0.0001)))
             }
             None => bar.fill(rgb(accent())).opacity(0.35),
         });
     }
-    row()
+    let row = row()
         .key(format!("download:{id}"))
         .role("listitem")
         .label(format!("{name}, {}, {state}", r.label))
@@ -336,7 +337,30 @@ fn download_row(r: &Row<'_>) -> El {
         .gap(10.)
         .center_y()
         .child(details)
-        .child(actions)
+        .child(actions);
+    let State::Saved { path, .. } = &t.state else {
+        return row;
+    };
+    let path = path.clone();
+    row.opacity(if s.downloads.dragging == Some((host, id)) {
+        super::drag::DIM
+    } else {
+        1.
+    })
+    .drag_out(move |_: &Workspace| {
+        // Only at gesture start, never when laying out or drawing the download list.
+        path.is_file().then(|| rune::DragItem::new().file(&path))
+    })
+    .on_drag_start(move |s: &mut Workspace, _| {
+        s.downloads.dragging = Some((host, id));
+        #[cfg(test)]
+        s.downloads.drag_starts.push((host, id));
+    })
+    .on_drag_end(move |s: &mut Workspace, _, _| {
+        if s.downloads.dragging == Some((host, id)) {
+            s.downloads.dragging = None;
+        }
+    })
 }
 
 /// The Downloads popover: every transfer of this launch, running first.
@@ -362,7 +386,7 @@ pub fn popover(s: &Workspace, viewport: [f32; 2]) -> El {
         );
     }
     for r in &rows {
-        list = list.child(download_row(r));
+        list = list.child(download_row(s, r));
     }
     let surface = glass(
         col()

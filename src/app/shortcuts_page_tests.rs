@@ -560,7 +560,7 @@ fn the_page_draws_a_row_for_every_action_with_its_keys_or_not_set() {
     let keys = rect(&rt, "shortcut-keys:client.tab.next");
     assert!(close(title[0], frame[0] + 12.) && title[0] + title[2] < keys[0]);
     // The keys are the keycaps menus and Commands draw: 17 pt chips on a 7% white fill.
-    let chip = crate::app::theme::white(crate::app::theme::KEYCAP_FILL);
+    let chip = crate::app::theme::tint(crate::app::theme::KEYCAP_FILL);
     let caps = rt
         .elements()
         .iter()
@@ -989,7 +989,7 @@ fn the_shortcuts_page_draws() {
         ws.open_section(SettingsSection::Shortcuts);
         // After Settings opened: opening it reads shortcuts.json again, and there is none.
         set_overrides(&mut ws, overrides);
-        let mut rt = Runtime::new(ws, view, size, Env::new(true, 2.));
+        let mut rt = crate::app::fonts::test_runtime(ws, view, size, Env::new(true, 2.));
         rt.on_key = Some(crate::app::input::on_key);
         settle(&mut rt);
         rt

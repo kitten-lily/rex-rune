@@ -11,6 +11,8 @@ pub fn format_version(version: &str) -> String {
     version.trim().trim_start_matches(['v', 'V']).to_owned()
 }
 
+pub mod chrome_theme;
+pub mod color;
 pub mod connection;
 pub mod download;
 pub mod dracula_pro;
@@ -22,6 +24,7 @@ pub mod legacy;
 pub mod links;
 pub mod platform;
 pub mod ports;
+pub mod program_resume;
 pub mod settings;
 pub mod ssh;
 pub mod tailnet;

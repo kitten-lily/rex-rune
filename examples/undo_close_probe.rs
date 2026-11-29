@@ -124,7 +124,7 @@ fn main() -> Result<()> {
         ))
     })?;
     ensure!(
-        host.model.lock().unwrap().protocol.api_revision == revision,
+        host.model.lock().unwrap().protocol.api_revision == Some(revision),
         "unexpected negotiated revision"
     );
     if revision < 20 {
@@ -187,6 +187,7 @@ fn main() -> Result<()> {
         host.commands.send(HostCommand::Close {
             kind,
             payload: fields,
+            epoch: None,
         })?;
         wait(&host, gone, |m| {
             let view = m.views.get(&sid);

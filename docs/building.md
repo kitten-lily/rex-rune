@@ -14,15 +14,19 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
 - Linux with Wayland or X11, plus the usual graphics/input libraries: Vulkan,
   xkbcommon, fontconfig and the Wayland/X11 client libraries. For macOS or
   Windows source builds, see [macOS](#macos) and [Windows](#windows).
-- A running Rex server that supports API revisions 10 through 21. Verified with
-  Linux servers **0.1.0-snapshot.2562 (`9e2eef1`, API 21)**,
+- A running Rex server that supports an API revision from 0 through 27.
+  Compatibility records cover Linux servers **0.1.0-snapshot.2714 (`165f3ad2`, API 27)**,
+  **0.1.0-snapshot.2670 (`b070aae6`, API 24)**,
+  **0.1.0-snapshot.2562 (`9e2eef1`, API 21)**,
   **0.1.0-snapshot.2563 (`14f6d7f`, API 21)**,
   **0.0.1794323808-g757adf (API 13)** and **0.1.0-preview.14 (`7e460d0`, API 12)**;
-  see [API-21 compatibility results](server-api21.md),
+  see [API-27 compatibility](server-api27.md), [API-24 compatibility](server-api24.md),
+  [API-21 compatibility results](server-api21.md),
   [API-13 compatibility results](server-api13.md) and
-  [preview.14 results](server-preview14.md). Rex is in alpha, so older revisions
-  aren't supported; update Rex on a host that refuses the connection. Uploading
-  files needs revision 11; floating layers and downloads need revision 13.
+  [preview.14 results](server-preview14.md). Newer feature methods remain gated
+  on the negotiated revision: stopping a server needs revision 4, bundled
+  bootstrap tickets need revision 8, uploading files needs revision 11, and
+  floating layers and downloads need revision 13.
 
 ## Linux
 
@@ -216,7 +220,7 @@ cargo build --locked --bin rex-rune
 | --- | --- |
 | VT decoding and command-line startup | Linked and run in CI; no native window check |
 | `https://`, `wss://`, `http://`, `ws://` hosts | The unchanged TCP and Rustls path compiles; real server attachment is untested |
-| Local host and `unix://` | Refused with a message suggesting an `https://` host. `REX_SERVER` overrides the default; otherwise Local keeps an unsupported `unix://` placeholder, which stays in the sidebar as disconnected and is retried every few seconds, also when you start with `--endpoint`. Named pipes are not implemented |
+| Local host and `unix://` | Refused with a message suggesting an `https://` host. Use `--endpoint` or `REX_SERVER` to choose a network host. Once another host is saved, the unsupported `unix://` placeholder can be removed and will not be added back unless explicitly requested. Named pipes are not implemented |
 | `ssh://` hosts | Refused before starting SSH; no loopback TCP forwarding |
 | Downloads | Refused before creating a file or asking the server for a ticket; CI tests the refusal boundary, not a working download store |
 | Uploads | Compile with portable random IDs; end-to-end uploads are untested |
@@ -382,13 +386,14 @@ headless compositor; `wayland-seat-smoke.py` opens its window on the compositor
 Three dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
-- [`vendor/rune/`](../vendor/rune/README.md): the `rune`, `rune-motion`,
-  `rune-staging`, `rune-taffy` and `procwatch` crates from `anomalyco/rune` at
-  `d70929a` (MIT), with dead-key forwarding and window-chrome additions for a
-  borderless Linux window (maximized state, minimize, edge resize, window menu,
-  native window icon).
+- [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
+  `anomalyco/rune` at `e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b` (MIT).
+  Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
+  its top-level presentation override, `Tx::system_dark`, GSettings bus handling
+  and 3 pt native titlebar drag threshold. The other Rune crates and eight
+  upstream registry patches use the same revision.
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT
-  OR Apache-2.0), plus revision-21 generated types, explicit API-revision range
+  OR Apache-2.0), plus revision-27 generated types, explicit API-revision range
   negotiation and preservation of an empty `attach_session_ids`.
 - [`vendor/ghostty-vt/`](../vendor/ghostty-vt/REX-RUNE.md): the crates.io
   `ghostty-vt` 0.8.0 source (Apache-2.0; Ghostty itself is MIT), plus a safe

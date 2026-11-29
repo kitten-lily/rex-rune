@@ -266,6 +266,7 @@ impl Workspace {
     ) {
         self.clear_focus_history_walk();
         self.exit_copy_mode();
+        self.cancel_rearrange();
         self.navigation.serial += 1;
         let now = Instant::now();
         self.navigation.pending = Some(Pending {
@@ -295,6 +296,8 @@ impl Workspace {
             return;
         };
         if self.ports_target().is_some_and(|target| {
+            target.host != visit.host || target.session.as_deref() != Some(&visit.session)
+        }) || self.program_resume_target().is_some_and(|target| {
             target.host != visit.host || target.session.as_deref() != Some(&visit.session)
         }) {
             self.close_panel(tx);

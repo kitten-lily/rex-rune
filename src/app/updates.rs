@@ -202,7 +202,8 @@ impl Updates {
 }
 
 pub fn section(s: &Workspace) -> El {
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let u = &s.updates;
     let current = &rex_rune::format_version(&u.config.current_version);
     let channel_label = u.channel.label();
@@ -459,7 +460,7 @@ pub fn toast_card(s: &Workspace) -> Option<El> {
                         .size(24., 24.)
                         .center()
                         .radius(8.)
-                        .hover(white(0.08))
+                        .hover(tint(0.08))
                         .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
                         .on_press(move |s: &mut Workspace| {
@@ -599,7 +600,8 @@ impl Workspace {
         let binary = binary.clone();
         self.save();
         *self.restart.lock().unwrap() = Some(binary);
-        // Let Rune drop the workspace and the main thread wait for transfer cleanup.
+        // Rune checks this flag at shutdown. Let the loop return so main can restart.
+        rune::orderly_exit();
         tx.close_window();
     }
 
@@ -624,11 +626,12 @@ impl Workspace {
     pub fn open_updates_settings(&mut self) {
         self.exit_copy_mode();
         self.cancel_layer_drag();
+        self.cancel_rearrange();
         self.leave_install_dialog();
         self.settings_nav.opened();
         self.bindings.sequence.clear();
         self.reload_shortcuts();
-        let back = self.panel.take();
+        let back = self.take_panel();
         self.settings_section = SettingsSection::Updates;
         self.panel = Some(super::panel::Panel::new(
             PanelKind::Settings,
@@ -636,7 +639,7 @@ impl Workspace {
             &[],
         ));
         self.panel.as_mut().unwrap().target = back.and_then(|p| p.target);
-        self.refresh_ports_watch();
+        self.refresh_session_inspector_watches();
         self.sync_panel_terminal_guard();
     }
 

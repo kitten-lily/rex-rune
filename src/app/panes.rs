@@ -6,7 +6,7 @@
 //! Cards spring when the layout changes; the terminal grid inside never animates.
 use super::{
     activity::{PaneProgram, pane_activity, progress_bar, shown_progress, shown_word},
-    find, floating_drag,
+    drag, find, floating_drag,
     pane_header::{self, Placement, full_bleed},
     panel::{Form, Intent, PanelKind},
     tab_icons,
@@ -89,6 +89,7 @@ fn header(
     width: f32,
     focused: bool,
     m: &Metrics,
+    lead: f32,
 ) -> El {
     let label = s.pane_name(block);
     let activity = pane_activity(s.model(), block);
@@ -97,7 +98,6 @@ fn header(
     let id = block.to_owned();
     let menu_id = block.to_owned();
     let fade = pane_header::header_opacity(s, block);
-    let lead = pane_header::lead(s, window);
     let h = row()
         .key(format!("pane-header:{block}"))
         .hover_group()
@@ -117,6 +117,20 @@ fn header(
         // `ResizeLayer` and never fire an accidental focus press on a horizontal move.
         floating_drag::attach_drag(h, host_id, layer_id, id, layers::Grip::Move)
     } else {
+        let h = if drag::tiled_split(window)
+            && layers::layer_of(window, block).is_some_and(|layer| layer.kind == "tiled")
+            && let Some(window) = &window.window_id
+        {
+            let item = drag::Item::Pane(s.hosts[s.active].id, window.clone(), id.clone());
+            let h = if s.rearrange.dimmed(&item) {
+                h.opacity(0.85)
+            } else {
+                h
+            };
+            drag::attach(h, item)
+        } else {
+            h
+        };
         h.on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
             s.clear_focus_history_walk();
             if s.focused_block().as_deref() != Some(id.as_str()) {
@@ -293,7 +307,7 @@ pub(super) fn outlines(s: &Workspace, window: &Window, flat: bool) -> bool {
     s.settings.highlights_active_pane() && (!flat || layout::placements(window, None).0.len() > 1)
 }
 
-/// `bleed` draws the pane flat, with no card around it (a single pane, or Compact density).
+/// `card_bleed` fills the pane area. Compact density also draws flat, at its own bounds.
 #[allow(clippy::too_many_arguments)]
 fn pane_card(
     s: &Workspace,
@@ -303,8 +317,10 @@ fn pane_card(
     m: &Metrics,
     state: CardState,
     input: bool,
-    bleed: bool,
+    card_bleed: bool,
 ) -> El {
+    let bleed = card_bleed || s.settings.pane_density == PaneDensity::Compact;
+    let lead = pane_header::lead(s, card_bleed);
     let key = s.term_key(block);
     // The search field has the terminal's top-right corner, so nothing floats over it.
     let searching = s.terminals.get(&key).is_some_and(|t| t.search.is_some());
@@ -348,16 +364,16 @@ fn pane_card(
         c = match state {
             CardState::Focused if outlined => c
                 .border(1., rgb(accent()).alpha(0.6))
-                .box_shadow(shadow(0., 14., 40., black(0.55))),
+                .box_shadow(shadow(0., 14., 40., drop_shadow(0.55))),
             CardState::Target => c.border(1., rgb(accent()).alpha(0.85)).box_shadow(shadow(
                 0.,
                 10.,
                 30.,
-                black(0.45),
+                drop_shadow(0.45),
             )),
             CardState::Focused | CardState::Plain => c
-                .border_gradient(1., white(0.10), white(0.035))
-                .box_shadow(shadow(0., 10., 30., black(0.45))),
+                .border_gradient(1., tint(0.10), tint(0.035))
+                .box_shadow(shadow(0., 10., 30., drop_shadow(0.45))),
         };
     }
     let clear = if headed {
@@ -369,7 +385,7 @@ fn pane_card(
         if clear > 0. {
             c = c.child(el().key("pane-header-clear").w_full().h(clear));
         }
-        c = c.child(header(s, window, block, rect[2], focused, m));
+        c = c.child(header(s, window, block, rect[2], focused, m, lead));
     }
     let c = match s.terminals.get(&key) {
         Some(t) => {
@@ -388,7 +404,7 @@ fn pane_card(
                     .terminal
                     .cursor_force
                     .then(|| s.settings.terminal.cursor_style.shape()),
-                ime: keyboard && !s.copy_mode_on(&key),
+                ime: (keyboard && !s.copy_mode_on(&key)).then(|| s.terminal_option_as_alt()),
                 colors,
             };
             let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
@@ -405,9 +421,7 @@ fn pane_card(
                         format!("Terminal {name}")
                     }
                 })
-                .grow(1.)
-                .w_full()
-                .min_h(0.)
+                .pin(Some(0.), Some(0.), Some(0.), Some(0.))
                 // A program that tracks the mouse owns the pointer, as in Ghostty; a link under
                 // Ctrl is the exception.
                 .cursor(if t.link.is_some() {
@@ -725,17 +739,10 @@ fn pane_card(
                     edge + (pad_y - edge).max(0.),
                 )
             };
-            let c = c.child(
-                body.grow(1.)
-                    .min_h(0.)
-                    .pt(top)
-                    .instant_changes()
-                    .motion(STILL)
-                    .child(grid),
-            );
-            // The find bar is the card's, not the grid's: it is chrome over a corner of the
-            // terminal, and springs when it changes corner.
-            match &t.search {
+            // The grid and Find share one layout box, but the bar is not a child
+            // of the grid's pointer target and cannot send mouse input to a program.
+            let content = el().grow(1.).w_full().min_h(0.).child(grid);
+            let content = match &t.search {
                 Some(edit) => {
                     let above = if headed { CARD_HEADER + clear } else { 0. } + lead + top;
                     let pane = find::Pane {
@@ -746,19 +753,20 @@ fn pane_card(
                         cell: m.cell,
                         lowered: find::lowered(s, window, block, t),
                     };
-                    c.child(find::apron(block, t, pane, (side, above), fill))
-                        .child(find::bar(
-                            s,
-                            block,
-                            &key,
-                            edit,
-                            t,
-                            pane,
-                            (side, above, foot),
-                        ))
+                    content
+                        .child(find::apron(block, t, pane, fill))
+                        .child(find::bar(s, block, &key, edit, t, pane))
                 }
-                None => c,
-            }
+                None => content,
+            };
+            c.child(
+                body.grow(1.)
+                    .min_h(0.)
+                    .pt(top)
+                    .instant_changes()
+                    .motion(STILL)
+                    .child(content),
+            )
         }
         None => c.child(
             col().grow(1.).center().child(
@@ -792,22 +800,20 @@ fn pane_card(
         Some(strip) => c.child(strip.pin(None, Some(8.), Some(12.), None)),
         None => c,
     };
-    let c = if !headed && !searching && s.settings.pane_header == PaneHeader::OnHover {
-        c.child(pane_header::reveal_band(
-            block,
-            pane_header::clearance(s, rect),
-        ))
-    } else {
-        c
-    };
-    if placement == Placement::Floating {
-        c.child(pane_header::floating(
-            header(s, window, block, rect[2], focused, m),
+    let top = pane_header::clearance(s, rect);
+    let floating = (placement == Placement::Floating).then(|| {
+        pane_header::floating(
+            header(s, window, block, rect[2], focused, m, lead),
             !bleed,
-            pane_header::clearance(s, rect),
-        ))
+            top,
+        )
+    });
+    if !headed && !searching && s.settings.pane_header == PaneHeader::OnHover {
+        // A hover band only sees its own target or descendants. The floating
+        // header stays inside it so showing it does not report a hover leave.
+        c.child(pane_header::reveal_band(block, top).children(floating))
     } else {
-        c
+        c.children(floating)
     }
 }
 
@@ -877,7 +883,12 @@ fn empty(s: &Workspace) -> El {
     };
     col().key("empty").w_full().h_full().center().child(
         glass(
-            col().w(420.).padding(28.).gap(12.).items_center(),
+            col()
+                .w_frac(0.94)
+                .max_w(420.)
+                .padding(28.)
+                .gap(12.)
+                .items_center(),
             16.,
             false,
         )
@@ -893,17 +904,31 @@ fn empty(s: &Workspace) -> El {
         )
         .child(el().h(4.))
         .child(
-            pill(
-                "empty-action",
-                label,
-                Pill::Primary,
-                32.,
-                move |s: &mut Workspace, tx: &mut Tx| {
-                    s.perform(intent.clone(), tx);
-                    tx.blur();
-                },
-            )
-            .preserve_focus_on_press(true),
+            row()
+                .gap(8.)
+                .child(
+                    pill(
+                        "empty-action",
+                        label,
+                        Pill::Primary,
+                        32.,
+                        move |s: &mut Workspace, tx: &mut Tx| {
+                            s.perform(intent.clone(), tx);
+                            tx.blur();
+                        },
+                    )
+                    .preserve_focus_on_press(true),
+                )
+                .children((model.connected && model.selected.is_some()).then(|| {
+                    pill(
+                        "empty-close-session",
+                        "Close session",
+                        Pill::Neutral,
+                        32.,
+                        Workspace::close_session_on_screen,
+                    )
+                    .preserve_focus_on_press(true)
+                })),
         )
         .child(setup),
     )
@@ -944,7 +969,8 @@ pub fn area(s: &Workspace, px: f32) -> El {
     let [ix, iy, iw, ih] = inner(s);
 
     let emit_card = |placement: &layout::Placement| {
-        let rect = if bleed {
+        let card_bleed = pane_header::placement_full_bleed(s, current, placement);
+        let rect = if card_bleed {
             [0., 0., s.area[2], s.area[3]]
         } else {
             card_rect(s, placement.rect)
@@ -959,7 +985,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
         } else {
             CardState::Plain
         };
-        pane_card(
+        let card = pane_card(
             s,
             current,
             &placement.block,
@@ -967,8 +993,41 @@ pub fn area(s: &Workspace, px: f32) -> El {
             &m,
             state,
             is_focus && s.panel.is_none(),
-            bleed || s.settings.pane_density == PaneDensity::Compact,
-        )
+            card_bleed,
+        );
+        let card = if drag::tiled_split(current)
+            && let Some(window) = &current.window_id
+        {
+            s.rearrange.measure_item(
+                card,
+                drag::Item::Pane(
+                    s.hosts[s.active].id,
+                    window.clone(),
+                    placement.block.clone(),
+                ),
+            )
+        } else {
+            card
+        };
+        if matches!(&s.rearrange.cue, Some(drag::Cue::Swap(block)) if block == &placement.block) {
+            let radius = if card_bleed || s.settings.pane_density == PaneDensity::Compact {
+                0.
+            } else {
+                CARD_RADIUS
+            };
+            card.child(
+                el().key(format!("pane-drop-target:{}", placement.block))
+                    .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                    .radius(radius)
+                    .continuous_corners()
+                    .border(2., rgb(accent()))
+                    .fill(rgb(accent()).alpha(0.10))
+                    .inert()
+                    .motion(STILL),
+            )
+        } else {
+            card
+        }
     };
 
     let emit_divider = |divider: &layout::Divider| {
@@ -1006,6 +1065,7 @@ pub fn area(s: &Workspace, px: f32) -> El {
             };
             if g.phase == Phase::Down || s.drag.is_none() {
                 s.clear_focus_history_walk();
+                s.cancel_rearrange();
                 s.layer_drag = None;
                 s.drag = Some(DividerDrag {
                     host: s.active,
@@ -1080,7 +1140,7 @@ pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool)
     };
     let line = line.key("divider-line");
     let line = if compact {
-        line.fill(if dragging { rgb(accent()) } else { white(0.18) })
+        line.fill(if dragging { rgb(accent()) } else { tint(0.18) })
     } else if dragging {
         line.radius(1.).fill(rgb(accent())).box_shadow(shadow(
             0.,
@@ -1089,7 +1149,7 @@ pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool)
             rgb(accent()).alpha(0.5),
         ))
     } else {
-        line.radius(1.).fill(white(0.18)).group_opacity(0., 1.)
+        line.radius(1.).fill(tint(0.18)).group_opacity(0., 1.)
     };
     e.cursor(if vertical_line {
         Cursor::ResizeColumn

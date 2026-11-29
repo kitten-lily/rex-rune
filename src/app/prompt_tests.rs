@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn input_prompt(call_id: &str, title: &str) -> Arc<Prompt> {
+pub(super) fn input_prompt(call_id: &str, title: &str) -> Arc<Prompt> {
     Arc::new(Prompt {
         call_id: call_id.into(),
         action: Some("deploy_release".into()),
@@ -626,6 +626,8 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
             mods: Mods::default(),
             pressed: true,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         },
         held_ev.clone(),
         None,
@@ -664,6 +666,8 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
             mods: Mods::default(),
             pressed: false,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         },
         held_ev.clone(),
         None,
@@ -682,7 +686,7 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
     }
     assert!(rt.state.is_prompt_open());
     rt.update(|s, tx| {
-        crate::app::input::on_ime(s, &Ime::Preedit("nihon".into(), None), tx);
+        crate::app::input::on_ime(s, &Ime::Preedit("nihon".into(), None, vec![]), tx);
         crate::app::input::on_ime(s, &Ime::Commit("日本".into()), tx);
         // Defense-in-depth: Term::try_send itself refuses PTY input while prompt is open.
         let key = s.term_key("block:a");
@@ -758,6 +762,8 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
             mods: Mods::default(),
             pressed: true,
             repeat: true,
+            text: None,
+            consumed_mods: Mods::default(),
         },
         held_ev.clone(),
         None,
@@ -768,6 +774,8 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
             mods: Mods::default(),
             pressed: false,
             repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
         },
         held_ev,
         None,
@@ -1379,6 +1387,7 @@ fn capture_scene(
 ) -> Runtime<Workspace> {
     let (mut ws, _host_rx) = tabbed_workspace("single");
     ws.settings.chrome_theme = theme;
+    ws.sync_chrome(&mut rune::Tx::default());
     ws.settings.hosts[0].label = "workstation".into();
     ws.settings.hosts[0].endpoint = "ssh://dev@workstation.ts.net".into();
     ws.hosts[0].connection.model.lock().unwrap().connected = true;
@@ -1398,7 +1407,7 @@ fn capture_scene(
         b"$ rex do deploy_release\r\nWaiting for confirmation on connected clients...",
     );
     setup(&mut ws);
-    let mut rt = Runtime::new(ws, view, size, Env::new(true, 2.));
+    let mut rt = crate::app::fonts::test_runtime(ws, view, size, Env::new(true, 2.));
     rt.on_key = Some(crate::app::input::on_key);
     for _ in 0..24 {
         rt.frame(1. / 60.);

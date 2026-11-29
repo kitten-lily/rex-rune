@@ -1,10 +1,16 @@
-//! Dracula Pro themes built from a user's local, licensed Ghostty checkout.
+//! Dracula Pro themes built from a user's local, licensed Ghostty checkout. Each one is a
+//! terminal theme under `rex/<id>`; a dark one with legible colours is also a chrome theme in
+//! its own group of the theme library.
 
 // Parts of `derive` are used only by `build.rs` (which includes the file by path) or tests.
 #[allow(dead_code)]
 pub mod derive;
 
-use crate::terminal_theme::TerminalTheme;
+use crate::{
+    chrome_theme::{ChromeTheme, PaletteSpec, ResolvedTheme},
+    terminal_theme::TerminalTheme,
+};
+use std::sync::LazyLock;
 
 /// A Dracula Pro theme read from the local checkout at build time.
 pub struct Theme {
@@ -16,6 +22,13 @@ pub struct Theme {
 }
 
 include!(concat!(env!("OUT_DIR"), "/dracula_pro.rs"));
+
+/// Chrome setting ids start with this (`dracula_pro`, `dracula_pro_blade`). A saved one is
+/// kept even by a build without that theme, which draws Midnight in its place.
+pub const CHROME_PREFIX: &str = "dracula_pro";
+
+/// Terminal theme ids start with this, after `rex/`.
+pub const TERMINAL_PREFIX: &str = "dracula-pro";
 
 /// The terminal theme for `t`: every colour straight from its source file.
 pub fn terminal(t: &Theme) -> TerminalTheme {
@@ -41,12 +54,54 @@ pub fn terminal(t: &Theme) -> TerminalTheme {
     }
 }
 
-/// The `THEMES` index of the theme with a chrome palette whose setting id is `setting_id`.
-pub fn chrome_index(setting_id: &str) -> Option<u8> {
-    THEMES
-        .iter()
-        .position(|t| t.chrome.is_some() && t.id.replace('-', "_") == setting_id)
-        .map(|i| i as u8)
+/// The terminal theme whose id (after `rex/`) is `id`.
+pub fn terminal_theme(id: &str) -> Option<TerminalTheme> {
+    THEMES.iter().find(|t| t.id == id).map(terminal)
+}
+
+/// The chrome palette of derived tokens: dark, the card and sidebar on the ground, and the
+/// library's default borders and raised surface.
+pub fn palette(t: &derive::ChromeTokens) -> PaletteSpec {
+    PaletteSpec {
+        dark: true,
+        ground: t.ground,
+        card: t.ground,
+        sidebar: t.ground,
+        popover: t.popover,
+        ink: t.ink,
+        muted: t.muted,
+        accent: t.accent,
+        accent2: t.accent2,
+        live: t.live,
+        warning: t.warning,
+        danger: t.danger,
+        on_accent: t.on_accent,
+        terminal_selection: t.terminal_selection,
+        border_subtle: None,
+        border_strong: None,
+        surface_raised: None,
+    }
+}
+
+/// Every theme with a chrome palette, as theme library entries, in `THEMES` order.
+pub fn chromes() -> &'static [(ChromeTheme, ResolvedTheme)] {
+    static CHROMES: LazyLock<Vec<(ChromeTheme, ResolvedTheme)>> = LazyLock::new(|| {
+        THEMES
+            .iter()
+            .filter_map(|t| {
+                let tokens = t.chrome.as_ref()?;
+                Some((
+                    ChromeTheme::from_id(&t.id.replace('-', "_")),
+                    ResolvedTheme {
+                        palette: palette(tokens),
+                        terminal: terminal(t),
+                        name: t.name.to_owned(),
+                    },
+                ))
+            })
+            .collect()
+    });
+    &CHROMES
 }
 
 #[cfg(test)]
@@ -110,21 +165,26 @@ mod generate_tests {
     }
 
     #[test]
-    fn builtins_pair_chromes_by_index() {
+    fn a_dark_file_has_a_chrome_and_a_light_one_does_not() {
         let (pro, alucard) = (fixture("pro"), fixture("alucard"));
-        let c = Checkout::new("builtins", &[("pro", &pro), ("alucard", &alucard)]);
+        let c = Checkout::new("chromes", &[("pro", &pro), ("alucard", &alucard)]);
         let out = generate(Some(&c.0));
-        assert!(out.code.contains("pub static BUILTINS"));
-        assert!(
-            out.code
-                .contains("chrome: Some(crate::settings::ChromeTheme::Generated(0))")
-        );
-        assert!(out.code.contains("chrome: None, theme: ||"));
-        assert!(
-            generate(None)
-                .code
-                .contains("BUILTINS: &[crate::terminal_theme::Builtin] = &[]")
-        );
+        assert_eq!((out.themes, out.chromes), (2, 1));
+        assert!(out.code.contains("chrome: Some("));
+        assert!(out.code.contains("chrome: None"));
+    }
+
+    #[test]
+    fn generated_chromes_join_the_library_and_keep_their_ids() {
+        for (id, theme) in super::chromes() {
+            assert!(id.id().starts_with(super::CHROME_PREFIX));
+            assert_eq!(super::ChromeTheme::from_id(id.id()), *id);
+            assert!(theme.palette.dark);
+            assert_eq!(theme.palette.card, theme.palette.ground);
+        }
+        // A build without the theme keeps a saved id, so a later build can draw it again.
+        let missing = super::ChromeTheme::from_id("dracula_pro_not_built");
+        assert_eq!(missing.id(), "dracula_pro_not_built");
     }
 
     #[test]

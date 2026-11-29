@@ -350,10 +350,13 @@ impl Workspace {
         ) && self.prompts.open_prompt().is_some()
     }
 
-    /// Keep direct terminal commands inert while a prompt or Ports owns the keyboard.
+    /// Keep direct terminal commands inert while a prompt or a session inspector is open.
     pub(super) fn sync_panel_terminal_guard(&mut self) {
-        let open = self.is_prompt_open() || self.ports_target().is_some();
+        let open = self.is_prompt_open() || self.session_inspector_open();
         for term in self.terminals.values_mut() {
+            if open && !term.panel_blocks_input {
+                term.clear_local_echo();
+            }
             term.panel_blocks_input = open;
         }
     }
@@ -1086,7 +1089,8 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
     let Some(active) = s.prompts.open_prompt() else {
         return super::popups::overlay();
     };
-    let k = kit();
+    let palette = palette();
+    let k = palette.kit();
     let now = Instant::now();
     let prompt = &active.prompt;
     let is_pick = matches!(prompt.kind, PromptKind::Pick { .. });
@@ -1138,7 +1142,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         .size(24., 24.)
         .center()
         .radius(8.)
-        .hover(white(0.08))
+        .hover(tint(0.08))
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
@@ -1272,8 +1276,8 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                 .center_y()
                 .radius(8.)
                 .continuous_corners()
-                .fill(white(0.045))
-                .border(1., white(0.1))
+                .fill(tint(0.045))
+                .border(1., tint(0.1))
                 .child(
                     TextInput::new(&active.edit)
                         .placeholder(placeholder)
@@ -1356,6 +1360,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     program: None,
+                                    leading: None,
                                     icon: Some(&PLUS),
                                     subtitle: None,
                                     label: &label,
@@ -1390,6 +1395,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     program: None,
+                                    leading: None,
                                     icon: Some(icon_for(item.icon)),
                                     subtitle: item.subtitle.as_deref(),
                                     label: &item.title,

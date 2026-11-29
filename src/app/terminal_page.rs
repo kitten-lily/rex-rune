@@ -14,7 +14,7 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::settings::{
-    terminal::{CursorStyle, OptionKey, SelectionColor, TerminalConfig},
+    terminal::{CursorStyle, LocalEcho, OptionKey, SelectionColor, TerminalConfig},
     typography::FontStyle,
 };
 use rune::{El, TextStyle, col, row, text};
@@ -90,7 +90,7 @@ fn toggle(key: &str, label: &str, on: bool, field: fn(&mut TerminalConfig) -> &m
             *value = !*value;
             s.save();
         })
-        .build(kit())
+        .build(palette().kit())
         .key(key.to_owned())
 }
 
@@ -179,14 +179,27 @@ fn keyboard(s: &Workspace) -> El {
                 .iter()
                 .position(|key| *key == s.settings.terminal.option_key)
                 .unwrap_or_default(),
-            |s, i, tx| {
+            |s, i, _| {
                 s.settings.terminal.option_key = OptionKey::ALL[i.min(OptionKey::ALL.len() - 1)];
                 s.save();
-                s.sync_option_key(tx, false);
             },
         )
     });
-    section("Keyboard", [card(option.into_iter().chain([hints]))])
+    let local_echo = select_row(
+        "local-echo",
+        "Local echo",
+        "Show pending keystrokes while waiting for the server to echo them.",
+        &LocalEcho::ALL.map(LocalEcho::name),
+        LocalEcho::ALL
+            .iter()
+            .position(|mode| *mode == s.settings.terminal.local_echo)
+            .unwrap_or_default(),
+        |s, i, _| s.set_local_echo(LocalEcho::ALL[i.min(LocalEcho::ALL.len() - 1)]),
+    );
+    section(
+        "Keyboard",
+        [card(option.into_iter().chain([hints, local_echo]))],
+    )
 }
 
 /// The choice at `index` of a selection colour's list.
@@ -538,7 +551,7 @@ pub fn terminal(s: &Workspace) -> El {
                         .on_toggle(|s: &mut Workspace| {
                             s.set_show_recent_paths(!s.settings.terminal.show_recent_paths);
                         })
-                        .build(kit())
+                        .build(palette().kit())
                         .key("show-recent-paths"),
                 )]),
                 footnote(
@@ -566,6 +579,18 @@ impl Workspace {
         self.settings.terminal.cursor_style = style;
         for term in self.terminals.values_mut() {
             term.set_cursor_style(style.shape());
+        }
+        self.save();
+    }
+
+    /// Whether typed characters are predicted locally before the server echoes them.
+    pub fn set_local_echo(&mut self, mode: LocalEcho) {
+        self.settings.terminal.local_echo = mode;
+        for host in &self.hosts {
+            host.model.rtt.enable(mode != LocalEcho::Off);
+        }
+        for term in self.terminals.values_mut() {
+            term.set_local_echo(mode);
         }
         self.save();
     }

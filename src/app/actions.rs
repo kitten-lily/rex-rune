@@ -51,6 +51,7 @@ enum Handler {
     SwitchSession,
     LastSession,
     Ports,
+    ProgramResume,
     StopServer,
     SelectSession,
     NewSession,
@@ -145,6 +146,7 @@ specs! {
     "session.switch" => SwitchSession,
     LAST_SESSION => LastSession,
     super::ports::ACTION => Ports,
+    super::program_resume::ACTION => ProgramResume,
     super::server_page::STOP => StopServer,
     SELECT_SESSION => SelectSession,
     "session.new" => NewSession,
@@ -305,7 +307,7 @@ impl Spec {
                 "Only the person at this computer can choose a file to download; nothing a host sends can start one.",
             ),
             Palette | Settings | Search | SwitchSession | StopServer | PaneActions | Shortcuts
-            | Ports => {
+            | Ports | ProgramResume => {
                 Remote::Never("Only the person at this computer can open dialogs and popups.")
             }
             ZoomIn | ZoomOut | ZoomReset => Remote::Never(
@@ -380,9 +382,11 @@ impl Spec {
             self.handler,
             Handler::Download
                 | Handler::Ports
+                | Handler::ProgramResume
                 | Handler::InsertPath
                 | Handler::GoToDirectory
                 | Handler::StopServer
+                | Handler::CloseSession
                 | Handler::UndoClose
                 | Handler::FocusHistoryReverse
         )
@@ -470,6 +474,7 @@ impl Spec {
             Handler::SwitchSession => "Switch session",
             Handler::LastSession => "Last session",
             Handler::Ports => "Show listening ports",
+            Handler::ProgramResume => "Show program resume",
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
             Handler::NewSession => "New session",
@@ -563,6 +568,7 @@ impl Spec {
             | Handler::SwitchSession
             | Handler::LastSession
             | Handler::Ports
+            | Handler::ProgramResume
             | Handler::SelectSession
             | Handler::GotoTab
             | Handler::NextSession
@@ -807,6 +813,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::SwitchSession => s.picker(true),
         Handler::LastSession => s.last_session(tx),
         Handler::Ports => s.show_ports(s.focused_block()),
+        Handler::ProgramResume => s.show_program_resume(None),
         Handler::StopServer => s.stop_server(),
         Handler::SelectSession => {
             let visit = s.session_visit(s.active, args);
@@ -852,7 +859,11 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
             if s.yank_copy_mode_selection() {
                 return true;
             }
-            if let Some(text) = s.active_terminal().and_then(|t| t.copy_text()) {
+            if let Some(text) = s
+                .active_terminal()
+                .and_then(|t| t.copy_text())
+                .filter(|t| !t.is_empty())
+            {
                 tx.copy(text);
             }
         }

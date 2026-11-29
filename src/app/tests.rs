@@ -14,6 +14,8 @@ mod copy_mode_tests;
 mod directory_tests;
 #[path = "ports_tests.rs"]
 mod ports_tests;
+#[path = "program_resume_tests.rs"]
+mod program_resume_tests;
 // These fixtures exercise Unix process identity and the POSIX download store.
 #[cfg(unix)]
 #[path = "downloads_tests.rs"]
@@ -62,6 +64,8 @@ mod remote_session_tests;
 mod remote_tests;
 #[path = "server_page_tests.rs"]
 mod server_page_tests;
+#[path = "session_close_tests.rs"]
+mod session_close_tests;
 #[path = "settings_nav_tests.rs"]
 mod settings_nav_tests;
 #[path = "settings_tests.rs"]
@@ -99,7 +103,7 @@ mod workspace_fixes_tests;
 use super::{
     panel::{Form, Intent, PanelKind, SessionAction},
     placeholder, view,
-    workspace::Workspace,
+    workspace::{StartupSession, Workspace},
 };
 use clap::Parser;
 use rex_rune::{
@@ -108,6 +112,11 @@ use rex_rune::{
     terminal_theme::ThemeDirs,
 };
 use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+
+#[path = "appearance_tests.rs"]
+mod appearance_tests;
+#[path = "drag_tests.rs"]
+mod drag_tests;
 
 fn workspace() -> Workspace {
     workspace_hosts(1)
@@ -190,6 +199,167 @@ fn a_relaunched_window_borrows_the_first_windows_settings_folder() {
     );
 }
 
+fn offline_launch(
+    args: &[&str],
+    settings: Settings,
+    path: std::path::PathBuf,
+    env_endpoint: Option<&str>,
+) -> (Workspace, Vec<StartupSession>) {
+    use super::workspace::{HostId, HostState};
+    let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
+    let mut startup = Vec::new();
+    let ws = Workspace::new_with_connector(
+        Options::parse_from(args),
+        settings,
+        path,
+        handle,
+        None,
+        env_endpoint,
+        |ws, index, explicit| {
+            startup.push(ws.startup_session(index, explicit));
+            ws.hosts.push(HostState {
+                id: HostId(index as u64),
+                connection: HostConnection {
+                    model: Default::default(),
+                    commands: flume::unbounded().0,
+                    wake: flume::unbounded().1,
+                },
+                model: Default::default(),
+                prefetch: Default::default(),
+                keymap_notices: Default::default(),
+                session_close_checks: Default::default(),
+            });
+        },
+    );
+    (ws, startup)
+}
+
+fn selecting(session: &str) -> StartupSession {
+    StartupSession {
+        preferred: Some(session.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn launch_after_removing_local_host_uses_the_saved_ssh_host_unless_overridden() {
+    let local = rex_rune::platform::local::default_socket_endpoint();
+    let remote = "ssh://user@example.invalid";
+    let mut settings = Settings::default();
+    settings.hosts[0].endpoint = local.clone();
+    settings.hosts.push(Host {
+        label: "Remote".into(),
+        endpoint: remote.into(),
+        shell: Some("fish".into()),
+        ..settings.hosts[0].clone()
+    });
+    settings.sessions.insert(remote.into(), "previous".into());
+    let scratch = super::scratch::Folder::new("launch-host");
+    let path = scratch.join("workspace.json");
+    let (mut first, _) = offline_launch(&["rex-rune"], settings, path.clone(), None);
+    assert_eq!(first.settings.hosts[first.active].endpoint, local);
+    first.remove_host(0, &mut rune::Tx::default());
+
+    let relaunch =
+        |args: &[&str]| offline_launch(args, Settings::load(&path).unwrap(), path.clone(), None);
+    for (args, expected) in [
+        (&["rex-rune"][..], selecting("previous")),
+        (&["rex-rune", "--session", "work"][..], selecting("work")),
+        (
+            &["rex-rune", "--new", "foo"][..],
+            StartupSession {
+                preferred: None,
+                create: Some(("foo".into(), Some("fish".into()))),
+            },
+        ),
+    ] {
+        let (ws, startup) = relaunch(args);
+        assert_eq!(ws.settings.hosts.len(), 1);
+        assert_eq!(ws.settings.hosts[ws.active].endpoint, remote);
+        assert_eq!(startup, [expected]);
+    }
+
+    for (endpoint, label) in [
+        (local.as_str(), rex_rune::settings::local_host_label()),
+        ("ssh://other", "other".into()),
+    ] {
+        let (ws, startup) = relaunch(&["rex-rune", "--endpoint", endpoint]);
+        assert_eq!(ws.settings.hosts.len(), 2);
+        assert_eq!(ws.settings.hosts[ws.active].endpoint, endpoint);
+        assert_eq!(ws.settings.hosts[ws.active].label, label);
+        assert_eq!(startup, [selecting("previous"), StartupSession::default()]);
+    }
+
+    let (mut explicit, _) = relaunch(&["rex-rune", "--endpoint", "ssh://other"]);
+    explicit.save();
+    let (ws, startup) = relaunch(&["rex-rune", "--session", "work"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, "ssh://other");
+    assert_eq!(startup, [selecting("previous"), selecting("work")]);
+}
+
+#[test]
+fn rex_server_overrides_the_saved_host_and_endpoint_flag_overrides_rex_server() {
+    let mut settings = Settings::default();
+    let saved = "ssh://saved";
+    let env = "ssh://from-env";
+    let cli = "ssh://from-flag";
+    settings.hosts[0].endpoint = saved.into();
+    settings.last_host = Some(saved.into());
+    settings.sessions.insert(saved.into(), "previous".into());
+    let scratch = super::scratch::Folder::new("launch-env");
+    let launch = |args: &[&str]| {
+        offline_launch(
+            args,
+            settings.clone(),
+            scratch.join("workspace.json"),
+            Some(env),
+        )
+    };
+
+    let (ws, startup) = launch(&["rex-rune", "--new", "foo"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, env);
+    assert_eq!(
+        startup,
+        [
+            selecting("previous"),
+            StartupSession {
+                preferred: None,
+                create: Some(("foo".into(), None)),
+            },
+        ]
+    );
+
+    let (ws, startup) = launch(&["rex-rune", "--endpoint", cli, "--session", "work"]);
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[ws.active].endpoint, cli);
+    assert_eq!(startup, [selecting("previous"), selecting("work")]);
+}
+
+#[test]
+fn launch_with_no_configured_hosts_seeds_the_local_host() {
+    let scratch = super::scratch::Folder::new("launch-empty");
+    let (ws, _) = offline_launch(
+        &["rex-rune"],
+        Settings {
+            hosts: Vec::new(),
+            ..Settings::default()
+        },
+        scratch.join("workspace.json"),
+        None,
+    );
+    assert_eq!(ws.settings.hosts.len(), 1);
+    assert_eq!(
+        ws.settings.hosts[ws.active].endpoint,
+        rex_rune::platform::local::default_socket_endpoint()
+    );
+    assert_eq!(
+        ws.settings.hosts[ws.active].label,
+        rex_rune::settings::local_host_label()
+    );
+}
+
 #[test]
 fn the_window_size_is_saved_once_a_resize_settles_but_not_when_maximized_or_full_screen() {
     use std::time::{Duration, Instant};
@@ -261,7 +431,7 @@ fn window_layout_remembers_window_points_not_interface_zoom() {
     rt.state.resized = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
     rt.state.save_window_size();
     assert_eq!(rt.state.settings.window_size, Some([1200., 800.]));
-    rt.set_window_maximized(true);
+    rt.set_maximized(true);
     rt.set_viewport((1600., 1000.), 1.);
     for _ in 0..4 {
         rt.frame(1. / 60.);
@@ -285,7 +455,10 @@ fn a_full_screen_window_keeps_no_size_and_has_no_resize_edges() {
             .count()
     };
     assert_eq!(bands(&rt), 7);
-    rt.set_window_full_screen(true);
+    rt.pointer_down(2., 240.);
+    assert_eq!(rt.take_resize_action(), Some(rune::ResizeEdge::West));
+    rt.pointer_up(2., 240.);
+    rt.set_full_screen(true);
     rt.set_viewport((1920., 1080.), 1.);
     for t in 1..5 {
         rt.frame(f64::from(t));
@@ -296,7 +469,7 @@ fn a_full_screen_window_keeps_no_size_and_has_no_resize_edges() {
         "the screen's size is not the window's"
     );
     assert_eq!(bands(&rt), 0);
-    rt.set_window_full_screen(false);
+    rt.set_full_screen(false);
     rt.set_viewport((1100., 700.), 1.);
     for t in 5..9 {
         rt.frame(f64::from(t));
@@ -1117,7 +1290,7 @@ fn requests(rx: &flume::Receiver<HostCommand>) -> Vec<(String, String, serde_jso
             HostCommand::Request { method, payload } => {
                 Some((method, payload["session_id"].as_str()?.to_owned(), payload))
             }
-            HostCommand::Close { kind, payload } => Some((
+            HostCommand::Close { kind, payload, .. } => Some((
                 kind.method().into(),
                 payload["session_id"].as_str()?.to_owned(),
                 payload,
@@ -1526,8 +1699,8 @@ fn zoom_in_a_query_keeps_text_and_small_windows_keep_their_layout_floor() {
 }
 
 fn runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
-    let mut rt = Runtime::new(ws, view, size, Env::new(true, 1.));
-    rt.on_key = Some(super::input::on_key);
+    let mut rt = super::fonts::test_runtime(ws, view, size, Env::new(true, 1.));
+    rt.on_key = Some(super::input::on_window_key);
     for _ in 0..4 {
         rt.frame(1. / 60.);
     }
@@ -1800,9 +1973,9 @@ fn about_is_keyboard_reachable_and_opens_links_and_copies_details() {
 fn about_only_reports_the_connected_active_hosts_api() {
     let mut ws = workspace_hosts(2);
     ws.hosts[0].model.connected = true;
-    ws.hosts[0].model.protocol.api_revision = 12;
+    ws.hosts[0].model.protocol.api_revision = Some(12);
     ws.hosts[1].model.connected = true;
-    ws.hosts[1].model.protocol.api_revision = 11;
+    ws.hosts[1].model.protocol.api_revision = Some(11);
     assert!(super::about::version_info(&ws).contains("Server API revision: 12"));
     ws.active = 1;
     assert!(super::about::version_info(&ws).contains("Server API revision: 11"));
@@ -2110,23 +2283,32 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
             .collect::<Vec<_>>()
     };
     let row = |label: &str, group: &str, current| (label.to_owned(), group.to_owned(), current);
-    let mut expected = vec![
-        row("Follow server", "Server", true),
-        row("Rex default colours", "Server", false),
-        row("Follow chrome", "Built in", false),
-        row("Midnight", "Built in", false),
-        row("Rosé Pine", "Built in", false),
-        row("Rosé Pine Moon", "Built in", false),
-        row("Gruvbox Dark", "Built in", false),
-    ];
-    expected.extend(
-        rex_rune::dracula_pro::BUILTINS
-            .iter()
-            .map(|b| row(b.name, "Built in", false)),
+    let all = rows(&rt.state);
+    let generated = rex_rune::dracula_pro::THEMES.len();
+    assert_eq!(all.len(), 55 + generated);
+    assert_eq!(
+        all[..4],
+        [
+            row("Follow server", "Server", true),
+            row("Rex default colours", "Server", false),
+            row("Follow chrome", "Built in", false),
+            row("S2Code Dark", "Built in", false)
+        ]
     );
-    expected.push(row("Rex Test Mocha", "Dark", false));
-    expected.push(row("Paper", "Light", false));
-    assert_eq!(rows(&rt.state), expected);
+    assert_eq!(
+        all[53..53 + generated],
+        rex_rune::dracula_pro::THEMES
+            .iter()
+            .map(|t| row(t.name, "Dracula Pro", false))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        all[53 + generated..],
+        [
+            row("Rex Test Mocha", "Dark", false),
+            row("Paper", "Light", false)
+        ]
+    );
     press(&mut rt, Key::Escape);
     assert!(
         matches!(
@@ -2139,7 +2321,7 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
 
     click(&mut rt, "terminal-theme");
     rt.update(|s, _| {
-        s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("mocha");
+        s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("rex test mocha");
         s.query_changed();
     });
     assert_eq!(rows(&rt.state), [row("Rex Test Mocha", "Dark", false)]);
@@ -4215,7 +4397,7 @@ fn a_sidebar_tabs_menu_rename_and_middle_click_act_on_its_own_session() {
                     payload["window_id"].as_str()?,
                     payload["label"].as_str().unwrap_or("-")
                 )),
-                HostCommand::Close { kind, payload } => Some(format!(
+                HostCommand::Close { kind, payload, .. } => Some(format!(
                     "{} {} {} -",
                     kind.method(),
                     payload["session_id"].as_str()?,
@@ -4366,6 +4548,8 @@ fn declared(host: &flume::Receiver<HostCommand>) -> Vec<Option<rexrs::api::termi
 fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_chosen() {
     use rex_rune::{settings::ChromeTheme, terminal_theme::TerminalTheme};
     let mut ws = workspace_hosts(2);
+    ws.theme_dirs.user = None;
+    ws.theme_dirs.system.clear();
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
@@ -4375,7 +4559,7 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
     click(&mut rt, "chrome-theme");
     assert!(matches!(
         rt.state.panel.as_ref().map(|p| &p.kind),
-        Some(PanelKind::Chromes)
+        Some(PanelKind::Chromes(super::appearance::ChromeSlot::Manual))
     ));
     let rows: Vec<_> = rt
         .state
@@ -4383,13 +4567,27 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
         .into_iter()
         .map(|e| (e.label, e.current))
         .collect();
-    assert_eq!(
-        rows,
-        ChromeTheme::all()
-            .into_iter()
-            .map(|c| (c.name().to_owned(), c == ChromeTheme::Midnight))
-            .collect::<Vec<_>>()
-    );
+    let generated = rex_rune::dracula_pro::chromes().len();
+    assert_eq!(rows.len(), 50 + generated);
+    assert_eq!(rows[0], ("S2Code Dark".to_string(), false));
+    assert_eq!(rows[1], ("Midnight".to_string(), true));
+    assert_eq!(rows[35].0, "Catppuccin Latte");
+    for (query, count) in [
+        ("light", 15),
+        ("rose_pine", 2),
+        ("Rosé Pine", 2),
+        ("no matching theme", 0),
+        ("", 50 + generated),
+    ] {
+        rt.update(|s, _| {
+            s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new(query);
+            s.query_changed();
+        });
+        assert_eq!(rt.state.entries().len(), count, "{query}");
+    }
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
     let rose = rt
         .elements()
         .into_iter()
@@ -4419,7 +4617,10 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
         super::theme::rgb(0x191724),
         "the ground changes in one frame, without a spring"
     );
-    assert_eq!(super::theme::kit().c.page, super::theme::rgb(0x191724));
+    assert_eq!(
+        super::theme::palette().kit().c.page,
+        super::theme::rgb(0x191724)
+    );
     let s = &rt.state.settings;
     assert_eq!(s.chrome_theme, ChromeTheme::RosePine);
     assert_eq!(
@@ -4478,17 +4679,17 @@ fn a_missing_dracula_pro_terminal_theme_follows_the_chrome_in_session() {
     let mut ws = relaunch(&ws);
     let host = capture_host(&mut ws, 0);
     assert!(
-        ws.term_theme == Some((paired(ChromeTheme::RosePine).theme)()),
+        ws.term_theme == Some(paired(&ChromeTheme::RosePine).theme()),
         "the missing theme starts as the chrome's pair"
     );
     ws.set_chrome(ChromeTheme::GruvboxDark, &mut rune::Tx::default());
     assert!(
-        ws.term_theme == Some((paired(ChromeTheme::GruvboxDark).theme)()),
+        ws.term_theme == Some(paired(&ChromeTheme::GruvboxDark).theme()),
         "switching chrome moves the terminal theme in the same session"
     );
     assert_eq!(
         declared(&host),
-        [Some((paired(ChromeTheme::GruvboxDark).theme)().args())]
+        [Some(paired(&ChromeTheme::GruvboxDark).theme().args())]
     );
     ws.perform(Intent::ChooseTheme, &mut rune::Tx::default());
     let current: Vec<_> = ws
@@ -4505,25 +4706,18 @@ fn a_missing_dracula_pro_terminal_theme_follows_the_chrome_in_session() {
 
 #[test]
 fn a_routine_save_keeps_an_unavailable_chrome() {
-    use rex_rune::settings::ChromeTheme;
     let ws = workspace();
     std::fs::write(
         &ws.settings_path,
-        r#"{"chrome_theme": "not_a_real_chrome"}"#,
+        r#"{"chrome_theme": "dracula_pro_not_built"}"#,
     )
     .unwrap();
     let mut s = relaunch(&ws);
-    assert!(matches!(
-        s.settings.chrome_theme,
-        ChromeTheme::Unavailable(_)
-    ));
-    assert_eq!(
-        super::theme::palette_of(s.settings.chrome_theme).ground,
-        0x001528
-    );
+    assert_eq!(s.settings.chrome_theme.id(), "dracula_pro_not_built");
+    assert_eq!(s.chrome.palette.ground, 0x001528, "drawn as Midnight");
     s.save();
     let saved = std::fs::read_to_string(&s.settings_path).unwrap();
-    assert!(saved.contains("not_a_real_chrome"), "{saved}");
+    assert!(saved.contains("dracula_pro_not_built"), "{saved}");
     s.perform(Intent::ChooseChrome, &mut rune::Tx::default());
     let current: Vec<_> = s
         .entries()
@@ -4538,28 +4732,24 @@ fn a_routine_save_keeps_an_unavailable_chrome() {
 #[cfg(rex_dracula_pro_chrome)]
 #[test]
 fn a_dracula_pro_chrome_applies_and_brings_its_terminal_theme() {
-    use rex_rune::{settings::ChromeTheme, terminal_theme::paired};
-    let chrome = ChromeTheme::all()
-        .into_iter()
-        .find(|c| matches!(c, ChromeTheme::Generated(_)))
+    use rex_rune::settings::ChromeTheme;
+    let (chrome, resolved) = rex_rune::dracula_pro::chromes()
+        .first()
         .expect("a generated chrome");
-    let ChromeTheme::Generated(i) = chrome else {
-        unreachable!()
-    };
-    let tokens = rex_rune::dracula_pro::THEMES[i as usize].chrome.unwrap();
+    let ground = resolved.palette.ground;
     let mut ws = workspace_hosts(1);
     let host = capture_host(&mut ws, 0);
     let mut rt = runtime(ws);
-    rt.update(|s, tx| s.perform(Intent::Chrome(chrome), tx));
+    rt.update(|s, tx| s.perform(Intent::Chrome(chrome.clone()), tx));
     rt.frame(1. / 60.);
-    assert_eq!(rt.state.settings.chrome_theme, chrome);
+    assert_eq!(&rt.state.settings.chrome_theme, chrome);
     assert!(
-        super::theme::kit().c.page == super::theme::rgb(tokens.ground),
+        super::theme::palette().kit().c.page == super::theme::rgb(ground),
         "the kit's page differs from the chrome's ground"
     );
-    let theme = (paired(chrome).theme)();
+    let theme = resolved.terminal.clone();
     assert!(
-        theme.background == Some(tokens.ground),
+        theme.background == Some(ground),
         "the paired theme's background differs from the chrome's ground"
     );
     assert!(
@@ -4571,9 +4761,9 @@ fn a_dracula_pro_chrome_applies_and_brings_its_terminal_theme() {
         "the declared terminal theme differs from the chrome's pair"
     );
     let again = relaunch(&rt.state);
-    assert_eq!(again.settings.chrome_theme, chrome);
+    assert_eq!(&again.settings.chrome_theme, chrome);
     assert!(
-        again.term_colors().background == tokens.ground,
+        again.term_colors().background == ground,
         "the relaunched terminal background differs from the chrome's ground"
     );
     rt.update(|s, tx| s.perform(Intent::Chrome(ChromeTheme::Midnight), tx));
@@ -7531,4 +7721,81 @@ fn the_switcher_names_its_highlighted_row_to_assistive_technology() {
         Some(serde_json::json!(format!("entry:{}", first + 1))),
         "moving the highlight moves the active descendant"
     );
+}
+
+/// Identical real-font views for comparing sidebar, terminal and tab surfaces.
+#[test]
+#[ignore = "run individually with REX_TEST_SNAP_DIR"]
+fn chrome_palette_gallery_draw() {
+    use pane_verb_tests::{Camera, framed_terminal};
+    use rex_rune::settings::{ChromeTheme, interface::TabIconColor};
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let mut camera = Camera::new().unwrap();
+    for id in ["midnight", "catppuccin_latte", "merino-light", "s2-dark"] {
+        let chrome = ChromeTheme::from_id(id);
+        let (sample, _host) = tabbed_workspace("single");
+        let mut ws = workspace_hosts(5);
+        ws.hosts[0].model = sample.hosts[0].model.clone();
+        for (i, name) in ["Studio", "Build host", "MacBook", "Relay", "Workshop"]
+            .into_iter()
+            .enumerate()
+        {
+            ws.settings.hosts[i].label = name.into();
+            ws.settings.hosts[i].collapsed = i != 0;
+            ws.hosts[i].model.connected = true;
+        }
+        let m = &mut ws.hosts[0].model;
+        let view = m.views.get_mut("s").unwrap();
+        view.label = Some("wandering-creek".into());
+        view.windows.truncate(1);
+        view.windows[0].label = Some("studio: ~/src".into());
+        m.sessions[0].label = "wandering-creek".into();
+        for name in ["release-notes", "dotfiles"] {
+            let mut item = session(name);
+            item.label = name.into();
+            m.sessions.push(item);
+        }
+        m.programs.insert("block:a".into(), "zsh".into());
+        ws.settings.chrome_theme = chrome.clone();
+        ws.sync_chrome(&mut rune::Tx::default());
+        ws.term_theme = Some(chrome.preset().theme());
+        ws.settings.interface.tab_icon_color = TabIconColor::Always;
+        ws.sidebar.toggle();
+        let theme = ws.term_theme.as_ref().unwrap();
+        let mut output = format!("\x1b]11;#{:06x}\x07", theme.background.unwrap());
+        if let Some(fg) = theme.foreground {
+            output.push_str(&format!("\x1b]10;#{fg:06x}\x07"));
+        }
+        output.push_str("studio:~/src $ git branch --show-current\r\nmaster\r\nstudio:~/src $ ");
+        let (sender, _sent) = flume::unbounded();
+        framed_terminal(&mut ws, "block:a", &sender, output.as_bytes());
+        let fonts = super::fonts::load("IBM Plex Mono", &[]);
+        let mut rt = Runtime::with_text(
+            ws,
+            super::view,
+            (1280., 800.),
+            Env::new(chrome.preset().palette.dark, 1.),
+            rune::text::TextSystem::new(fonts.files, fonts.families),
+        );
+        rt.set_srgb_blend(true);
+        let settle = |rt: &mut Runtime<Workspace>| {
+            for _ in 0..75 {
+                rt.frame(1. / 60.);
+            }
+        };
+        settle(&mut rt);
+        camera.snap(&mut rt, &format!("{}-main", id.replace('_', "-")));
+        if id == "s2-dark" {
+            rt.update(|s, tx| s.perform(Intent::Settings, tx));
+            settle(&mut rt);
+            click(&mut rt, "chrome-theme");
+            // A cross-polarity family makes both group headings visible in one capture.
+            rt.update(|s, _| {
+                s.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("Catppuccin");
+                s.query_changed();
+            });
+            settle(&mut rt);
+            camera.snap(&mut rt, "theme-picker");
+        }
+    }
 }

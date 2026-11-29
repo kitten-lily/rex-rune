@@ -147,7 +147,7 @@ fn identity(s: &Workspace) -> El {
             .pr(8.)
             .gap(9.)
             .center_y()
-            .hover(white(0.08))
+            .hover(tint(0.08))
             .help(format!(
                 "{session} · {host} · {}",
                 s.shortcut_help("Switch session", "session.switch")
@@ -264,15 +264,14 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                     el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
                         .radius(8.)
                         .continuous_corners()
-                        .fill(white(0.11))
-                        .box_shadow(shadow(0., 1., 3., black(0.35)))
-                        .box_shadow(inset(1., white(0.09)))
+                        .fill(tint(0.11))
+                        .border(1., palette().border_strong.map_or_else(|| tint(0.13), rgb))
                         .matched(format!("tab-pill:{session}"))
                         .transition(no_presence())
                         .motion(SNAPPY),
                 );
             } else {
-                tab_el = tab_el.radius(8.).hover(white(0.05));
+                tab_el = tab_el.radius(8.).hover(tint(0.05));
             }
             tab_el = tab_icons::append(
                 tab_el,
@@ -320,7 +319,17 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             if s.tab_targeted(s.active, &id) {
                 tab_el = tab_el.child(target_ring(&id, 8.));
             }
-            names = names.child(tab_el);
+            let item = super::drag::Item::Tab(
+                super::drag::Rail::Toolbar,
+                s.hosts[s.active].id,
+                session.clone(),
+                id,
+            );
+            if s.rearrange.dimmed(&item) {
+                tab_el = tab_el.opacity(super::drag::DIM);
+            }
+            let tab_el = s.rearrange.measure_item(tab_el, item.clone());
+            names = names.child(super::drag::attach(tab_el, item));
         }
     }
     if fill {
@@ -346,6 +355,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
             });
         })
         .child(names);
+    strip = s.rearrange.measure_rail(strip, super::drag::Rail::Toolbar);
     let mut track = row()
         .key("tab-track")
         .h(track)
@@ -403,7 +413,7 @@ fn bar_button(
     let hover = if destructive {
         rgb(danger()).alpha(0.22)
     } else {
-        white(0.09)
+        tint(0.09)
     };
     row()
         .key(key.to_owned())
@@ -467,7 +477,7 @@ pub(super) fn download_chip(s: &Workspace) -> El {
             .px(8.)
             .gap(5.)
             .center_y()
-            .hover(white(0.08))
+            .hover(tint(0.08))
             .help(format!("{spoken} · click for the list"))
             .on_layout(|s: &mut Workspace, r| s.downloads.chip = r)
             .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
@@ -608,7 +618,6 @@ pub fn toolbar(s: &Workspace) -> El {
         .gap(8.)
         .center_y()
         .window_drag()
-        .on_secondary_press(|_: &mut Workspace, p, tx| tx.show_window_menu(p.x, p.y))
         .child(chrome_button(
             "toggle-sidebar",
             &SIDEBAR,
@@ -669,7 +678,7 @@ pub fn toolbar(s: &Workspace) -> El {
                         .w(1.)
                         .h(16.)
                         .mx(6.)
-                        .fill(white(0.1))
+                        .fill(tint(0.1))
                 }))
                 .children(s.own_frame.then(|| {
                     bar_button(
