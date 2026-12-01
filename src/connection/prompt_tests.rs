@@ -34,10 +34,10 @@ fn title_and_confirm_fall_back_and_display_labels_cap_by_character() {
     assert_eq!(prompt.placeholder.unwrap(), "界".repeat(80));
     assert_eq!(prompt.value.unwrap(), "界".repeat(4096));
     assert_eq!(prompt.confirm, None);
-    input["prompt"]["title"] = json!("界".repeat(121));
+    input["prompt"]["title"] = json!("界".repeat(MAX_TITLE_CHARS + 1));
     input["prompt"]["confirm"] = json!("界".repeat(25));
     let prompt = parsed(&input).unwrap();
-    assert_eq!(prompt.title, "界".repeat(120));
+    assert_eq!(prompt.title, "界".repeat(MAX_TITLE_CHARS - 1) + "…");
     assert_eq!(prompt.confirm.unwrap(), "界".repeat(24));
     input["prompt"]["confirm"] = json!("\u{2060} ");
     assert_eq!(parsed(&input).unwrap().confirm, None);
@@ -49,11 +49,33 @@ fn title_and_confirm_fall_back_and_display_labels_cap_by_character() {
 }
 
 #[test]
+fn an_agents_long_question_and_option_arrive_whole_and_a_cap_is_marked() {
+    // #10: a question of several sentences and an option carrying a whole command line.
+    let question = "The push to origin/master was refused because the remote has two commits this branch does not have. ".repeat(5) + "Which should I do?";
+    let command = "Runs git push --force-with-lease=master:3de2b149a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6 origin master, which overwrites the remote branch only if it still points at the commit fetched last. (Test only: nothing runs.)";
+    let prompt = parsed(&payload(json!({
+        "kind": "pick", "title": question,
+        "items": [{"id": "force", "title": "Force-push", "subtitle": command}]
+    })))
+    .unwrap();
+    assert_eq!(prompt.title, question);
+    let PromptKind::Pick { items, .. } = &prompt.kind else {
+        panic!("a pick");
+    };
+    assert_eq!(items[0].subtitle.as_deref(), Some(command));
+
+    // Text exactly at a cap is whole and unmarked.
+    let at_cap = "界".repeat(MAX_TITLE_CHARS);
+    let prompt = parsed(&payload(json!({"kind": "input", "title": at_cap}))).unwrap();
+    assert_eq!(prompt.title, at_cap);
+}
+
+#[test]
 fn item_bounds_opaque_ids_and_multiple_excludes_allow_other() {
     let opaque = format!("\u{202e}\x1b{}", "é".repeat(510));
     assert_eq!(opaque.len(), 1024);
     let item = json!({
-        "id": opaque, "title": "界".repeat(201), "subtitle": "界".repeat(201),
+        "id": opaque, "title": "界".repeat(MAX_ITEM_TITLE_CHARS + 1), "subtitle": "界".repeat(MAX_SUBTITLE_CHARS + 1),
         "detail": "界".repeat(33), "selected": true, "icon": "future_icon"
     });
     let mut req = payload(json!({
@@ -70,12 +92,15 @@ fn item_bounds_opaque_ids_and_multiple_excludes_allow_other() {
     };
     assert!(multiple && !allow_other);
     assert_eq!(items[0].id, opaque);
-    assert_eq!(items[0].title, "界".repeat(200));
+    assert_eq!(items[0].title, "界".repeat(MAX_ITEM_TITLE_CHARS - 1) + "…");
     assert_eq!(
         items[0].subtitle.as_deref(),
-        Some("界".repeat(200).as_str())
+        Some(("界".repeat(MAX_SUBTITLE_CHARS - 1) + "…").as_str())
     );
-    assert_eq!(items[0].detail.as_deref(), Some("界".repeat(32).as_str()));
+    assert_eq!(
+        items[0].detail.as_deref(),
+        Some(("界".repeat(31) + "…").as_str())
+    );
     assert_eq!(items[0].icon, Some(PromptIcon::Generic));
     assert_eq!(items[1].icon, Some(PromptIcon::Branch));
     assert!(items[0].selected && !items[1].selected);

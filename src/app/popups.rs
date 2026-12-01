@@ -864,6 +864,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     hover_select: (follows_row
                         || matches!(entry.action, Intent::Command(Run::Config(_))))
                     .then_some(Workspace::select_row),
+                    wrap: false,
                 },
                 i,
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
