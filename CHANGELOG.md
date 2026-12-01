@@ -29,6 +29,7 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 
 ### Fixed
 
+- Script questions (`rex.ui`, such as an agent's AskUserQuestion) show their whole text: the question wraps without a line limit and scrolls on its own under the attribution when it is tall, and each option's title, description and detail wrap in a row that grows to fit, instead of being cut to a tooltip. A question may run to 2,000 characters (was 120) and an option's title and description to 500 and 1,000 (were 200); text past a cap ends in "…" rather than stopping mid-word. ([#10](https://github.com/kitten-lily/rex-rune/issues/10))
 - The active pane's outline is one plain 1 pt accent edge, without the glow, and in Compact density it has the same rounded corners as a Comfortable card instead of square ones. Cards' corners are now plainly circular. From [Aleks Tacconi](https://github.com/Aleks-Tacconi)'s fork.
 - Activity view: a pane with subtasks no longer repeats a subtask's title as its own detail. The detail is the pane's own message; each subtask is listed once, on its own line.
 - Activity view: a pane's reported subtasks are now part of its row, which grows by a line for each, with their titles under the pane's name. They were separate lines indented less than the name that could not be pressed, so they read as rows of their own without an icon or a pane.

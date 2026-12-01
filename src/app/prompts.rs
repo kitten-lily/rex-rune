@@ -7,14 +7,14 @@ use super::{
     dialogs,
     panel::PanelKind,
     theme::*,
-    widgets::{Pill, Row, ScrollFx, glyph, list_row, pill},
+    widgets::{Pill, ROW_WRAP_PAD, Row, ScrollFx, glyph, list_row, pill},
     workspace::{HostId, Workspace},
 };
 use rex_rune::connection::{
     HostCommand,
     prompt::{
-        EndReason, Prompt, PromptAnswer, PromptEvent, PromptEventKind, PromptIcon, PromptKind,
-        ReplyOutcome,
+        EndReason, Prompt, PromptAnswer, PromptEvent, PromptEventKind, PromptIcon, PromptItem,
+        PromptKind, ReplyOutcome,
     },
 };
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
@@ -38,6 +38,37 @@ const PICK_ROW_SINGLE: f32 = 28.;
 const PICK_ROW_SUBTITLE: f32 = 40.;
 const PICK_MAX_VISIBLE_ROWS: usize = 10;
 const PICK_DETAIL_MAX_W: f32 = 96.;
+/// The most of the dialog's height the question takes before it scrolls on its own.
+const TITLE_SHARE: f32 = 0.3;
+
+/// The height `text` takes in `style`, wrapped at `width`.
+fn wrapped_h(text: &str, style: rune::TextStyle, width: f32) -> f32 {
+    rune::text::measure(text, &[], style, Some(width.max(1.))).1
+}
+
+/// The height a pick row takes in a list `width` wide: at least `base`, and enough for its
+/// whole label, subtitle and capped detail, laid out as `list_row` wraps them.
+fn pick_item_height(item: &PromptItem, multiple: bool, width: f32, base: f32) -> f32 {
+    let detail = item.detail.as_deref().unwrap_or("");
+    // Padding, then the check and icon slots and the detail column, each with its gap.
+    let mut text_w = width - 18. - 23. - if multiple { 22. } else { 0. };
+    let mut detail_h = 0.;
+    if !detail.is_empty() {
+        let detail_w = rune::text::measure(detail, &[], ui(11.), None)
+            .0
+            .min(PICK_DETAIL_MAX_W);
+        text_w -= detail_w + 8.;
+        detail_h = wrapped_h(detail, ui(11.), PICK_DETAIL_MAX_W);
+    }
+    // Medium is the selected row's weight and the wider of the two.
+    let label = wrapped_h(&item.title, medium(13.), text_w);
+    let subtitle = item
+        .subtitle
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or(0., |s| wrapped_h(s, ui(11.), text_w));
+    base.max((label + subtitle).max(detail_h) + 2. * ROW_WRAP_PAD)
+}
 
 macro_rules! prompt_icon {
     ($name:ident, $id:literal, $($el:literal),+) => {
@@ -1160,14 +1191,58 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         .child(attribution_words)
         .child(close_x);
 
-    // 2. Script title (medium 15 pt, never the strong 17 pt local-dialog title slot).
-    let title_el = text(prompt.title.clone())
+    // Room the dialog keeps for everything but the question and the options: header rows,
+    // filter, an error of up to two lines, footnote, buttons and gaps, so 640x480 stays
+    // inside the 85% height cap.
+    let title_line = wrapped_h("Ag", medium(15.), inner_w);
+    let has_error = active.error.is_some();
+    let base_reserve = if compact_h {
+        228. - 2. * title_line
+    } else {
+        246. - 4. * title_line
+    } + if has_error { 50. } else { 0. };
+    let pick_row_h = match &prompt.kind {
+        PromptKind::Pick { items, .. }
+            if items
+                .iter()
+                .any(|item| item.subtitle.as_deref().is_some_and(|s| !s.is_empty())) =>
+        {
+            PICK_ROW_SUBTITLE
+        }
+        _ => PICK_ROW_SINGLE,
+    };
+    let min_rows = if compact_h && has_error { 2. } else { 3. };
+    let min_list = if is_pick { pick_row_h * min_rows } else { 0. };
+
+    // 2. Script title (medium 15 pt, never the strong 17 pt local-dialog title slot), whole:
+    // an agent's question can run to several sentences, and the owner answers it. Past its
+    // share of the dialog it scrolls on its own, under the fixed attribution bar.
+    let title_h = wrapped_h(&prompt.title, medium(15.), inner_w);
+    // Whole lines, so the region doesn't end partway through one.
+    let title_cap = ((max_h - 44. - base_reserve - min_list).min(max_h * TITLE_SHARE) / title_line)
+        .floor()
+        .max(2.)
+        * title_line;
+    let title_shown = title_h.min(title_cap);
+    let title_text = text(prompt.title.clone())
         .key("prompt-title")
         .font(medium(15.))
         .color(rgb(ink()))
         .wrap()
-        .max_lines(if compact_h { 2 } else { 4 })
-        .help(prompt.title.clone());
+        .w_full();
+    let title_el = if title_h > title_cap + 1. {
+        col()
+            .key("prompt-title-scroll")
+            .w_full()
+            .h(title_cap)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(10.)
+            .child(title_text)
+    } else {
+        title_text
+    };
 
     // 3. Subline naming the action or host script (each string in its own text element).
     let source_el = match &prompt.action {
@@ -1255,14 +1330,15 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
             sends_typed = *allow_other;
             let rows = filtered_pick_rows(prompt, &active.edit.text);
             can_submit = *multiple || !rows.is_empty();
-            let has_subtitles = items
+            let row_h = pick_row_h;
+            // Rows wrap whole, so each is as tall as its own text.
+            let heights: Vec<f32> = rows
                 .iter()
-                .any(|item| item.subtitle.as_deref().is_some_and(|s| !s.is_empty()));
-            let row_h = if has_subtitles {
-                PICK_ROW_SUBTITLE
-            } else {
-                PICK_ROW_SINGLE
-            };
+                .map(|pick_row| match pick_row {
+                    PickRow::Other(_) => row_h,
+                    PickRow::Item(i) => pick_item_height(&items[*i], *multiple, inner_w, row_h),
+                })
+                .collect();
 
             let placeholder = prompt
                 .placeholder
@@ -1311,23 +1387,14 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                 );
             }
 
-            // Reserve vertical room for header, filter, optional 2-line error, footnote, buttons,
-            // and gaps so 640x480 stays inside the 85% height cap even with wrapped errors.
-            let chrome_reserve =
-                if compact_h { 228. } else { 246. } + if active.error.is_some() { 50. } else { 0. };
-            let min_rows = if compact_h && active.error.is_some() {
-                2.
-            } else {
-                3.
-            };
-            let avail_list_h = (max_h - 44. - chrome_reserve).max(row_h * min_rows);
+            let avail_list_h = (max_h - 44. - base_reserve - title_shown).max(min_list);
             let natural_h = if rows.is_empty() {
                 row_h
             } else {
-                (rows.len().min(PICK_MAX_VISIBLE_ROWS) as f32) * row_h
+                heights.iter().take(PICK_MAX_VISIBLE_ROWS).sum()
             };
             let list_h = natural_h.min(avail_list_h);
-            let total_h = (rows.len() as f32) * row_h;
+            let total_h: f32 = heights.iter().sum();
             let overflow = total_h > list_h + 1.;
 
             let mut list_content = col().w_full();
@@ -1376,6 +1443,8 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     actions: None,
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
+                                    // The owner's own typed answer, already in the field.
+                                    wrap: false,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {
@@ -1402,7 +1471,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     detail: item.detail.as_deref().unwrap_or(""),
                                     detail_max_w: Some(PICK_DETAIL_MAX_W),
                                     keys: &[],
-                                    height: row_h,
+                                    height: heights[row_index],
                                     check: checked,
                                     followup: false,
                                     enabled: true,
@@ -1411,6 +1480,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     actions: None,
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
+                                    wrap: true,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {

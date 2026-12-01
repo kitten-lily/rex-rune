@@ -183,9 +183,30 @@ fn timeout_ms(payload: &Value) -> Option<u64> {
     )
 }
 
+/// The most characters of a question, and of a pick option's title and description, that are
+/// shown. They wrap whole in the dialog, so these only bound a runaway script, not the layout:
+/// an agent's question runs to several sentences, and an option can carry a full command line.
+pub const MAX_TITLE_CHARS: usize = 2000;
+pub const MAX_ITEM_TITLE_CHARS: usize = 500;
+pub const MAX_SUBTITLE_CHARS: usize = 1000;
+
 fn clean(text: Option<String>, max: usize) -> Option<String> {
     text.map(|s| perform::sanitize_text(&s, max))
         .filter(|s| !s.is_empty())
+}
+
+/// [`perform::sanitize_text`], ending in `…` when it had to cut, so a cut is never silent.
+fn shown(text: &str, max: usize) -> String {
+    let mut cleaned = perform::sanitize_text(text, max + 1);
+    if cleaned.chars().count() > max {
+        cleaned = cleaned.chars().take(max - 1).collect();
+        cleaned.push('…');
+    }
+    cleaned
+}
+
+fn clean_shown(text: Option<String>, max: usize) -> Option<String> {
+    text.map(|s| shown(&s, max)).filter(|s| !s.is_empty())
 }
 
 fn parse(payload: &Value, call_id: &str, received: Instant) -> Option<Prompt> {
@@ -223,10 +244,10 @@ fn parse(payload: &Value, call_id: &str, received: Instant) -> Option<Prompt> {
                     .into_iter()
                     .map(|item| PromptItem {
                         id: item.id,
-                        title: perform::sanitize_text(&item.title, 200),
-                        subtitle: clean(item.subtitle, 200),
+                        title: shown(&item.title, MAX_ITEM_TITLE_CHARS),
+                        subtitle: clean_shown(item.subtitle, MAX_SUBTITLE_CHARS),
                         icon: item.icon,
-                        detail: clean(item.detail, 32),
+                        detail: clean_shown(item.detail, 32),
                         selected: pick.multiple && item.selected,
                     })
                     .collect(),
@@ -237,7 +258,8 @@ fn parse(payload: &Value, call_id: &str, received: Instant) -> Option<Prompt> {
     Some(Prompt {
         call_id: call_id.to_owned(),
         action: clean(payload["action"].as_str().map(str::to_owned), 60),
-        title: clean(Some(fields.title), 120).unwrap_or_else(|| "Question".into()),
+        title: clean_shown(Some(fields.title), MAX_TITLE_CHARS)
+            .unwrap_or_else(|| "Question".into()),
         placeholder: clean(fields.placeholder, 80),
         value: fields.value.map(|s| perform::sanitize_text(&s, 4096)),
         confirm: clean(fields.confirm, 24).filter(|s| !s.eq_ignore_ascii_case("cancel")),

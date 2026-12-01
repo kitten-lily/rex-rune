@@ -1033,6 +1033,145 @@ fn lifecycle_notices_char_limit_and_disconnect_or_remove_send_nothing() {
     assert!(prompt_replies(&rxs[1]).is_empty());
 }
 
+/// A question an agent asks on its own, several sentences long (#10).
+const LONG_QUESTION: &str = "The push to origin/main was refused because the remote has two commits this branch does not. \
+Rebasing onto them replays your three local commits, and one of them touches the same lines in src/app/prompts.rs as a remote commit, so it may stop for a conflict. \
+Force-pushing instead discards the remote commits for everyone who has fetched them. \
+Merging keeps both histories but adds a merge commit to a branch that has none so far. \
+Which should I do?";
+const LONG_OPTION: &str = "Runs git push --force-with-lease=main:3de2b149a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6 origin main, which overwrites the remote branch only if it still points at the commit fetched last.";
+
+/// The open dialog's text elements, by what they show.
+fn prompt_texts(rt: &Runtime<Workspace>) -> Vec<rune::ElementInfo> {
+    let d = super::pane_verb_tests::rect(rt, "dialog");
+    rt.elements()
+        .into_iter()
+        .filter(|e| {
+            let [x, y, ..] = e.rect;
+            !e.exiting
+                && e.text.is_some()
+                && (d[0]..=d[0] + d[2]).contains(&x)
+                && (d[1]..=d[1] + d[3]).contains(&y)
+        })
+        .collect()
+}
+
+fn long_pick_ws(size: (f32, f32)) -> Runtime<Workspace> {
+    let (mut ws, _rxs) = connected_ws(1);
+    ws.settings.hosts[0].label = "workstation".into();
+    let items = vec![
+        pick_item(
+            "rebase",
+            "Rebase and push",
+            Some(
+                "Replays the three local commits on the remote ones; may stop for a conflict in src/app/prompts.rs that you then resolve.",
+            ),
+            None,
+            Some("Recommended"),
+            false,
+        ),
+        pick_item(
+            "force",
+            "Force-push",
+            Some(LONG_OPTION),
+            None,
+            Some("Discards two remote commits"),
+            false,
+        ),
+        pick_item("merge", "Merge and push", Some("short"), None, None, false),
+    ];
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(pick_prompt("long-pick", LONG_QUESTION, false, false, items)),
+    );
+    let mut rt = runtime_at(ws, size);
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    rt
+}
+
+#[test]
+fn a_long_question_and_long_option_descriptions_are_shown_whole() {
+    let rt = long_pick_ws((1024., 768.));
+    let texts = prompt_texts(&rt);
+    let cut: Vec<_> = texts
+        .iter()
+        .filter(|e| e.text_cut)
+        .map(|e| e.text.clone().unwrap())
+        .collect();
+    assert!(cut.is_empty(), "no prompt text may be cut: {cut:?}");
+    for whole in [LONG_QUESTION, LONG_OPTION, "Discards two remote commits"] {
+        let e = texts
+            .iter()
+            .find(|e| e.text.as_deref() == Some(whole))
+            .unwrap_or_else(|| panic!("{whole:?} is drawn"));
+        assert!(e.wrap, "{whole:?} wraps");
+        let [_, height] = e.text_size.unwrap();
+        assert!(
+            height <= e.rect[3] + 0.5,
+            "{whole:?} fits its box: text {height} in {:?}",
+            e.rect
+        );
+    }
+    let title = super::pane_verb_tests::rect(&rt, "prompt-title");
+    assert!(title[3] > 15. * 4., "more than four lines: {title:?}");
+
+    // Each pick row is tall enough for what it holds, and rows never overlap.
+    let rows: Vec<_> = (0..3)
+        .map(|i| super::pane_verb_tests::rect(&rt, &format!("prompt-row:{i}")))
+        .collect();
+    assert!(rows[1][3] > 40., "the long option's row grew: {rows:?}");
+    for pair in rows.windows(2) {
+        assert!(pair[0][1] + pair[0][3] <= pair[1][1] + 0.5, "{rows:?}");
+    }
+    let option = texts
+        .iter()
+        .find(|e| e.text.as_deref() == Some(LONG_OPTION))
+        .unwrap();
+    assert!(
+        option.rect[1] + option.rect[3] <= rows[1][1] + rows[1][3] + 0.5,
+        "the description stays inside its row: {:?} in {:?}",
+        option.rect,
+        rows[1]
+    );
+}
+
+#[test]
+fn a_question_taller_than_its_share_scrolls_and_the_dialog_fits_640x480() {
+    let rt = long_pick_ws((640., 480.));
+    let dialog = super::pane_verb_tests::rect(&rt, "dialog");
+    assert!(dialog[3] <= 480. * 0.85 + 1., "{dialog:?}");
+    for key in [
+        "prompt-attribution",
+        "prompt-submit",
+        "prompt-cancel",
+        "prompt-footnote",
+    ] {
+        let r = super::pane_verb_tests::rect(&rt, key);
+        assert!(
+            r[1] >= dialog[1] - 0.5 && r[1] + r[3] <= dialog[1] + dialog[3] + 0.5,
+            "{key} stays inside the dialog: {r:?} in {dialog:?}"
+        );
+    }
+    let scroll = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("prompt-title-scroll"))
+        .expect("the question scrolls");
+    assert!(scroll.scroll_axes[1] && scroll.clips);
+    let title = super::pane_verb_tests::rect(&rt, "prompt-title");
+    assert!(title[3] > scroll.rect[3], "{title:?} in {:?}", scroll.rect);
+    let question = prompt_texts(&rt)
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(LONG_QUESTION))
+        .unwrap();
+    assert!(!question.text_cut && !question.truncate);
+    let list = super::pane_verb_tests::rect(&rt, "prompt-list");
+    assert!(list[3] >= 40., "options keep room: {list:?}");
+}
+
 #[test]
 fn dialog_accessible_name_is_client_owned_even_with_hostile_script_title() {
     let (mut ws, _rxs) = connected_ws(1);
@@ -1639,4 +1778,51 @@ fn prompt_hostile_title_draw() {
         });
         camera.snap(&mut rt, &format!("prompt-hostile-{tag}-{suffix}"));
     }
+}
+
+#[test]
+fn prompt_long_question_draw() {
+    use super::pane_verb_tests::Camera;
+    let Some(mut camera) = Camera::new() else {
+        return;
+    };
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (size, tag) = capture_size();
+    let mut rt = capture_scene(ChromeTheme::Midnight, size, |ws| {
+        let items = vec![
+            pick_item(
+                "rebase",
+                "Rebase and push",
+                Some(
+                    "Replays the three local commits on the remote ones; may stop for a conflict in src/app/prompts.rs that you then resolve.",
+                ),
+                Some(PromptIcon::Branch),
+                Some("Recommended"),
+                false,
+            ),
+            pick_item(
+                "force",
+                "Force-push",
+                Some(LONG_OPTION),
+                Some(PromptIcon::Terminal),
+                Some("Discards two remote commits"),
+                false,
+            ),
+            pick_item(
+                "merge",
+                "Merge and push",
+                Some("Adds a merge commit."),
+                Some(PromptIcon::Branch),
+                None,
+                false,
+            ),
+        ];
+        push_prompt_event(
+            ws,
+            0,
+            PromptEventKind::Requested(pick_prompt("cap-long", LONG_QUESTION, false, true, items)),
+        );
+        make_submit_ready(ws);
+    });
+    camera.snap(&mut rt, &format!("prompt-long-{tag}-midnight"));
 }

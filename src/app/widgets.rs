@@ -197,7 +197,13 @@ pub struct Row<'a> {
     pub columns: Option<(El, f32)>,
     /// Optional custom hover selection handler (default updates `s.panel.selected`).
     pub hover_select: Option<fn(&mut Workspace, usize)>,
+    /// Wrap the label, subtitle and capped detail instead of cutting them; `height` is then
+    /// the least the row takes, and it grows to fit (used by `rex.ui` pick rows).
+    pub wrap: bool,
 }
+
+/// The padding above and below a wrapping row's content.
+pub const ROW_WRAP_PAD: f32 = 5.;
 
 /// The width every list row keeps for its follow-up chevron, drawn or not, so the hints of a
 /// list end on one line.
@@ -257,15 +263,19 @@ pub fn list_row(
         .role("menuitem")
         .label(r.label.to_owned())
         .w_full()
-        .h(r.height)
         .px(9.)
         .gap(8.)
-        .center_y()
-        .help_when_truncated(if r.detail.is_empty() {
-            r.label.to_owned()
-        } else {
-            format!("{} · {}", r.label, r.detail)
-        });
+        .center_y();
+    e = if r.wrap {
+        e.min_h(r.height).py(ROW_WRAP_PAD)
+    } else {
+        e.h(r.height)
+    }
+    .help_when_truncated(if r.detail.is_empty() {
+        r.label.to_owned()
+    } else {
+        format!("{} · {}", r.label, r.detail)
+    });
     // The highlight's slot is always there, so the row's other children keep their places
     // (and don't animate) as it comes and goes.
     e = e.child(if r.selected {
@@ -311,8 +321,12 @@ pub fn list_row(
     let subtitle = r.subtitle.filter(|s| !s.is_empty());
     let label = text(r.label.to_owned())
         .font(if r.selected { medium(13.) } else { ui(13.) })
-        .color(fg)
-        .truncate();
+        .color(fg);
+    let label = if r.wrap {
+        label.wrap().min_w(0.)
+    } else {
+        label.truncate()
+    };
     let (label, columns) = match r.columns {
         // A box as wide as the label, so the row never shrinks it; the label is cut only
         // once it reaches the box's limit.
@@ -326,13 +340,19 @@ pub fn list_row(
         None => (label.grow(1.).shrink(), None),
     };
     e = e.child(if let Some(subtitle) = subtitle {
-        col().grow(1.).shrink().min_w(0.).child(label).child(
-            text(subtitle.to_owned())
-                .font(ui(11.))
-                .color(detail)
-                .truncate()
-                .help_when_truncated(subtitle.to_owned()),
-        )
+        let subtitle_el = text(subtitle.to_owned()).font(ui(11.)).color(detail);
+        col()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .child(label)
+            .child(if r.wrap {
+                subtitle_el.wrap().w_full()
+            } else {
+                subtitle_el
+                    .truncate()
+                    .help_when_truncated(subtitle.to_owned())
+            })
     } else {
         label
     });
@@ -347,10 +367,14 @@ pub fn list_row(
                 None if r.keys.is_empty() => {
                     let mut state = text(r.detail.to_owned()).font(ui(11.)).color(detail);
                     if let Some(max_w) = r.detail_max_w {
-                        state = state
-                            .max_w(max_w)
-                            .truncate()
-                            .help_when_truncated(r.detail.to_owned());
+                        state = if r.wrap {
+                            state.max_w(max_w).wrap()
+                        } else {
+                            state
+                                .max_w(max_w)
+                                .truncate()
+                                .help_when_truncated(r.detail.to_owned())
+                        };
                     }
                     state
                 }

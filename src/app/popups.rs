@@ -511,6 +511,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         .flatten()
                         .map(|columns| (columns, name_limit)),
                     hover_select: None,
+                    wrap: false,
                 },
                 i,
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
