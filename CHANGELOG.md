@@ -18,13 +18,14 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - With upstream 0.11.0: copy mode, the shared Rex host list, floating pane drag and resize, the SSH agent picker, program backgrounds and the rest are merged. Upstream's Activity chip stays out, as its popup does.
 - With upstream 0.12.0 and its unreleased focus history, listening ports, undo close and `rex.ui` prompts: all merged. Upstream's background status sweep stays out, so these use this fork's paced probes and prefetch: a block that leaves a view and comes back, or one a dropped event was about, is probed again, and on-demand view fetches and passive refreshes go through the same detached reads. Upstream's Activity chip, Activity popup and Pair device dialog stay out; the waiting prompt chip and Listening ports popup are in. A muted tab still counts toward its session's activity word, as before.
 - With upstream 0.13.0 to 0.14.0 and its unreleased API 27 support: program resume, terminal input pipelining, opt-in local echo, title-wake coalescing, workspace drag and drop, closing verified-empty sessions without asking, the 50-theme catalogue, custom and Ghostty chrome themes and Match system appearance are all merged. Dracula Pro builds add their themes to the new theme library as a Dracula Pro group. Font lookup now goes through Rune's in-process font catalogue, whose per-script fontconfig fallback replaces this fork's `fc-match -s` chain. Upstream's background status sweep and Activity chip stay out; the batched metadata reads keep only its theme declarations, since this fork's paced probes read status, titles and processes.
+- With upstream 0.15.0 and its unreleased close confirmation and fallback glyph alignment: all merged. Upstream's **Ask before closing** (Always or Never, for panes, tabs, sessions and floating layers) replaces this fork's **Confirm before closing** switch; a saved `"confirm_close": false` loads as Never.
 
 ### Added
 
-- **Confirm before closing** in Settings → Interface → Sidebar and tabs, on by default. Turned off, closing one pane or one tab no longer asks first. Closing other panes or tabs, a floating layer or a session still asks. Saved as `interface.confirm_close`. From [Aleks Tacconi](https://github.com/Aleks-Tacconi)'s fork.
 - **Last session** in Commands goes back to the session you were in before this one, including on another host, and pressing it again returns. It opens the session's current tab, not the tab you last had there. Nothing is bound by default; bind `client.session.last` in Settings → Shortcuts. It is refused remotely. From [rollsrobby](https://github.com/rollsrobby)'s fork.
 - Activity view: panes of the same tab are drawn as one entry named after the tab, with a thin line between them, when they sit together in the list (always when grouped by session; within one priority section when grouped by priority). Each pane is still pressed on its own.
 - Hide an offline host: the × on an offline host's sidebar header (or **Hide until it reconnects** in its menu) takes it out of the host list until it connects again, when it returns by itself. It stays in Find a session, the identity menu and Settings, and connection attempts carry on unchanged. New per-host setting `hidden_offline`.
+- **Ask before closing (#216):** Settings → Interface → Closing offers Always (the default) and Never for panes, tabs, sessions and floating layers. The program-in-front option is deferred to #223. Thanks to @adrienlemasle for the original implementation.
 
 ### Fixed
 
@@ -35,6 +36,28 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - Programs that stream large Kitty images are no longer slowed by the search for Rex's own escape sequences, which now skips to the next escape character instead of checking every byte. From [saithat](https://github.com/saithat)'s fork.
 - Clearing a terminal theme while attached now gives the same default foreground and background as attaching afresh, when the server's theme event leaves them out. Colours a program set itself are kept. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
 - Actions returned by a host, program notifications and bells still waiting when a connection ends are dropped, not handled as if they belonged to the next connection. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
+- **Terminal text stays aligned beside animations (#214):** Keep status text such as OpenCode's `esc interrupt` in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
+- **Settings value lists fit longer choices (#216):** Popups widen to fit their longest option, including longer labels in the Option-key list.
+
+## 0.15.0 - 2026-11-29
+
+Workspace drag and drop (#205), Rex Server snapshot 2714 and API 27 support (#207), upstream Rune upgrade to `e9233e38` (#206), calm steel-blue accent for `S2Code Dark` (#208), update-restart fix (#210), removable Windows `Ctrl+V` paste support (#215), and Windows source-build docs cleanup (#213).
+
+### Added
+
+- **Workspace drag and drop (#205):** Reorder tabs in the toolbar and sidebar (`session.move_window`), transfer tabs across sessions on the same host on API 22+ (`session.transfer_window`), reorder sessions in the sidebar (`session.move`), swap tiled panes by dragging their header (`session.swap_blocks`), and drag saved downloads out to native apps via OS file drag. Includes per-axis 4 pt click slop, Escape cancellation without PTY leak, and server-authoritative layout.
+- **Rex Server API 27 and snapshot 2714 support (#207):** Negotiates API revisions 0 through 27, refreshes the vendored SDK catalog to snapshot 2714, handles API 25-27 Program Resume records (`source: "detected"`, `extra_argument` and `word_excepted` trust reasons, discarding both `command` and `reported_command` before constructing model records), and sends per-action `idempotency_key` on all five creation methods (`session.create`, `session.new_window`, `session.new_split`, `session.new_layer`, `session.new_block`) on API 26+ while omitting it below API 26. [Compatibility record](docs/server-api27.md).
+- **Windows `Ctrl+V` paste default and copy-mode preservation (#215, #211):** Adds a removable `Ctrl+V` paste default alongside `Ctrl+Shift+V` on Windows (for desktop muscle memory and dictation tools), keeps bare `Ctrl+V` free for terminal programs on Linux and macOS with a documented opt-in in `shortcuts.json`, and preserves `Ctrl+V` rectangular selection in Vim copy mode across all platforms even when single-chord `Ctrl+V` is bound to Paste. Thanks to @mrkordell (#211).
+
+### Changed
+
+- **Upgraded Rune to `e9233e38` (#206):** Pins Rune and all eight upstream registry patches to `e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b`, adopts upstream #2681 Wayland Mailbox selection on frame-callback-paced surfaces while keeping top-level `RUNE_PRESENT_MODE`, rebases `Tx::system_dark` onto upstream #2765 display-rate poll pacing, and retains the GSettings bus-loss guard (#79) and 3 pt native titlebar drag threshold.
+- **`S2Code Dark` steel-blue accent (#208):** Replaces the `#7c83ff` indigo accent and `#a5b4fc` terminal cursor in `s2-dark` with calm steel-blue `#60a5fa` and `#93c5fd` (keeping `#94a3b8` muted slate and `#0c1119` button ink).
+- **Windows source-build docs (#213, #212):** Shows `cargo run --locked --bin rex-rune` immediately after one-time `rustup` setup in `docs/building.md`, explains opening Settings offline versus attaching to a network session, and moves contributor probe and test commands into a separate block. Thanks to @mrkordell (#212).
+
+### Fixed
+
+- **Restart to finish after an update (#210, #209):** Calls `rune::orderly_exit()` in `restart_after_update` before closing the window so `app::run()` returns the installed binary to `main()` for re-exec (and surfaces restart failure notifications if re-exec fails), while ordinary quits keep Rune's fast exit. Thanks to @nemofq (#209).
 
 ## 0.14.0 - 2026-11-27
 

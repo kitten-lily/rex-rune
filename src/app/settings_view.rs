@@ -7,8 +7,8 @@ use super::{
     panel::{Intent, SettingsSection},
     settings_kit::{
         INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        page, row_frame, section, segmented, select_row, setting, stepper, theme_popup,
-        unavailable,
+        page, row_frame, section, segmented, select_row, select_row_with_notes, setting, stepper,
+        theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     Channels, NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, SessionList,
-    interface::{InterfaceConfig, ToolbarBehavior},
+    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Checkbox, Switch};
@@ -64,6 +64,10 @@ const TOOLBARS: [ToolbarBehavior; 3] = [
     ToolbarBehavior::OnHover,
     ToolbarBehavior::Hidden,
 ];
+
+/// The Close confirmation choices, in the order the control lists them.
+const CLOSE_CONFIRMS: [CloseConfirm; 2] = [CloseConfirm::Always, CloseConfirm::Never];
+const NO_UNDO_CLOSE_NOTE: &str = "Closes without undo are permanent.";
 
 fn interface_switch(
     key: &str,
@@ -385,17 +389,29 @@ fn interface(s: &Workspace) -> El {
                         .build(k)
                         .key("tabs-fill"),
                 ),
-                setting(
-                    "Confirm before closing",
-                    "Asks before closing one tab or pane. Closing several always asks.",
-                    interface_switch(
-                        "confirm-close",
-                        "Confirm before closing",
-                        s.settings.interface.confirm_close,
-                        |i| &mut i.confirm_close,
-                    ),
-                ),
             ])],
+        ),
+        section(
+            "Closing",
+            [card([select_row_with_notes(
+                "close-confirm",
+                "Ask before closing",
+                match s.settings.interface.close_confirm {
+                    CloseConfirm::Always => "Panes, tabs, sessions and floating layers.",
+                    CloseConfirm::Never => NO_UNDO_CLOSE_NOTE,
+                },
+                &["Always", "Never"],
+                &[None, Some(NO_UNDO_CLOSE_NOTE)],
+                CLOSE_CONFIRMS
+                    .iter()
+                    .position(|c| *c == s.settings.interface.close_confirm)
+                    .unwrap_or_default(),
+                |s, i, _| {
+                    s.settings.interface.close_confirm =
+                        CLOSE_CONFIRMS[i.min(CLOSE_CONFIRMS.len() - 1)];
+                    s.save();
+                },
+            )])],
         ),
         section(
             "Downloads",

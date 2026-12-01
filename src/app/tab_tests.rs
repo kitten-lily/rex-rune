@@ -534,6 +534,44 @@ fn close_other_tabs_asks_once_and_closes_only_the_tabs_it_named() {
 }
 
 #[test]
+fn never_closes_the_tab_menu_target_and_still_asks_for_an_uncached_tab() {
+    let (mut ws, rx) = three_tabs("a");
+    ws.settings.interface.close_confirm = rex_rune::settings::interface::CloseConfirm::Never;
+    let mut rt = runtime(ws);
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close tab…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        [(
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":"b"})
+        )]
+    );
+
+    secondary_click(&mut rt, "tab:b");
+    choose(&mut rt, "Close other tabs…");
+    assert!(rt.state.panel.is_none());
+    assert_eq!(
+        requests(&rx),
+        ["a", "c"].map(|id| (
+            "session.close_window".into(),
+            "s".into(),
+            json!({"session_id":"s","window_id":id})
+        ))
+    );
+
+    rt.update(|s, tx| s.perform(Intent::CloseWindow("uncached".into()), tx));
+    assert!(matches!(
+        &rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Confirm { method, payload, .. }
+            if method == "session.close_window" && payload == &json!({"window_id":"uncached"})
+    ));
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn closing_a_tab_names_it_and_a_tab_that_closed_leaves_its_panel() {
     let (ws, rx) = three_tabs("a");
     let mut rt = runtime(ws);
@@ -563,35 +601,6 @@ fn closing_a_tab_names_it_and_a_tab_that_closed_leaves_its_panel() {
             .notices
             .iter()
             .any(|n| n.text == "That tab is no longer available.")
-    );
-    assert!(requests(&rx).is_empty());
-    std::fs::remove_file(&rt.state.settings_path).ok();
-}
-
-#[test]
-fn with_confirm_before_closing_off_a_tab_closes_at_once_but_several_still_ask() {
-    let (mut ws, rx) = three_tabs("a");
-    assert!(ws.settings.interface.confirm_close, "asking is the default");
-    ws.settings.interface.confirm_close = false;
-    let mut rt = runtime(ws);
-    secondary_click(&mut rt, "tab:c");
-    choose(&mut rt, "Close tab…");
-    assert!(
-        rt.state.panel.is_none(),
-        "no question and no menu left open"
-    );
-    let sent = requests(&rx);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0].0, "session.close_window");
-    assert_eq!(sent[0].2, json!({"session_id":"s","window_id":"c"}));
-
-    rt.update(|s, tx| {
-        let target = s.current_tab("a").unwrap();
-        s.perform(Intent::Window(target, TabAction::CloseOthers), tx);
-    });
-    assert_eq!(
-        rt.state.panel.as_ref().unwrap().title,
-        "Close 2 other tabs?"
     );
     assert!(requests(&rx).is_empty());
     std::fs::remove_file(&rt.state.settings_path).ok();

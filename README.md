@@ -42,9 +42,11 @@ client, launcher and icons, never the `rex` server.
   become tabs. Searchable switcher (`Ctrl K`), optional sidebar, Back/Forward
   history, server-side focus history (API 19+, across panes, tabs and sessions)
   and a `<tab> - <session> · <host>` window title.
-- **Tab management.** Tabs close behind a confirmation, rename, mute, reorder in
-  server order, close others or fill the toolbar; optional generated program and
-  directory titles.
+- **Tab management.** Close, rename, mute, reorder in server order, close other
+  tabs or fill the toolbar; optional generated program and directory titles.
+  Close confirmation defaults to **Always**. Choose **Never** under Settings →
+  Interface → Closing to close captured panes, tabs, sessions and floating
+  layers without asking.
 - **Panes.** Splits right, left, down, up or best fit; resize, balance, move to a
   tab, zoom, swap, rename, copy the pane ID, close and focus by direction.
   Headers show the pane's own program icon before its name, its activity word
@@ -197,7 +199,7 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `e9233e3881e2eb7e6de2e6f54c9b84bc637bf68b`.
+The Rune toolkit is pinned to `bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
 system appearance, GSettings bus handling and native titlebar drag threshold.
 
