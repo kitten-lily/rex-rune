@@ -73,6 +73,7 @@ mod toolbar_reveal;
 mod updates;
 mod upload;
 mod widgets;
+mod window_controls;
 mod workspace;
 
 use rex_rune::{connection::Options, settings::Settings};
@@ -106,6 +107,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let maximized = cx.is_maximized();
     let full_screen = cx.is_full_screen();
     let insets = cx.chrome_insets();
+    s.window_state
+        .set(window_controls::WindowState::of(cx, maximized));
     if s.unified_title {
         // The title row grows with the interface zoom, and the traffic lights stay centred in it.
         cx.titlebar_height(platform::chrome::TITLE_ROW * scale);
@@ -170,9 +173,16 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         None => None,
     };
     s.rearrange.finish_view();
+    // The insertion bar is under a popup, except the switcher's own, which is over it.
+    let (under, over) = if s.rearrange.in_switcher() {
+        (None, s.rearrange.bar(scale))
+    } else {
+        (s.rearrange.bar(scale), None)
+    };
     root = root
-        .children(s.rearrange.bar(scale))
-        .child(open.unwrap_or_else(popups::overlay));
+        .children(under)
+        .child(open.unwrap_or_else(popups::overlay))
+        .children(over);
     let mut window = el()
         .key(input::TERMINAL_FOCUS)
         // Rune delivers physical events only to the focused element. Keep this out of
@@ -236,18 +246,29 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     if hover || s.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off {
         window = window.on_any_press(toolbar_reveal::pointer_press);
     }
-    // Native resize targets stay in window points at every content zoom. The corner above
-    // Close belongs to Close rather than the resize band.
+    // Native resize targets stay in window points at every content zoom. A corner above a
+    // window button that is drawn belongs to the button rather than the resize band.
     if s.own_frame && !maximized && !full_screen {
-        for edge in [
+        let [left, right] = window_controls::corners(s);
+        let corners = [
+            (ResizeEdge::NorthWest, !left),
+            (ResizeEdge::NorthEast, !right),
+        ];
+        let bands = [
             ResizeEdge::South,
             ResizeEdge::West,
             ResizeEdge::East,
             ResizeEdge::SouthWest,
             ResizeEdge::SouthEast,
             ResizeEdge::North,
-            ResizeEdge::NorthWest,
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            corners
+                .into_iter()
+                .filter_map(|(e, free)| free.then_some(e)),
+        );
+        for edge in bands {
             window = window.child(resize_band(edge));
         }
     }
@@ -283,15 +304,15 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || toolbar_changed
         || server_changed
         || appearance_changed;
-    changed |= s.sync_rearrange();
+    changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {
         tx.scroll_into_view(format!("entry:{}", panel.selected));
         changed = true;
     }
-    // Reveal the active tab after selection, resize and sidebar changes, and again on the
-    // next frame once the strip has its new width.
+    // Reveal the active tab after selection, resize, sidebar and window-button changes, and
+    // again on the next frame once the strip has its new width.
     // A tab that moved within its session's order is revealed again where it now is.
     let place = s.active_tab_place();
     let tab = place.as_ref().map(|(id, _)| id.clone());
@@ -300,6 +321,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         s.area[2].round() as i32,
         s.sidebar.is_open(),
         s.bar_chips(),
+        window_controls::widths(s),
     );
     let again = std::mem::take(&mut s.reveal_tab_again);
     if reveal != s.last_tab || again {
@@ -416,6 +438,15 @@ pub fn run(
         ..AppSpec::new("Rex", size, placeholder, view)
     });
     let handle = app.handle();
+    // The window buttons Rex draws follow the desktop's layout, from the first answer on.
+    let layout_handle = handle.clone();
+    let _button_layout = platform::chrome::buttons::follow(move |layout| {
+        layout_handle.update_if(move |s: &mut Workspace, _| {
+            let changed = s.window_buttons != layout;
+            s.window_buttons = layout;
+            changed
+        });
+    });
     let terminal = fonts.terminal;
     let stand_in = fonts.stand_in;
     let restart = std::sync::Arc::new(std::sync::Mutex::new(None));

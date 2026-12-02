@@ -47,6 +47,8 @@ pub struct HostState {
     pub keymap_notices: HashSet<String>,
     /// Sessions awaiting a block inventory on this connection.
     pub(super) session_close_checks: HashSet<String>,
+    /// Remote URL budget for this saved host, retained across connection epochs.
+    pub(super) url_opens: super::remote::UrlOpenRate,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -114,9 +116,18 @@ pub struct Workspace {
     pub claimed: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
-    /// Whether Rex draws the window's frame (`platform::chrome`): its own close button and
+    /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
     /// resize bands. Headless tests draw it on every platform unless they turn it off.
     pub own_frame: bool,
+    /// The window's own buttons as the desktop lays them out (`platform::chrome::buttons`):
+    /// Close alone at the right until a desktop names another layout.
+    pub window_buttons: super::platform::chrome::buttons::ButtonLayout,
+    /// What the window system said of the window when the view last ran: whether it is
+    /// maximized, and whether it can minimize and maximize.
+    pub window_state: std::cell::Cell<super::window_controls::WindowState>,
+    /// The window buttons pressed, in order.
+    #[cfg(test)]
+    pub window_presses: Vec<super::platform::chrome::buttons::Button>,
     /// Whether the toolbar is the window's title bar (`platform::chrome::UNIFIED`, macOS):
     /// one shorter row beside the traffic lights, holding a lone pane's header too. Headless
     /// tests draw the separate toolbar unless they turn it on.
@@ -169,9 +180,11 @@ pub struct Workspace {
     pub title: String,
     #[cfg(test)]
     pub opened_links: Vec<String>,
-    /// (active tab and its place, pane width, sidebar open, chips in the bar) when the active
-    /// tab was last revealed.
-    pub last_tab: (Option<(String, usize)>, i32, bool, u8),
+    #[cfg(test)]
+    pub(super) url_opener_result: Option<fn() -> Result<(), super::platform::open::LaunchUrlError>>,
+    /// (active tab and its place, pane width, sidebar open, chips in the bar, what the window
+    /// buttons take of the bar's two ends) when the active tab was last revealed.
+    pub last_tab: (Option<(String, usize)>, i32, bool, u8, [i32; 2]),
     pub reveal_tab_again: bool,
     pub tab_strip: TabStrip,
     pub tab_pos: rune::Live<[f32; 2]>,
@@ -380,6 +393,10 @@ impl Workspace {
             handle,
             window_focused: true,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
+            window_buttons: Default::default(),
+            window_state: Default::default(),
+            #[cfg(test)]
+            window_presses: Vec::new(),
             unified_title: !cfg!(test) && super::platform::chrome::UNIFIED,
             option_choice: !cfg!(test) && super::platform::keys::OPTION_COMPOSES,
             us_layout: None,
@@ -404,7 +421,9 @@ impl Workspace {
             title: "Rex".into(),
             #[cfg(test)]
             opened_links: Vec::new(),
-            last_tab: (None, 0, false, 0),
+            #[cfg(test)]
+            url_opener_result: None,
+            last_tab: (None, 0, false, 0, [0; 2]),
             reveal_tab_again: false,
             tab_strip: TabStrip::default(),
             tab_pos: rune::Live::new([0.; 2]),
@@ -449,6 +468,9 @@ impl Workspace {
             downloads: Default::default(),
             prompts: Default::default(),
         };
+        // A window that opens with its default buttons has no change of theirs to reveal a
+        // tab for.
+        this.last_tab.4 = super::window_controls::widths(&this);
         this.init_updates();
         if let Some(error) = theme_error {
             this.notify(format!("{error:#}; following the server's colours"));
@@ -561,6 +583,7 @@ impl Workspace {
             prefetch: HashSet::new(),
             keymap_notices: HashSet::new(),
             session_close_checks: HashSet::new(),
+            url_opens: Default::default(),
         }
     }
 
@@ -2660,9 +2683,10 @@ impl Workspace {
         );
         if sessions {
             let selected = self.entries().iter().position(|e| e.current).unwrap_or(0);
-            let panel = self.panel.as_mut().unwrap();
-            panel.selected = selected;
-            panel.reveal = true;
+            // By its identity, as the keyboard leaves it: the highlight opens on the session
+            // on screen and stays on it if Rex reorders the list before a key is pressed.
+            self.select_row(selected);
+            self.panel.as_mut().unwrap().reveal = true;
         }
     }
 
@@ -2777,6 +2801,10 @@ impl Workspace {
         // Rune can no longer deliver DragEnd to a row once its popover unmounts.
         if matches!(panel.as_ref().map(|p| &p.kind), Some(PanelKind::Downloads)) {
             self.downloads.dragging = None;
+        }
+        // Nor the release of a switcher row's drag, whose rows leave with the switcher.
+        if self.rearrange.in_switcher() {
+            self.cancel_rearrange();
         }
         panel
     }

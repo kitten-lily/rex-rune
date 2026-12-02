@@ -19,13 +19,14 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - With upstream 0.12.0 and its unreleased focus history, listening ports, undo close and `rex.ui` prompts: all merged. Upstream's background status sweep stays out, so these use this fork's paced probes and prefetch: a block that leaves a view and comes back, or one a dropped event was about, is probed again, and on-demand view fetches and passive refreshes go through the same detached reads. Upstream's Activity chip, Activity popup and Pair device dialog stay out; the waiting prompt chip and Listening ports popup are in. A muted tab still counts toward its session's activity word, as before.
 - With upstream 0.13.0 to 0.14.0 and its unreleased API 27 support: program resume, terminal input pipelining, opt-in local echo, title-wake coalescing, workspace drag and drop, closing verified-empty sessions without asking, the 50-theme catalogue, custom and Ghostty chrome themes and Match system appearance are all merged. Dracula Pro builds add their themes to the new theme library as a Dracula Pro group. Font lookup now goes through Rune's in-process font catalogue, whose per-script fontconfig fallback replaces this fork's `fc-match -s` chain. Upstream's background status sweep and Activity chip stay out; the batched metadata reads keep only its theme declarations, since this fork's paced probes read status, titles and processes.
 - With upstream 0.15.0 and its unreleased close confirmation and fallback glyph alignment: all merged. Upstream's **Ask before closing** (Always or Never, for panes, tabs, sessions and floating layers) replaces this fork's **Confirm before closing** switch; a saved `"confirm_close": false` loads as Never.
+- With upstream 0.15.1 to 0.16.0 and its unreleased API 31 support: `rex open` web links, desktop window buttons, tab numbers, reordering sessions in the switcher, Rename tab selecting the name, Rune `8a40d595` and the rest are merged. Upstream's Activity chip stays out, so the toolbar's width budget for window buttons leaves it out too. Tab numbers also appear on the sidebar's flat session list.
 
 ### Added
 
+- **Rex Server API 31:** Rex Rune negotiates revisions 0 through 31, including Rex snapshot 2870. Program Resume keeps its metadata-only display and discards the new environment field. [Compatibility record](docs/server-api28.md).
 - **Last session** in Commands goes back to the session you were in before this one, including on another host, and pressing it again returns. It opens the session's current tab, not the tab you last had there. Nothing is bound by default; bind `client.session.last` in Settings → Shortcuts. It is refused remotely. From [rollsrobby](https://github.com/rollsrobby)'s fork.
 - Activity view: panes of the same tab are drawn as one entry named after the tab, with a thin line between them, when they sit together in the list (always when grouped by session; within one priority section when grouped by priority). Each pane is still pressed on its own.
 - Hide an offline host: the × on an offline host's sidebar header (or **Hide until it reconnects** in its menu) takes it out of the host list until it connects again, when it returns by itself. It stays in Find a session, the identity menu and Settings, and connection attempts carry on unchanged. New per-host setting `hidden_offline`.
-- **Ask before closing (#216):** Settings → Interface → Closing offers Always (the default) and Never for panes, tabs, sessions and floating layers. The program-in-front option is deferred to #223. Thanks to @adrienlemasle for the original implementation.
 
 ### Fixed
 
@@ -37,8 +38,42 @@ From [Lily](https://github.com/kitten-lily)'s fork ([kitten-lily/rex-rune](https
 - Programs that stream large Kitty images are no longer slowed by the search for Rex's own escape sequences, which now skips to the next escape character instead of checking every byte. From [saithat](https://github.com/saithat)'s fork.
 - Clearing a terminal theme while attached now gives the same default foreground and background as attaching afresh, when the server's theme event leaves them out. Colours a program set itself are kept. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
 - Actions returned by a host, program notifications and bells still waiting when a connection ends are dropped, not handled as if they belonged to the next connection. From [Andrew Bierman](https://github.com/andrew-bierman)'s fork.
-- **Terminal text stays aligned beside animations (#214):** Keep status text such as OpenCode's `esc interrupt` in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
+
+## 0.16.0 - 2026-12-02
+
+`rex open` opens web links (#231), Linux window buttons follow the desktop's button layout (#229), tabs can show their numbers (#227), sessions reorder from the switcher (#228), Rename tab selects the name (#222), Rune moves to `8a40d595`, and held keys repeat in terminals on KDE Plasma Wayland (#219).
+
+### Added
+
+- **Open web links with `rex open` (#231):** Hosts that already have Remote control on can now open web links. `rex open` uses the client's default browser on Linux, BSD, and macOS and accepts HTTP and HTTPS only. File opening is unsupported.
+- **Linux window buttons follow the desktop's button layout (#229):** The toolbar now draws Minimize and Maximize beside Close where the desktop's layout names them, at the left end, the right end or both, and moves them when the layout changes. The layout is GNOME's `button-layout`, read through the Settings portal on X11 and Wayland. Close alone stays the default, and it is still what GNOME's own default layout asks for. A button the window system rules out is left out, so tiling compositors keep Close alone, and a layout that names no button draws none (Close app stays in Commands). The window stays borderless, with Rex's own buttons: Rune's titlebar would have put the system's title bar back on X11, KDE Plasma and Sway. KDE Plasma's own layout is not read, and this was checked on private Xvfb/Openbox and headless sway with a stand-in portal, not on a GNOME session. [Decision, checks and limits](docs/window-buttons.md). Thanks to @nemofq for the report and the pointer to Rune's button-layout handling.
+- **Number tabs (#227):** Settings → Interface → Sidebar and tabs → Number tabs (`interface.tab_numbers`, default off, saved only when on) shows each tab's position before its icons in toolbar and sidebar tabs. It is the number **Go to tab** (`client.tab.goto`) takes, so a tab's number is the one to bind. Sidebar rows keep one column for the numbers, so icons and names stay in line past nine tabs. Thanks to @otocon for the request and the implementation.
+- **Reorder sessions in the switcher (#228):** Drag a session's row in the top-bar session switcher to move it within its host, as in the sidebar: the same 4 pt click slop, dimmed source and `ACCENT` insertion bar, one `session.move` on release, and Escape to cancel. The switcher stays open and lists the new order when Rex answers, and a plain click still switches sessions. A filtered list does not reorder. On a touchscreen a finger on a row of the unfiltered list carries it instead of scrolling the list; a filtered list scrolls under a finger as before. A session highlighted with the keyboard stays highlighted when the order changes, so Enter opens the session that was chosen. Thanks to @oriori1703 for the request.
+
+### Changed
+
+- **Upgraded Rune to `8a40d595` (#233):** Pins Rune and its upstream registry patches to `8a40d595204b5cdf53dff8306b263856ecee5237`. The patches are now nine: `accesskit_unix` joins them and gives Linux table cells AT-SPI's TableCell interface. The top-level `RUNE_PRESENT_MODE` override moves onto upstream's shared surface setup and still leaves overlays alone. `Tx::system_dark`, the GSettings bus-loss guard (#79) and the 3 pt native titlebar drag threshold are kept. Text field carets, as in Settings search and the find bar, now blink at the desktop's rate and stay steady with reduced motion. Terminal content still never blinks.
+- **Rename tab… starts with the name selected (#222):** The rename form opens with the tab's current name selected, so typing replaces it and clicking into the field still places a caret. Thanks to @adrienlemasle for the request and the implementation.
+
+### Fixed
+
+- **Held keys repeat in terminals on KDE Plasma Wayland (#219, #233):** A focused terminal now advertises the Wayland `terminal` input purpose. Plasma Keyboard's "Show popup when holding a key" therefore repeats the key at a shell prompt instead of opening its accent picker. Settings search and other text fields keep the ordinary purpose and their picker. X11, macOS and Windows ignore the purpose. `scripts/wayland-input-purpose-private.py` checks the protocol on a private headless sway; Plasma Keyboard itself has not been tried. Thanks to @oriori1703 for the report and the upstream Rune request.
+
+## 0.15.1 - 2026-12-01
+
+Terminal text stays aligned beside animations (#214), and Settings adds a choice to skip confirmation for direct closes (#216).
+
+### Added
+
+- **Ask before closing (#216):** Settings → Interface → Closing offers Always (the unchanged default) and Never for panes, tabs, sessions and floating layers. Never skips the prompt for direct closes, and closes without undo are permanent. Closes requested by scripts still ask. The option to ask only if a program is running is tracked in #223. Thanks to @adrienlemasle for the original implementation.
+
+### Changed
+
 - **Settings value lists fit longer choices (#216):** Popups widen to fit their longest option, including longer labels in the Option-key list.
+
+### Fixed
+
+- **Terminal text stays aligned beside animations (#214):** Animations no longer shift text on the same row. Status text such as OpenCode's `esc interrupt` stays in its columns when spinner glyphs use a fallback font. Thanks to @adrienlemasle for the report.
 
 ## 0.15.0 - 2026-11-29
 

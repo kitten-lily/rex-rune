@@ -12,6 +12,7 @@ What is in this folder, one line per document or subfolder.
 - [terminal.md](terminal.md): terminal rendering, search, selection, links, OSC 52 clipboard behaviour and uploads.
 - [downloads.md](downloads.md): API 13 file downloads, destinations, limits, cleanup and known limits.
 - [accessibility.md](accessibility.md): the AT-SPI tree, what it exposes and its known gaps.
+- [window-buttons.md](window-buttons.md): the Linux window buttons that follow the desktop's button layout, why Rex keeps its own frame, and how it was checked.
 - [legacy-rex-linux.md](legacy-rex-linux.md): the Rex Linux rename, update routes, moved settings and retained names.
 
 ## Installing and updating
@@ -29,6 +30,7 @@ What is in this folder, one line per document or subfolder.
 
 - [server-preview14.md](server-preview14.md): compatibility with Rex server preview.14, verified on 2026-11-09 (PST) for 0.4.1, which advertises API revisions 10–12.
 - [server-api13.md](server-api13.md): compatibility with Rex API 13, verified on 2026-11-10 (PST), from which the client advertises API revisions 10–13.
+- [server-api28.md](server-api28.md): API revisions 0-31 and the tunnel, pairing, and Program Resume changes on `0.1.0-snapshot.2870`.
 - [server-api27.md](server-api27.md): API revisions 0-27, creation keys, and Program Resume additions on `0.1.0-snapshot.2714`.
 - [server-api24.md](server-api24.md): API 0-9 compatibility and the original Program Resume contract on `0.1.0-snapshot.2670`.
 - [server-api21.md](server-api21.md): historical API 21 compatibility, dual zoom, the initial `rex.ui` prompt refusal, `event_dropped` recovery and ID-reuse cleanup.

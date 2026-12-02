@@ -278,7 +278,8 @@ Commands can turn it on or off for the host on screen. With it on, `rex do` and
 client's saved sidebar state, and need no tab on screen. These requests cannot
 create or close terminals, type, access the clipboard, open dialogs (so none can
 start a download), change interface zoom, or affect any host other than the
-requesting host. Refusals name the server command to use instead where one exists
+requesting host. `rex open` can ask the client to open a web link
+(`client.url.open`). Refusals name the server command to use instead where one exists
 (`rex window new`, `rex send-key`, `rex capture`, etc.). Actions remain listed even
 with the switch off.
 
@@ -306,13 +307,24 @@ notification for it. Repeating the same muted state succeeds without rewriting
 `workspace.json` or emitting a duplicate notice; a state change shows a six-second
 in-app notice naming host, requester and tab.
 
+`rex -C LABEL open https://example.com/` opens a link in the default browser on
+the machine running Rex Rune. The requesting host's **Remote control** switch
+applies even when a different host is on screen. The action accepts one absolute
+HTTP or HTTPS URL per request, with no embedded credentials and up to 8192 bytes
+both before and after normalization. A host gets up to five launch attempts in
+any 30-second period, including attempts that fail to start the opener. Invalid
+URLs and busy-opener refusals do not count. If four remote URL openers are still
+running across all hosts, further requests are refused until one finishes.
+Linux and BSD use `xdg-open`; macOS uses `open`. Windows does not offer the action.
+Other schemes, including `file:`, are refused. `rex open FILE` is not supported
+by Rex Rune.
+
 Requests not acted on within five seconds are discarded, including time buffered
 during a busy connection step (counted conservatively from that step's start).
-Replies never cross a reconnect. Every performed view request gets a six-second
-in-app notice naming host, requester and action; nothing raises the window or sends
-a desktop notification. The first request refused because control is off shows one
-explanatory notice per host per launch. Requester identity is displayed, not used
-as a second permission filter.
+Replies never cross a reconnect. Performed view and URL requests get a six-second
+in-app notice naming host, requester and action. The first request refused because
+control is off shows one explanatory notice per host per launch. Requester
+identity is displayed but isn't used as a second permission filter.
 
 The **Client label**, also in Remote Hosts, defaults to this computer's current
 hostname (or “Rex Rune” if empty), without saving that default as an override. It
@@ -328,6 +340,7 @@ rex -C LABEL do client.tab.goto index=2
 rex -C LABEL do client.tab.goto index=-1  # last tab
 rex -C LABEL do client.tab.mute window_id="$WINDOW" muted=true
 rex -C LABEL do client.tab.mute session_id="$REX_SESSION" window_id="$WINDOW" muted=false
+rex -C LABEL open https://example.com/
 ```
 
 `session.select` can also be bound with fixed arguments in `shortcuts.json` or
@@ -339,6 +352,10 @@ and preview.14's `rex` on `PATH`; it owns its servers, sockets, HOME/XDG state a
 Xvfb display under `~/.cache/agent-ws/`, and stops all its processes by PID. It
 also captures Settings → Remote Hosts and the performed-request notice. If a
 private `sshd` cannot run, it reports that and checks two local sockets instead.
+Run `python3 scripts/url-open-x11.py --rex /path/to/extracted/rex` with `REX_BIN`
+pointing to a built client to check URL opening against a private server on
+API 27 or newer and a fake `xdg-open` that records arguments without launching
+a browser.
 
 ## More recipes
 

@@ -82,6 +82,8 @@ mod tab_fill_tests;
 mod tab_icon_colour_tests;
 #[path = "tab_icon_tests.rs"]
 mod tab_icon_tests;
+#[path = "tab_number_tests.rs"]
+mod tab_number_tests;
 #[path = "tab_tests.rs"]
 mod tab_tests;
 #[path = "tailscale_tests.rs"]
@@ -96,6 +98,8 @@ mod titles_tests;
 mod toolbar_reveal_tests;
 #[path = "updates_tests.rs"]
 mod updates_tests;
+#[path = "window_controls_tests.rs"]
+mod window_controls_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
 #[path = "workspace_fixes_tests.rs"]
@@ -228,6 +232,7 @@ fn offline_launch(
                 prefetch: Default::default(),
                 keymap_notices: Default::default(),
                 session_close_checks: Default::default(),
+                url_opens: Default::default(),
             });
         },
     );

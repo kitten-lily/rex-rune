@@ -389,6 +389,20 @@ fn interface(s: &Workspace) -> El {
                         .build(k)
                         .key("tabs-fill"),
                 ),
+                setting(
+                    "Number tabs",
+                    "Each tab's position, as Go to tab counts it.",
+                    Switch::new(s.settings.interface.tab_numbers)
+                        .label("Number tabs")
+                        .hide_label()
+                        .on_toggle(|s: &mut Workspace| {
+                            s.settings.interface.tab_numbers = !s.settings.interface.tab_numbers;
+                            s.reveal_tab_again = true;
+                            s.save();
+                        })
+                        .build(k)
+                        .key("tab-numbers"),
+                ),
             ])],
         ),
         section(
@@ -783,7 +797,11 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     }
     rows.push(setting(
         "Remote control",
-        "Let rex do and other clients on this host change the view and mute tabs in this window.",
+        if super::platform::open::URL_SUPPORTED {
+            "Let rex commands and other clients on this host change the view, mute tabs, and open web links on this computer."
+        } else {
+            "Let rex do and other clients on this host change the view and mute tabs in this window."
+        },
         Switch::new(host.remote_control)
             .label(format!("Remote control for {}", host.label))
             .hide_label()

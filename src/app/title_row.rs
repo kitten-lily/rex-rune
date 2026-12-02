@@ -225,7 +225,7 @@ pub fn title_row(s: &Workspace) -> El {
         .children(mode_chip(s))
         .child(sequence_chip(s).unwrap_or_else(el))
         .children(prompt_chip(s))
-        .child(download_chip(s))
+        .child(download_chip(s).unwrap_or_else(el))
         // Always some window to drag, outside the tabs.
         .child(
             el().key("title-drag")

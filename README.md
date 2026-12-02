@@ -43,7 +43,8 @@ client, launcher and icons, never the `rex` server.
   history, server-side focus history (API 19+, across panes, tabs and sessions)
   and a `<tab> - <session> · <host>` window title.
 - **Tab management.** Close, rename, mute, reorder in server order, close other
-  tabs or fill the toolbar; optional generated program and directory titles.
+  tabs or fill the toolbar; optional generated program and directory titles, and
+  optional tab numbers (each tab's position, the index **Go to tab** takes).
   Close confirmation defaults to **Always**. Choose **Never** under Settings →
   Interface → Closing to close captured panes, tabs, sessions and floating
   layers without asking.
@@ -91,7 +92,8 @@ client, launcher and icons, never the `rex` server.
   [Building](docs/building.md#optional-dracula-pro-themes-licensees-only).
 - **Layout and interface.** Zoom, independent padding, density, pane outline,
   header fading, tab icon count and colour, tab fill, toolbar visibility, full
-  screen, and a Linux borderless window; on macOS the toolbar is the title row
+  screen, and a Linux borderless window whose Close, Minimize and Maximize
+  buttons follow the desktop's button layout; on macOS the toolbar is the title row
   and Option can act as Alt, compose, or differ by side.
 - **Activity.** OSC 7501 reports program status per pane; terminal BEL separately
   marks unseen bells. OSC 9;4 draws progress and working programs show dots;
@@ -113,7 +115,9 @@ client, launcher and icons, never the `rex` server.
   exactly twelve navigation and sidebar actions can zoom panes and switch the display to the
   requesting host, and `client.tab.mute` can mute or unmute a named tab on that host
   unattended, while none can type, use the clipboard, open dialogs, change interface zoom or
-  act on another host. On API 17+ hosts, Lua scripts and actions can ask `rex.ui.input` and
+  act on another host. Hosts that already have Remote control on can also open web
+  links: on Linux, BSD, and macOS, `rex open URL` opens HTTP and HTTPS links in the
+  default browser. On API 17+ hosts, Lua scripts and actions can ask `rex.ui.input` and
   `rex.ui.pick` questions in an anti-spoofing modal (or waiting toolbar chip) controlled per
   host by **Allow script prompts** in Settings → Remote Hosts.
 - **Settings and maintenance.** Server facts, duration and confirmed **Stop
@@ -199,9 +203,10 @@ patches are in [Building and development](docs/building.md). The code layout,
 conventions and platform boundary rules are in [AGENTS.md](AGENTS.md). Release
 signing and verification are in [Publishing a binary release](docs/releases.md).
 
-The Rune toolkit is pinned to `bf546c9688c9d2cdcdb2663c3b6bb258b8419bbe`.
+The Rune toolkit is pinned to `8a40d595204b5cdf53dff8306b263856ecee5237`.
 The [vendoring notes](vendor/rune/README.md) cover the presentation override,
-system appearance, GSettings bus handling and native titlebar drag threshold.
+system appearance, GSettings bus handling, native titlebar drag threshold and
+the IME purpose read-back used by tests.
 
 ## Documentation
 
@@ -243,10 +248,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 27, with revisions 0-26 also
+and protocol this client follows (API revision 31, with revisions 0-30 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API compatibility record](docs/server-api27.md) for the tested Rex
+See [the API compatibility record](docs/server-api28.md) for the tested Rex
 snapshots and their wire behavior.
