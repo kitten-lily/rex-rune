@@ -364,6 +364,7 @@ pub fn on_physical_input(s: &mut Workspace, event: &rune::PhysicalInput, _: &mut
             consumed_mods,
             ..
         } => {
+            s.last_input = std::time::Instant::now();
             use rune::PhysicalKeyCode as Code;
             match key {
                 Code::AltLeft => s.held_option.left = *pressed,
@@ -743,6 +744,7 @@ fn lock_key_up(
 }
 
 pub fn on_ime(s: &mut Workspace, ime: &Ime, _: &mut Tx) -> bool {
+    s.last_input = std::time::Instant::now();
     // A shortcut being recorded takes no composed text, and none of it reaches a terminal.
     if super::recorder::ime(s, ime) || s.panel.is_some() {
         // Text inputs handle their own IME first. A modal's unhandled commit (including

@@ -162,6 +162,12 @@ pub fn floating(s: &Workspace, toolbar: El) -> El {
 /// Observe the window's edge without inserting a hit target above the pane. The pane
 /// must still receive selection, context menus and mouse reports before the toolbar opens.
 pub fn pointer(s: &mut Workspace, point: PointerEvent, tx: &mut Tx) {
+    // Only a pointer that moved is someone using the window: a resting one can be told of
+    // again as the layout changes under it.
+    if s.last_pointer != Some((point.x, point.y)) {
+        s.last_pointer = Some((point.x, point.y));
+        s.last_input = std::time::Instant::now();
+    }
     // A keyboard-pinned toolbar does not acquire a hover hold just because the
     // pointer is on a control. Unpinning it should put it away.
     let height = if s.toolbar_reveal.hover || shows_title_strip(s) {
@@ -180,6 +186,7 @@ pub fn window_hover(s: &mut Workspace, inside: bool, tx: &mut Tx) {
 }
 
 pub fn pointer_press(s: &mut Workspace, _: rune::PointerButton, _: PointerEvent, tx: &mut Tx) {
+    s.last_input = std::time::Instant::now();
     if !s.toolbar_reveal.hover {
         s.toolbar_reveal.deadline = None;
     }

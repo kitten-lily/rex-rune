@@ -125,3 +125,67 @@ fn a_new_connection_claims_the_panes_on_screen_again() {
     ws.sync(0, &mut rune::Tx::default());
     assert_eq!(claims(&rx), [blocks(&["block:b", "block:c"])]);
 }
+
+/// A pane another program splits into the split tab on screen.
+fn split_in(ws: &mut Workspace, block: &str) {
+    let mut shared = ws.hosts[0].connection.model.lock().unwrap();
+    let view = shared.views.get_mut("s").unwrap();
+    let tab = view
+        .windows
+        .iter_mut()
+        .find(|w| w.window_id.as_deref() == Some("split"))
+        .unwrap();
+    tab.layers[0]
+        .blocks
+        .push(serde_json::from_value(serde_json::json!({"block_id": block})).unwrap());
+    drop(shared);
+    ws.sync(0, &mut rune::Tx::default());
+}
+
+fn idle(ws: &mut Workspace) {
+    ws.last_input = std::time::Instant::now() - super::super::workspace::CLAIM_IDLE;
+}
+
+fn pointer_at(ws: &mut Workspace, x: f32, y: f32) {
+    let mut point = rune::PointerEvent::default();
+    point.x = x;
+    point.y = y;
+    super::super::toolbar_reveal::pointer(ws, point, &mut rune::Tx::default());
+}
+
+#[test]
+fn an_unattended_window_leaves_panes_that_appear_to_a_client_in_use() {
+    let (mut ws, rx) = claiming();
+    claims(&rx);
+    // Focused as far as the desktop says, but nobody has used it for CLAIM_IDLE: another
+    // computer's window, say, while its person works at this one.
+    idle(&mut ws);
+    split_in(&mut ws, "block:d");
+    assert!(claims(&rx).is_empty(), "an idle window takes no new pane");
+    // Someone moves the pointer in it: the pane is this window's to size.
+    pointer_at(&mut ws, 40., 40.);
+    ws.sync(0, &mut rune::Tx::default());
+    assert_eq!(claims(&rx), [blocks(&["block:d"])]);
+}
+
+#[test]
+fn a_pointer_that_did_not_move_is_not_use() {
+    let (mut ws, rx) = claiming();
+    claims(&rx);
+    pointer_at(&mut ws, 40., 40.);
+    idle(&mut ws);
+    // Told again of the pointer where it rests, as the layout changes under it.
+    pointer_at(&mut ws, 40., 40.);
+    split_in(&mut ws, "block:d");
+    assert!(claims(&rx).is_empty());
+}
+
+#[test]
+fn coming_forward_claims_even_after_a_long_idle() {
+    let (mut ws, rx) = claiming();
+    claims(&rx);
+    idle(&mut ws);
+    ws.window_focus(false);
+    ws.window_focus(true);
+    assert_eq!(claims(&rx), [blocks(&["block:b", "block:c"])]);
+}
