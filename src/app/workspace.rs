@@ -122,6 +122,11 @@ pub struct Notice {
     pub at: std::time::Instant,
 }
 
+/// How long after its last use a focused window still claims panes that appear on their own,
+/// such as the panes another program splits into the tab on screen. Past it, the window is
+/// taken to be unattended and leaves them to a client that is in use (#13).
+pub const CLAIM_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 pub struct Workspace {
     pub images: Option<rune::ImageCache>,
     pub options: Options,
@@ -177,6 +182,13 @@ pub struct Workspace {
     /// Remote navigation waits for a pause in this alone, so the shortcut that opened a
     /// picker does not hold up the picker's own `session.select`.
     pub last_terminal_input: Option<std::time::Instant>,
+    /// When someone last used this window: a key, a pointer press or move, composed text, the
+    /// window coming forward, or the app starting. Panes that appear on their own are claimed
+    /// only while this is recent ([`CLAIM_IDLE`]).
+    pub last_input: std::time::Instant,
+    /// Where the pointer was last reported in the window, so a report of a pointer that did
+    /// not move doesn't count as use.
+    pub last_pointer: Option<(f32, f32)>,
     pub remote_off_notices: HashSet<HostId>,
     pub remote_navigation: Option<super::remote::Navigation>,
     pub remote_mutes: Vec<super::remote::PendingMute>,
@@ -541,6 +553,8 @@ impl Workspace {
             focus_history: Default::default(),
             last_keypress: None,
             last_terminal_input: None,
+            last_input: std::time::Instant::now(),
+            last_pointer: None,
             remote_off_notices: HashSet::new(),
             remote_navigation: None,
             remote_mutes: Vec::new(),
@@ -1414,9 +1428,6 @@ impl Workspace {
         self.update_title(tx);
     }
 
-    /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
-    /// do: once per pane while this window has focus, and again each time it comes forward.
-    /// Another client taking a pane back is left alone until then (or until input here).
     /// Blocks a claim left unclaimed: each may be asked for once more while it stays on
     /// screen (`claim_visible`, on this update), never again until the window comes forward.
     fn claims_refused(&mut self, id: HostId, blocks: Vec<String>) {
@@ -1428,8 +1439,14 @@ impl Workspace {
         }
     }
 
+    /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
+    /// do: once per pane while this window has focus and someone has used it within
+    /// [`CLAIM_IDLE`], and again each time it comes forward. Another client taking a pane back
+    /// is left alone until then (or until input here).
     pub fn claim_visible(&mut self) {
-        if !self.window_focused {
+        // An idle window is not the one being looked at, even when the desktop still gives it
+        // focus, as on a computer nobody is at: another client's window may be (#13).
+        if !self.window_focused || self.last_input.elapsed() >= CLAIM_IDLE {
             return;
         }
         if self.slots.in_workspace() {
@@ -1718,6 +1735,7 @@ impl Workspace {
             }
         }
         if focused {
+            self.last_input = std::time::Instant::now();
             self.claimed.clear();
             self.claimed_tabs.clear();
             self.claim_retried.clear();
