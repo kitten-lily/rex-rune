@@ -112,8 +112,12 @@ pub struct Workspace {
     pub remote_navigation: Option<super::remote::Navigation>,
     pub remote_mutes: Vec<super::remote::PendingMute>,
     pub next_fetch_id: u64,
-    /// Panes this window has taken size ownership of since it last came forward.
+    /// Panes this window has taken size ownership of, or asked to, since it last came forward
+    /// or its host reconnected.
     pub claimed: HashSet<(HostId, String)>,
+    /// Panes whose claim the server refused and that were asked for again since this window
+    /// last came forward: a second refusal leaves them unclaimed until then (or until input).
+    pub claim_retried: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
     /// Whether Rex draws the window's frame (`platform::chrome`): its own window buttons and
@@ -400,6 +404,7 @@ impl Workspace {
             remote_mutes: Vec::new(),
             next_fetch_id: 0,
             claimed: HashSet::new(),
+            claim_retried: HashSet::new(),
             handle,
             window_focused: true,
             own_frame: cfg!(test) || super::platform::chrome::OWN_FRAME,
@@ -611,6 +616,7 @@ impl Workspace {
         }
         self.terminals.retain(|(host, _), _| *host != id);
         self.claimed.retain(|(host, _)| *host != id);
+        self.claim_retried.retain(|(host, _)| *host != id);
         self.pane_states.retain(|(host, _), _| *host != id);
         self.unseen_panes.retain(|(host, _)| *host != id);
         self.unseen_done.retain(|(host, _)| *host != id);
@@ -765,6 +771,7 @@ impl Workspace {
             shared_writes,
             view_fetches,
             session_close_checks,
+            claim_failures,
         ) = {
             let mut shared = self.hosts[index]
                 .connection
@@ -788,6 +795,7 @@ impl Workspace {
             let shared_writes = std::mem::take(&mut shared.shared_writes);
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
+            let claim_failures = std::mem::take(&mut shared.claim_failures);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -801,6 +809,7 @@ impl Workspace {
                 shared_writes,
                 view_fetches,
                 session_close_checks,
+                claim_failures,
             )
         };
         model.view_fetches = view_fetches;
@@ -891,6 +900,13 @@ impl Workspace {
         if !model.connected || model.connection_epoch != self.hosts[index].model.connection_epoch {
             self.hosts[index].session_close_checks.clear();
         }
+        if model.connection_epoch != self.hosts[index].model.connection_epoch {
+            // A new connection owns nothing yet, and claims queued while disconnected were
+            // dropped: claim what is on screen again.
+            self.claimed.retain(|(host, _)| *host != id);
+            self.claim_retried.retain(|(host, _)| *host != id);
+        }
+        self.claims_refused(id, claim_failures);
         self.hosts[index].model = model;
         if self.session_inspector_out_of_context() {
             self.close_panel(tx);
@@ -1025,6 +1041,17 @@ impl Workspace {
     /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
     /// do: once per pane while this window has focus, and again each time it comes forward.
     /// Another client taking a pane back is left alone until then (or until input here).
+    /// Blocks a claim left unclaimed: each may be asked for once more while it stays on
+    /// screen (`claim_visible`, on this update), never again until the window comes forward.
+    fn claims_refused(&mut self, id: HostId, blocks: Vec<String>) {
+        for block in blocks {
+            let key = (id, block);
+            if self.claim_retried.insert(key.clone()) {
+                self.claimed.remove(&key);
+            }
+        }
+    }
+
     pub fn claim_visible(&mut self) {
         if !self.window_focused {
             return;
@@ -1073,6 +1100,7 @@ impl Workspace {
         }
         if focused {
             self.claimed.clear();
+            self.claim_retried.clear();
             self.claim_visible();
             self.track_activity(self.active);
         }

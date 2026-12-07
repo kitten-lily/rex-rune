@@ -21,6 +21,7 @@ use std::{
 mod active_tab;
 pub mod activity;
 mod batch;
+mod claim;
 use batch::declare_themes;
 pub mod clipboard;
 pub mod directory;
@@ -481,6 +482,9 @@ pub struct HostModel {
     pub shared_revision: u64,
     /// Completed shared-host write outcomes (`hosts.put` / `hosts.remove`), taken once by the UI.
     pub shared_writes: Vec<hosts::WriteResult>,
+    /// Blocks a `HostCommand::Claim` on this connection left unclaimed, taken once by the UI.
+    /// Cleared on disconnect: a new connection starts claiming over.
+    pub claim_failures: Vec<String>,
     /// Listening TCP ports last read or reported for each terminal block in a held view.
     pub ports: HashMap<String, crate::ports::PortSnapshot>,
     /// Terminal blocks with an on-demand `com.superlogical.terminal.ports` read in flight or queued.
@@ -857,7 +861,8 @@ pub enum HostCommand {
     },
     Visibility(bool),
     /// Take size ownership of these blocks, as the native Rex clients do when they attach or
-    /// come forward. Failures are silent: another client may have closed a block meanwhile.
+    /// come forward. A refused list is claimed once more with what is still on screen; the
+    /// blocks left unclaimed go to [`HostModel::claim_failures`] (`connection/claim.rs`).
     Claim {
         session: String,
         blocks: Vec<String>,
@@ -1226,6 +1231,7 @@ impl Shared {
                 m.clipboard = None;
                 m.prompt_events.clear();
                 m.actions_in_flight = 0;
+                m.claim_failures.clear();
                 m.keymap = None;
                 m.keymap_revision += 1;
                 m.ports.clear();
@@ -3980,22 +3986,10 @@ async fn handle_command(
             if blocks.is_empty() {
                 return Ok(CommandEffect::Full);
             }
-            let Ok(result) = request(
-                control,
-                "session.own_block",
-                json!({"session_id":session,"block_ids":blocks,"mode":"take"}),
-            )
-            .await
-            else {
-                return Ok(CommandEffect::Full);
-            };
-            shared.update(|m| {
-                for b in result["blocks"].as_array().into_iter().flatten() {
-                    if let Some(id) = b["block_id"].as_str() {
-                        m.set_owner(id, b["owner"].as_str());
-                    }
-                }
-            });
+            let unclaimed = claim::claim(control, shared, state, &session, blocks).await?;
+            if !unclaimed.is_empty() {
+                shared.update(|m| m.claim_failures.extend(unclaimed));
+            }
         }
         HostCommand::Navigate {
             session, window, ..

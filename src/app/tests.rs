@@ -6,6 +6,8 @@ mod about_tests;
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
+#[path = "claim_tests.rs"]
+mod claim_tests;
 #[path = "command_tests.rs"]
 mod command_tests;
 #[path = "compatibility_tests.rs"]

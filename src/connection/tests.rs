@@ -4,6 +4,8 @@ mod cwd_tests;
 #[path = "directory_tests.rs"]
 mod directory_tests;
 // These fixtures use the POSIX download store and Unix symbolic links.
+#[path = "claim_tests.rs"]
+mod claim_tests;
 #[cfg(unix)]
 #[path = "download_tests.rs"]
 mod download_tests;
