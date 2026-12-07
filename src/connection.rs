@@ -22,6 +22,7 @@ mod active_tab;
 pub mod activity;
 pub mod auto_close;
 mod batch;
+mod claim;
 use batch::{declare_themes, query_activity};
 pub mod clipboard;
 pub mod directory;
@@ -943,6 +944,9 @@ pub struct HostModel {
     pub shared_revision: u64,
     /// Completed shared-host write outcomes (`hosts.put` / `hosts.remove`), taken once by the UI.
     pub shared_writes: Vec<hosts::WriteResult>,
+    /// Blocks a `HostCommand::Claim` on this connection left unclaimed, taken once by the UI.
+    /// Cleared on disconnect: a new connection starts claiming over.
+    pub claim_failures: Vec<String>,
     /// Listening TCP ports last read or reported for each terminal block in a held view.
     pub ports: HashMap<String, crate::ports::PortSnapshot>,
     /// This client's SSH forwards, keyed by remote port. Survives control reconnects.
@@ -1498,7 +1502,8 @@ pub enum HostCommand {
     /// False for a visible host whose slot does not have workspace focus.
     ClipboardFocus(bool),
     /// Take size ownership of these blocks, as the native Rex clients do when they attach or
-    /// come forward. Failures are silent: another client may have closed a block meanwhile.
+    /// come forward. A refused list is claimed once more with what is still on screen; the
+    /// blocks left unclaimed go to [`HostModel::claim_failures`] (`connection/claim.rs`).
     Claim {
         session: String,
         blocks: Vec<String>,
@@ -1945,6 +1950,7 @@ impl Shared {
                 m.clipboard = None;
                 m.prompt_events.clear();
                 m.actions_in_flight = 0;
+                m.claim_failures.clear();
                 m.keymap = None;
                 m.keymap_revision += 1;
                 m.keymap_refreshing = false;
@@ -5948,39 +5954,31 @@ async fn handle_command(
             if blocks.is_empty() {
                 return Ok(CommandEffect::Full);
             }
+            // A refused list is read again and claimed once more (`connection/claim.rs`), so
+            // only what stays unclaimed counts as refused; every block in it is answered.
             let epoch = shared.model.lock().expect("host model").connection_epoch;
-            let result = request(
+            let unclaimed = claim::claim(
                 control,
-                "session.own_block",
-                json!({"session_id":session,"block_ids":blocks,"mode":mode.wire()}),
+                shared,
+                state,
+                sweep,
+                &session,
+                blocks.clone(),
+                mode,
             )
-            .await;
-            match result {
-                Ok(result) => {
-                    shared.update(|m| {
-                        for b in result["blocks"].as_array().into_iter().flatten() {
-                            if let Some(id) = b["block_id"].as_str() {
-                                m.set_owner(id, b["owner"].as_str());
-                            }
-                        }
-                        m.claim_results.push(ClaimResult {
-                            epoch,
-                            blocks,
-                            outcome: ClaimOutcome::Answered,
-                        });
-                    });
-                }
-                Err(_) => {
-                    shared.update(|m| {
-                        m.claim_results.push(ClaimResult {
-                            epoch,
-                            blocks,
-                            outcome: ClaimOutcome::Refused,
-                        });
-                    });
-                    return Ok(CommandEffect::Full);
-                }
-            }
+            .await?;
+            shared.update(|m| {
+                m.claim_results.push(ClaimResult {
+                    epoch,
+                    blocks,
+                    outcome: if unclaimed.is_empty() {
+                        ClaimOutcome::Answered
+                    } else {
+                        ClaimOutcome::Refused
+                    },
+                });
+                m.claim_failures.extend(unclaimed);
+            });
         }
         HostCommand::FocusActivityPane(focus) => {
             // Check after any input fence. The UI deadline cannot cancel an RPC on the wire.
