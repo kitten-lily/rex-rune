@@ -2,6 +2,8 @@
 //! socket that does not exist).
 #[path = "about_tests.rs"]
 mod about_tests;
+#[path = "alternate_scroll_tests.rs"]
+mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
 #[path = "command_tests.rs"]
@@ -32,6 +34,8 @@ mod font_settings_tests;
 mod header_fading_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
+#[path = "independent_tab_tests.rs"]
+mod independent_tab_tests;
 #[path = "key_mode_tests.rs"]
 mod key_mode_tests;
 #[path = "menu_tests.rs"]
@@ -1824,8 +1828,29 @@ fn zoom_in_a_query_keeps_text_and_small_windows_keep_their_layout_floor() {
 }
 
 fn runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
+    headless(ws, size, None)
+}
+
+/// [`runtime`] with the app's poll hook, which a headless runtime otherwise lacks: every frame
+/// runs `app::poll` as the app's loop does, so a list scrolls its selection into view, the
+/// active tab is revealed and notices and timers expire without a test calling it by hand.
+fn polled_runtime(ws: Workspace) -> Runtime<Workspace> {
+    polled_runtime_at(ws, (1024., 700.))
+}
+
+/// [`runtime_at`] with the app's poll hook (see [`polled_runtime`]).
+fn polled_runtime_at(ws: Workspace, size: (f32, f32)) -> Runtime<Workspace> {
+    headless(ws, size, Some(super::poll))
+}
+
+fn headless(
+    ws: Workspace,
+    size: (f32, f32),
+    poll: Option<fn(&mut Workspace, f64, &mut rune::Tx) -> bool>,
+) -> Runtime<Workspace> {
     let mut rt = super::fonts::test_runtime(ws, view, size, Env::new(true, 1.));
     rt.on_key = Some(super::input::on_window_key);
+    rt.poll = poll;
     for _ in 0..4 {
         rt.frame(1. / 60.);
     }
@@ -2375,8 +2400,7 @@ fn settings_sections_and_their_forms_return_to_settings() {
 
 #[test]
 fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
-    let root = std::env::temp_dir().join(format!("rex-rune-picker-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = super::scratch::Folder::new("picker");
     std::fs::write(
         root.join("Rex Test Mocha"),
         "background = #1e1e2e\nforeground = #cdd6f4\npalette = 1=#f38ba8\n",
@@ -2385,7 +2409,7 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     std::fs::write(root.join("Paper"), "background = #f2eede\n").unwrap();
     let mut ws = workspace_hosts(2);
     ws.theme_dirs = ThemeDirs {
-        user: Some(root.clone()),
+        user: Some(root.to_path_buf()),
         system: vec![],
     };
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
@@ -2492,7 +2516,6 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     }
     assert_eq!(rt.state.term_theme, None);
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -3525,9 +3548,9 @@ fn agent_commands_never_autostart_and_always_name_the_naming_choice() {
     );
 }
 
-/// A home directory with OMP's agent directory in it.
-fn omp_home(name: &str) -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("rex-rune-omp-{}-{name}", std::process::id()));
+/// A home directory with OMP's agent directory in it, removed when the test ends.
+fn omp_home(name: &str) -> super::scratch::Folder {
+    let home = super::scratch::Folder::new(&format!("omp-{name}"));
     std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
     home
 }
@@ -3575,7 +3598,6 @@ fn omp_is_detected_from_its_agent_directory_or_path() {
         }
         .detected()
     );
-    std::fs::remove_dir_all(&home).ok();
 }
 
 fn integrations_open(
@@ -3675,7 +3697,6 @@ fn integrations_list_agents_and_preview_changes_before_making_them() {
         Some(PanelKind::Settings)
     ));
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(&home).ok();
 }
 
 #[test]
@@ -3718,7 +3739,6 @@ fn omp_mirrors_pis_skill_and_is_only_offered_when_found() {
         );
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
-    std::fs::remove_dir_all(&home).ok();
 
     let rt = integrations_open(Ok(SKILL_STATUS.into()), Default::default());
     let row = element_text(&rt, "agent:omp").join(" | ");
@@ -3775,7 +3795,6 @@ fn removing_omp_previews_that_pi_loses_the_skill_too() {
         &change.args(false, false)
     );
     std::fs::remove_file(&rt.state.settings_path).ok();
-    std::fs::remove_dir_all(&home).ok();
 }
 
 /// `SKILL_STATUS` with each listed agent's detection and Rex files set; unlisted agents are
@@ -3880,7 +3899,6 @@ fn set_up_all_names_agents_only_while_omp_is_pending() {
         assert_eq!(applied, previewed, "{case}");
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
-    std::fs::remove_dir_all(&home).ok();
 }
 
 #[test]
@@ -6854,6 +6872,60 @@ fn discovered_listeners_are_reviewed_before_connecting() {
     assert_eq!(
         ws.settings.hosts.last().unwrap().endpoint,
         "https://box.tail1234.ts.net"
+    );
+}
+
+#[test]
+fn add_host_keeps_the_keyboard_on_its_machine_through_checks_and_rescans() {
+    let mut ws = workspace();
+    ws.sidebar.toggle();
+    let mut rt = runtime_at(ws, (1024., 900.));
+    click(&mut rt, "add-host");
+    let generation = rt.state.discovery.generation;
+    let ws = &mut rt.state;
+    ws.apply_scan(generation, Ok(tailnet()));
+    let at = |ws: &Workspace, name: &str| ws.entries().iter().position(|e| e.label == name);
+    let selected = |ws: &Workspace| {
+        let panel = ws.panel.as_ref().unwrap();
+        (
+            ws.entries()[panel.selected].label.clone(),
+            panel.row.clone(),
+        )
+    };
+    let box_row = at(ws, "box").expect("box");
+    ws.select_row(box_row);
+    // A check finds Rex on pixel: it moves up into Rex servers, ahead of box.
+    ws.apply_probe(
+        generation,
+        "pixel.tail1234.ts.net",
+        rex_at("pixel.tail1234.ts.net"),
+    );
+    assert_eq!(ws.entries()[0].label, "pixel");
+    let (label, row) = selected(ws);
+    assert_eq!(label, "box", "the highlight moved with its row");
+    assert_eq!(
+        row,
+        Some((
+            at(ws, "box").unwrap(),
+            "machine:box.tail1234.ts.net".to_owned()
+        ))
+    );
+    // A rescan keeps it too.
+    ws.apply_scan(generation, Ok(tailnet()));
+    assert_eq!(selected(ws).0, "box");
+    // One without box leaves the highlight where it was, and Enter runs nothing.
+    let without: Vec<_> = tailnet().into_iter().filter(|m| m.name != "box").collect();
+    ws.apply_scan(generation, Ok(without));
+    assert!(at(ws, "box").is_none());
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Discover
+    ));
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text == "That row is no longer in the list. Nothing was changed.")
     );
 }
 

@@ -511,8 +511,8 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
         target.read(&gpu.device)
     };
 
-    // Frame 1: small image on shelf page 0 (1024x128 = 524,288 B) + large standalone page 1 (1025x64 = 262,400 B).
-    let page0_bytes = 1024u64 * 128 * 4;
+    // Frame 1: small image on shelf page 0 (1024xIMAGE_PAGE_START_ROWS) + large standalone page 1 (1025x64 = 262,400 B).
+    let page0_bytes = 1024u64 * u64::from(crate::pixels::IMAGE_PAGE_START_ROWS) * 4;
     let page1_bytes = 1025u64 * 64 * 4;
     rt.frame(0.0);
     let _ = draw_read(&mut rt, &mut renderer);
@@ -619,8 +619,8 @@ fn give_back_truncates_trailing_empty_image_pages_at_rest() {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     };
 
-    // Frame 1: shelf page 0 uploaded (1024x128 = 524,288 B).
-    let page0_bytes = 1024u64 * 128 * 4;
+    // Frame 1: shelf page 0 uploaded (1024xIMAGE_PAGE_START_ROWS).
+    let page0_bytes = 1024u64 * u64::from(crate::pixels::IMAGE_PAGE_START_ROWS) * 4;
     rt.frame(0.0);
     draw_once(&mut rt, &mut renderer);
     assert_eq!(renderer.image_texture_count(), 1);
@@ -923,4 +923,27 @@ fn write_rows_handles_multi_aspect_format_without_panicking() {
         renderer.uploads.give_back_rect();
         assert_eq!(renderer.uploads.lists.capacity(), 0);
     }
+}
+
+#[test]
+fn upload_images_reads_shared_pixels_arc_with_zero_cpu_atlas_copy() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from([200u8, 40, 20, 255].repeat(16 * 16));
+    let px = crate::Pixels::from_shared(16, 16, std::sync::Arc::clone(&shared));
+    let mut images = crate::pixels::ImageAtlas::default();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    images.set_backing(crate::pixels::Backing::Gpu);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    assert_eq!(images.cpu_bytes(), 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&shared), 2, "renderer retains no extra Arc clone after GPU upload");
+    // Swapping to a new shared buffer drops the old one and uploads without CPU shadow pages.
+    let next: std::sync::Arc<[u8]> = std::sync::Arc::from([10u8, 220, 30, 255].repeat(16 * 16));
+    px.set_shared(16, 16, std::sync::Arc::clone(&next));
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&next), 2);
 }

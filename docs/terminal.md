@@ -70,6 +70,13 @@ scroll local history when a fullscreen TUI owns the mouse. Without Shift,
 ordinary TUI mouse reporting is unchanged. **Select all** in the pane menu or
 Commands selects the terminal's screen and scrollback; a copy is limited to 8 MiB.
 
+Without mouse reporting, the wheel sends Up or Down keys to live programs on
+the alternate screen when alternate scrolling (DEC mode 1007) is enabled. This
+lets programs such as ncdu scroll without mouse support. On the primary screen,
+or when a program disables DEC 1007 without enabling mouse reporting, the wheel
+scrolls local history. Shift+wheel and copy mode stay local, and mouse reporting
+takes priority over the arrow keys.
+
 Right-click opens that pane's menu, even when a terminal program tracks the
 mouse. **Shift+right-click** sends the click to the program instead, while it is
 live and tracks the mouse. This is separate from Shift+drag for local selection.

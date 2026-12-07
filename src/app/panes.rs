@@ -693,13 +693,8 @@ fn pane_card(
                         if in_copy {
                             s.copy_mode_scroll(lines as i32);
                         } else if let Some(t) = s.terminals.get_mut(&k3) {
-                            // Shift + wheel keeps scrolling the local scrollback.
-                            if t.tracking() && !e.mods.shift && t.status().live {
-                                let at = t.cell_at(e.x, e.y, cell);
-                                t.send_wheel(at, lines as i32);
-                            } else {
-                                t.send(Command::Scroll(lines as isize));
-                            }
+                            let at = t.cell_at(e.x, e.y, cell);
+                            t.scroll_wheel(at, lines as i32, e.mods.shift);
                         }
                     }
                     true

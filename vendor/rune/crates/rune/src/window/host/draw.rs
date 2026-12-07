@@ -14,7 +14,7 @@ use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
 };
-use crate::frame::stage::{FrameStage, StageGuard};
+use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;
@@ -85,7 +85,7 @@ enum LostPresent {
 /// and either arms a bounded backoff retry or reports `GiveUp` once `SurfaceRetries` is exhausted.
 #[allow(clippy::too_many_arguments)]
 fn apply_lost_present_core(
-    surface_retries: &SurfaceRetries,
+    surface_retries: &mut SurfaceRetries,
     policy: crate::gpu::fallback::Policy,
     software_available: bool,
     surface_ok: &mut bool,
@@ -95,6 +95,7 @@ fn apply_lost_present_core(
     idle: &mut bool,
     now: Instant,
 ) -> LostPresent {
+    surface_retries.note_lost();
     *surface_ok = false;
     *presented = None;
     *idle = true;
@@ -186,6 +187,13 @@ impl Host {
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
+        #[cfg(not(target_os = "macos"))]
+        self.draw_inner(resizing);
+    }
+
+    fn draw_inner(&mut self, resizing: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() { return; }
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
@@ -199,14 +207,18 @@ impl Host {
         // Linux: so does one there (`linux::cpu_frame`).
         #[cfg(target_os = "linux")]
         if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
-        let seq = self.frame_reports.next_seq();
-        let _stage_scope = self.observability.scope_stages(seq);
+        // macOS: a window opened on the CPU renderer (no Metal device or `CpuFirst::Only`).
+        #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) { return self.draw_cpu(resizing); }
+        let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = WindowFrame {
             host: self,
             resizing,
-            state: FrameState { redraw_stage: StageGuard::enter(FrameStage::Redraw), ..FrameState::default() },
+            state: FrameState { frame_scope, ..FrameState::default() },
         };
         host_step::run(&mut frame);
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -227,13 +239,18 @@ struct FrameState {
     materials_checked: bool,
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    transactional: bool,
     only_loops: bool,
+    ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
     post_acquire_done: bool,
     now: Option<Instant>,
+    quiet_step: Option<std::time::Duration>,
+    report_started: Option<Instant>,
     encoded: Option<Instant>,
-    redraw_stage: StageGuard,
+    frame_scope: FrameStageScope,
     present_returned: Option<Instant>,
     urgent_admitted: bool,
 }
@@ -248,7 +265,7 @@ impl WindowFrame<'_> {
     fn reblend_surface(&mut self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut()) else { return false };
         let Some(surface) = l.surface.as_ref() else { return false };
-        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut());
+        let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(), Some(&mut self.host.meter));
         l.damage.reset();
         #[cfg(target_os = "windows")]
         l.native.slot.reconfigured(ok);
@@ -291,6 +308,28 @@ pub(super) fn prepare_window_acquire(
     }
 }
 
+/// Computes `(update_ms, report_started)` for `FrameReports::drawn_with_present`.
+///
+/// On `Gate::QuietTimer` frames that draw, the runtime stepped before `on_quiet_will_draw`
+/// (`DisplayLink`) and `acquire`. Adding the recorded `quiet_step` duration to the post-acquire
+/// span and shifting `report_started` back by `quiet_step` keeps both `update_ms` and
+/// `encode_ms = (encoded - started) - update_ms` free of `DisplayLink` and `Acquire` waits.
+pub(super) fn quiet_adjusted_timing(
+    post_acquire: Instant,
+    sync_at: Instant,
+    quiet_step: Option<std::time::Duration>,
+) -> (f64, Instant) {
+    let post_acquire_dur = sync_at.saturating_duration_since(post_acquire);
+    match quiet_step {
+        Some(quiet) => {
+            let total_update = quiet.saturating_add(post_acquire_dur);
+            let report_started = post_acquire.checked_sub(quiet).unwrap_or(post_acquire);
+            (total_update.as_secs_f64() * 1000.0, report_started)
+        }
+        None => (post_acquire_dur.as_secs_f64() * 1000.0, post_acquire),
+    }
+}
+
 /// The window's display refresh: its display link's on macOS, else the monitor's.
 pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     #[cfg(target_os = "macos")]
@@ -298,6 +337,18 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Whether macOS native window presentation state currently blocks `only_loops` and
+/// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[inline]
+pub(super) fn macos_native_blocking(presumed_shown: bool, materials_require_sync: bool) -> bool {
+    presumed_shown || materials_require_sync
+}
+
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw/material_gate_tests.rs"]
+mod material_gate_tests;

@@ -93,6 +93,28 @@ impl El {
         }
         self
     }
+    /// Whether right-clicking (or pressing the context-menu key on) an inline [`Link`] span with
+    /// a real address opens Rune's default Open Link / Copy Link context menu (`true` by default).
+    ///
+    /// The default menu appears only for non-redacted `role("link")` spans that carry an explicit
+    /// [`Link::href`] or an `id` passing `open_url::check` (`http:`, `https:`, `mailto:`), and
+    /// yields to [`El::on_link_secondary`](crate::El::on_link_secondary) and any element or
+    /// ancestor [`El::on_secondary_press`](crate::El::on_secondary_press). Pass `false` to opt out
+    /// while keeping plain selectable-text Copy.
+    ///
+    /// ```
+    /// use rune::{Link, text};
+    ///
+    /// let _plain = text("See https://example.com")
+    ///     .link(Link::new(4..23, "https://example.com"))
+    ///     .link_menu(false);
+    /// ```
+    pub fn link_menu(mut self, on: bool) -> Self {
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::NO_LINK_MENU, !on);
+        }
+        self
+    }
     /// Mark this text field's misspelled words, as a browser's `spellcheck` does: the platform's
     /// checker (Windows' spell checking API, AppKit's `NSSpellChecker` on macOS, installed system
     /// Hunspell dictionaries on Linux or fetched Hunspell dictionaries on the web when the
@@ -164,6 +186,30 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             t.flags.set(crate::el::text_spec::TextFlags::NO_CARET_BLINK, !on);
+        }
+        self
+    }
+    /// Customizes the insertion caret's geometry (width, vertical inset, corner radius) and
+    /// optional smooth opacity pulse for a text field or [`El::caret_browsing`] selectable text.
+    ///
+    /// [`CaretStyle::default()`](crate::CaretStyle::default) preserves Rune's built-in 1.5 pt
+    /// sharp blinking caret without allocating extra text state. Non-finite and out-of-range
+    /// values are clamped via [`CaretStyle::sanitized`](crate::CaretStyle::sanitized). When
+    /// [`CaretStyle::pulse`](crate::CaretStyle::pulse) is `Some`, opacity eases smoothly with a
+    /// cosine curve and resets to full opacity on typing or caret movement, staying solid under
+    /// reduced motion, when the window is unfocused, when the OS disables caret blinking, when
+    /// [`El::caret_blink`]`(false)` is set, or after 60 s idle.
+    pub fn caret_style(mut self, style: crate::CaretStyle) -> Self {
+        let normalized = style.sanitized();
+        let stored = (!normalized.is_default()).then_some(normalized);
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret_style = stored;
+        }
+        if self.text.as_ref().is_some_and(|t| {
+            stored.is_some() || t.cold.get().is_some_and(|c| c.caret_style.is_some())
+        }) && let Some(t) = &mut self.text
+        {
+            t.cold.caret_style = stored;
         }
         self
     }
@@ -278,6 +324,76 @@ impl El {
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
         self.handlers.selection_copy_html = Some(Rc::new(f));
+        self
+    }
+    /// Endpoint-based clipboard copy for a virtualized [`El::selection_group`] container
+    /// ([`El::virtual_rows`](crate::El::virtual_rows) or [`El::virtualize`](crate::El::virtualize)):
+    /// tracks the logical `(row_index, row_key, child_path, byte_offset)` of both selection
+    /// endpoints as rows scroll in and out of the virtual window and invokes `f` with the ordered
+    /// [`VirtualDocumentCopyRange`](crate::VirtualDocumentCopyRange) on copy (`Cmd/Ctrl+C`,
+    /// context menu Copy, touch Copy, web copy, and Linux primary selection requests) **without**
+    /// building unmounted intermediate rows or hitting the 10,000-row / 4 MiB default cap.
+    ///
+    /// Pass the backing document's `revision`; it is echoed on
+    /// [`VirtualDocumentCopyRange::revision`](crate::VirtualDocumentCopyRange::revision) and
+    /// hashed into cross-row selection validity and primary-selection identity so a document
+    /// rewrite drops stale selections across unmounted rows. Return `Some(text)` to copy `text`
+    /// as plain text without HTML serialization, or `None` to fall back to [`El::selection_copy`]
+    /// and the drawn text. While active, handler transactions keep [`Tx::text_selection`] lazy
+    /// so events that never read it (or read [`Tx::virtual_document_selection`] instead) neither
+    /// build intermediate rows nor invoke `f`.
+    ///
+    /// May be attached directly to the virtual list element or to an ancestor wrapping it (the
+    /// nearest such element covering the virtual list answers; an inner mounted
+    /// [`El::selection_copy`] covering both endpoints inside a single row still runs first).
+    /// Selections with an endpoint outside the virtual list fall back to [`El::selection_copy`]
+    /// and drawn text unchanged.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, text};
+    /// # use std::rc::Rc;
+    /// # struct Doc { rev: u64, lines: Rc<[String]> }
+    /// # let doc = Doc { rev: 1, lines: Rc::from([String::from("alpha"), String::from("beta")]) };
+    /// # let lines = doc.lines.clone();
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).child(
+    ///     col()
+    ///         .key("doc")
+    ///         .selection_group(true)
+    ///         .growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             doc.lines.len(),
+    ///             20.0,
+    ///             |_: &Doc, i| format!("line-{i}").into(),
+    ///             |d: &Doc, i| text(d.lines[i].as_str()).selectable(true),
+    ///         )
+    ///         .virtual_document_copy(doc.rev, move |range| {
+    ///             let (s, e) = (range.start(), range.end());
+    ///             if s.row_index() == e.row_index() {
+    ///                 return lines.get(s.row_index())?.get(s.byte_offset()..e.byte_offset()).map(str::to_owned);
+    ///             }
+    ///             let mut out = String::new();
+    ///             out.push_str(lines.get(s.row_index())?.get(s.byte_offset()..)?);
+    ///             for r in (s.row_index() + 1)..e.row_index() {
+    ///                 out.push('\n');
+    ///                 out.push_str(lines.get(r)?);
+    ///             }
+    ///             out.push('\n');
+    ///             out.push_str(lines.get(e.row_index())?.get(..e.byte_offset())?);
+    ///             Some(out)
+    ///         }),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_document_copy(
+        mut self,
+        revision: u64,
+        f: impl Fn(&crate::VirtualDocumentCopyRange) -> Option<String> + 'static,
+    ) -> Self {
+        self.handlers.virtual_document_copy = Some(VirtualDocumentCopy {
+            revision,
+            call: Rc::new(f),
+        });
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts

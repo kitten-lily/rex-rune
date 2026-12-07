@@ -227,8 +227,14 @@ async fn detected_event_wins_over_an_older_read_and_keeps_only_metadata() {
 
 #[tokio::test]
 async fn api_31_read_keeps_trusted_metadata_without_launch_environment() {
-    let mut mock = Mock::new(31, &[B1]).await;
-    assert_eq!(mock.control.welcome().api_revision, 31);
+    for revision in [31, transport::API_REVISION] {
+        api_31_read_at(revision).await;
+    }
+}
+
+async fn api_31_read_at(revision: u32) {
+    let mut mock = Mock::new(revision, &[B1]).await;
+    assert_eq!(mock.control.welcome().api_revision, revision);
     mock.watch(Some(SESSION)).await;
     let read = mock.request(SESSION, B1).await;
     let mut body = snapshot("trusted program");

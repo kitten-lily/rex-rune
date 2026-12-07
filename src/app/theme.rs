@@ -61,6 +61,17 @@ pub struct Palette {
     kit: OnceLock<Kit>,
     selection_strength: f32,
     pub button_end: u32,
+    /// The characters a search matched in a list row's label, on the popover and on the
+    /// selected row: `ACCENT`, moved toward `INK` until it keeps 4.5:1 on each.
+    pub match_ink: u32,
+    pub match_ink_selected: u32,
+    /// The same on a destructive row: `DANGER` on the popover, and `INK` on its selected
+    /// tint, as the selected row's label is.
+    pub match_danger: u32,
+    pub match_danger_selected: u32,
+    /// `MUTED` for a sidebar row's second line: nudged toward `INK` where it misses 4.5:1 on
+    /// the sidebar, on a hovered row or on the selected row's fill.
+    pub muted_on_rail: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -92,8 +103,33 @@ pub fn resolved_palette(id: &ChromeTheme, theme: &ResolvedTheme) -> Arc<Palette>
 
 impl Palette {
     fn new(spec: PaletteSpec) -> Self {
+        use rex_rune::color::{over, readable};
+        let selection_strength = selection_strength(&spec);
+        let selected = over(
+            spec.accent,
+            spec.popover,
+            SELECTION_FILL * selection_strength,
+        );
+        // The sidebar's own fill, or a classic palette's faint tint over the ground.
+        let rail = if spec.sidebar == spec.ground {
+            over(rail_tint(&spec), spec.ground, 0.025)
+        } else {
+            spec.sidebar
+        };
+        // The selected row's fill is the weakest ground in light and dark palettes alike.
+        let muted_on_rail = readable(
+            spec.muted,
+            over(rail_tint(&spec), rail, 0.11),
+            spec.ink,
+            4.5,
+        );
         Self {
-            selection_strength: selection_strength(&spec),
+            selection_strength,
+            muted_on_rail,
+            match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
+            match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
+            match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
+            match_danger_selected: spec.ink,
             button_end: rex_rune::color::readable(
                 mix(spec.accent2, spec.accent, 0.55),
                 spec.on_accent,
@@ -137,6 +173,9 @@ pub fn ink() -> u32 {
 }
 pub fn muted() -> u32 {
     palette().muted
+}
+pub fn muted_on_rail() -> u32 {
+    palette().muted_on_rail
 }
 pub fn accent() -> u32 {
     palette().accent
@@ -233,11 +272,8 @@ pub const POP: Spring = Spring {
     duration: 0.32,
     bounce: 0.12,
 };
-/// For things that must not move (terminal content).
-pub const STILL: Spring = Spring {
-    duration: 0.001,
-    bounce: 0.,
-};
+/// For things that must not move (terminal content). Only `Spring::NONE` lands at once.
+pub const STILL: Spring = Spring::NONE;
 
 /// A sliding highlight's own entrance and exit: none, so one highlight shows even when its
 /// matched partner isn't mounted (Reduce Motion, a row scrolled in).
@@ -248,6 +284,11 @@ pub fn no_presence() -> Transition {
 /// A popover's entrance from its anchor: a little scale and a fade on a gentle spring.
 pub fn pop_in() -> Transition {
     Transition::scale(0.96).springs(SpringPair::new(POP, SNAPPY))
+}
+
+/// The colour `tint` lays over a surface: white on dark chrome, `INK` on light.
+fn rail_tint(spec: &PaletteSpec) -> u32 {
+    if spec.dark { 0xffffff } else { spec.ink }
 }
 
 impl Palette {
@@ -637,6 +678,16 @@ mod tests {
             } else {
                 p.sidebar
             };
+            // A sidebar row's second line still reads on the rail, under the pointer and on
+            // the selected row's fill; `MUTED` itself stays where it already reads.
+            let (hover, selected) = (over(overlay, rail, 0.05), over(overlay, rail, 0.11));
+            for under in [rail, hover, selected] {
+                assert!(contrast(p.muted_on_rail, under) >= 4.5, "{name}: line 2");
+            }
+            assert!(
+                contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
+                "{name}: MUTED itself where it reads"
+            );
             let field = p
                 .surface_raised
                 .unwrap_or_else(|| over(overlay, rail, 0.055));
@@ -658,6 +709,21 @@ mod tests {
                     "{name}: keycaps on the {kind}"
                 );
                 assert!(contrast(tone, p.popover) >= 3., "{name}: {kind} outline");
+            }
+            // The letters a search matched, on a resting and on a selected row.
+            let lit = over(p.accent, p.popover, selection(false).0.a);
+            let lit_danger = over(p.danger, p.popover, selection(true).0.a);
+            for (what, ink, under) in [
+                ("match", p.match_ink, p.popover),
+                ("selected match", p.match_ink_selected, lit),
+                ("destructive match", p.match_danger, p.popover),
+                (
+                    "selected destructive match",
+                    p.match_danger_selected,
+                    lit_danger,
+                ),
+            ] {
+                assert!(contrast(ink, under) >= 4.5, "{name}: {what}");
             }
             // Trouble always carries a word; Gruvbox's brightest red is 4.3:1 on its ground.
             for (word, color) in [("warning", p.warning), ("danger", p.danger)] {

@@ -16,8 +16,15 @@ use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Poo
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Default offscreen texture budget for [`El::cache`](crate::El::cache) subtrees (64 MiB).
 pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
-/// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
-const SPARE_BYTES: u64 = 32 * 1024 * 1024;
+/// What spare layer targets may hold (Layers::spare): several menus/dialogs or 512 small targets.
+const SPARE_BYTES: u64 = 16 * 1024 * 1024;
+/// Warm spare layer target pool kept during periodic active soft trims (`Renderer::trim_unused`),
+/// keeping menus and hovers instant without hoarding 16 MiB of old resize/popup targets forever.
+#[cfg(not(target_arch = "wasm32"))]
+const WARM_SPARE_BYTES: u64 = 4 * 1024 * 1024;
+/// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
+#[cfg(not(target_arch = "wasm32"))]
+const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
 pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
@@ -59,6 +66,8 @@ pub(super) struct Layers {
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     pub blur: Option<layer_blur::Pipeline>,
+    pub(super) element_shaders: Option<element_shader::Cache>,
+    pub(super) pending_shaders: Vec<element_shader::ElementShaderDraw>,
     viewport: (u32, u32),
     image_generation: u64,
     allocations: u64,
@@ -68,6 +77,9 @@ pub(super) struct Layers {
     bindings: u64,
     cache_budget: u64,
     frame_stamp: u64,
+    /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
+    /// and cleared once `encode_layers_timed` populates it.
+    cache_render_pending: std::sync::atomic::AtomicBool,
     /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
     #[cfg(test)]
     peak: u64,
@@ -77,6 +89,24 @@ pub(super) struct Layers {
 }
 
 impl Layers {
+    #[inline]
+    pub(super) fn has_targets(&self) -> bool {
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some)
+    }
+
+    /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
+    /// `El::cache` targets in `retained` still age out during sustained animation while live
+    /// targets keep a fresh stamp and receive their full grace if hidden later.
+    #[inline]
+    pub(super) fn tick_retained_age(&mut self) {
+        if !self.retained.is_empty() {
+            self.frame_stamp += 1;
+            for t in self.targets.iter_mut().flatten() {
+                t.last_used = self.frame_stamp;
+            }
+        }
+    }
+
     /// Whether every group of the frame lands where its instances say: drawn straight into its
     /// parent's pass, or into a target composited back at its own place, neither turned nor
     /// blurred, so a changed instance changes only the pixels its bounds cover
@@ -86,6 +116,12 @@ impl Layers {
             Some(Disposition::Inline | Disposition::Skip) | None => true,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => l.turn.is_none() && !l.free && l.blur == 0.0,
         })
+    }
+
+    /// Whether a newly allocated `El::cache` target (`Disposition::Render { cache: Some(_), .. }`)
+    /// is still awaiting its initial `encode_layers_timed` pass this frame.
+    pub(super) fn has_pending_cache_renders(&self) -> bool {
+        self.cache_render_pending.load(std::sync::atomic::Ordering::Relaxed)
     }
 
 
@@ -100,15 +136,21 @@ impl Layers {
         }
     }
 
-    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; the least recently used go.
+    /// Keeps `t` for a later layer of its size, within `SPARE_BYTES`; targets larger than the cap
+    /// drop directly without evicting smaller warm spares, then the least recently used go.
     fn park(&mut self, mut t: Target) {
+        if Renderer::target_bytes(&t) > SPARE_BYTES {
+            return;
+        }
         t.cache = None;
         self.spare.push(t);
         self.trim_spare(SPARE_BYTES);
     }
 
-    /// Drops the least recently used spare targets until they hold at most `limit` bytes.
+    /// Drops spare targets that individually exceed `limit` first, then the least recently used
+    /// until the pool holds at most `limit` bytes.
     fn trim_spare(&mut self, limit: u64) {
+        self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
         while bytes > limit {
             let oldest = self.spare.iter().enumerate().min_by_key(|(_, t)| t.last_used).unwrap().0;
@@ -129,6 +171,7 @@ impl Layers {
         self.targets.clear();
         self.retained.clear();
         self.spare.clear();
+        self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
@@ -148,10 +191,13 @@ impl Layers {
     #[cfg(test)]
     pub(super) fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
 
-    /// Makes every blurred layer write its blur uniforms again on its next prepare.
+    /// Makes every blurred or shaded layer write its uniforms again on its next prepare.
     pub(super) fn forget_blur_uniforms(&mut self) {
         let targets = self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare);
-        for blur in targets.filter_map(|t| t.blur.as_mut()) { blur.forget_uniforms(); }
+        for t in targets {
+            if let Some(blur) = t.blur.as_mut() { blur.forget_uniforms(); }
+            if let Some(shader) = t.shader.as_mut() { shader.forget_uniforms(); }
+        }
     }
 }
 
@@ -167,12 +213,15 @@ impl Default for Layers {
             pipelines: Vec::new(),
             additive: None,
             blur: None,
+            element_shaders: None,
+            pending_shaders: Vec::new(),
             viewport: (0, 0),
             image_generation: 0,
             allocations: 0,
             bindings: 0,
             cache_budget: DEFAULT_CACHE_BUDGET,
             frame_stamp: 0,
+            cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -194,6 +243,7 @@ pub(super) struct Target {
     pub glyphs: Vec<wgpu::BindGroup>,
     image_generation: u64,
     blur: Option<layer_blur::Scratch>,
+    shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
     cache: Option<(u64, u64)>,
     last_used: u64,
@@ -252,6 +302,9 @@ impl Renderer {
             * u64::from(FORMAT.block_copy_size(None).unwrap());
         if let Some(blur) = &t.blur {
             bytes += blur.bytes();
+        }
+        if let Some(shader) = &t.shader {
+            bytes += shader.bytes();
         }
         bytes
     }
@@ -370,6 +423,31 @@ impl Renderer {
         self.report_pools();
     }
 
+    /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
+    /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
+    /// (removing evicted nodes from `resident`), trims spare layer targets down to
+    /// [`WARM_SPARE_BYTES`] (4 MiB instead of draining to 0 mid-animation), prunes GPU textures
+    /// for image atlas pages emptied by `ImageAtlas::trim_unused`, clears backdrop copies and
+    /// the blur pyramid when the last frame read none, and trims oversized staging chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
+        let stamp = self.layers.frame_stamp;
+        self.layers.retained.retain(|t| {
+            let keep = stamp.saturating_sub(t.last_used) < RETAINED_TRIM_GRACE_FRAMES;
+            if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
+            keep
+        });
+        self.layers.trim_spare(WARM_SPARE_BYTES);
+        self.prune_images(images);
+        if !self.backdrop_used {
+            self.backdrops.clear();
+            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+        }
+        self.uploads.trim_oversized();
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
+        self.report_pools();
+    }
+
     /// Frees the staging chunks kept for reuse (`window::rest`, out of sight only: the next
     /// frame's uploads would make new ones).
     #[cfg(not(target_arch = "wasm32"))]
@@ -407,7 +485,9 @@ impl Renderer {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
             if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) {
-                stats.extra_passes += 1 + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
+                stats.extra_passes += 1
+                    + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
+                    + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
             }
         }
         for t in &self.layers.retained {
@@ -430,14 +510,13 @@ impl Renderer {
         }
         self.layers.plan.clear();
         self.layers.stack.clear();
+        if !self.layers.pending_shaders.is_sorted_by_key(|s| s.layer_instance) {
+            self.layers.pending_shaders.sort_by_key(|s| s.layer_instance);
+        }
         for (index, i) in instances.iter().enumerate() {
             if i.kind() == Some(Kind::Layer) {
                     let parent = self.layers.stack.last().copied();
-                    let parent_cached_hit = parent.is_some_and(|p| {
-                        self.layers.plan[p].cache.is_some_and(|key| {
-                            self.layers.retained.iter().any(|t| t.cache == Some(key))
-                        })
-                    });
+                    let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
                     let opacity = i.fill[3].clamp(0.0, 1.0);
                     let planned = match parent.map(|p| self.layers.plan[p].planned) {
                         _ if opacity == 0.0 => Planned::Hidden,
@@ -456,6 +535,10 @@ impl Renderer {
                     });
                     let blur = layer_blur::sigma(i.params[2]);
                     let cache = (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
+                    let cached_hit = cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
+                    let shader = (i.params[3] == LAYER_SHADER_PARAM)
+                        .then(|| self.layers.pending_shaders.binary_search_by_key(&(index as u32), |s| s.layer_instance).ok())
+                        .flatten();
                     let turn = (i.border[1] != 0.0).then_some((i.border[1], [i.border[2], i.border[3]]));
                     let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
                     let free = turn.is_some() || parent_free;
@@ -485,8 +568,10 @@ impl Renderer {
                         opacity,
                         blend: if i.params[0] == 1.0 { Blend::PlusLighter } else { Blend::SourceOver },
                         blur,
+                        shader,
                         support: parent.map_or(0.0, |p| self.layers.plan[p].support) + (3.0 * blur).ceil(),
                         cache,
+                        cached_hit,
                         planned,
                         turn,
                         free,
@@ -586,6 +671,11 @@ impl Renderer {
         debug_assert!(self.layers.planner.dispositions.iter().zip(&self.layers.targets)
             .all(|(d, t)| t.is_some() == matches!(d, Disposition::Render { .. } | Disposition::Cached { .. })),
             "only Render and Cached layers hold a target");
+        let pending_cache = self.layers.plan.iter().enumerate().any(|(i, _)| {
+            matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { cache: Some(_), .. }))
+                && self.layers.targets.get(i).is_some_and(Option::is_some)
+        });
+        self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
     }
@@ -614,6 +704,9 @@ impl Renderer {
                 Move::Unblur(slot) => {
                     if let Some(t) = self.layers.targets[slot].as_mut() { t.blur = None; }
                 }
+                Move::Unshader(slot) => {
+                    if let Some(t) = self.layers.targets[slot].as_mut() { t.shader = None; }
+                }
                 Move::Drop(Kept::Retained(at)) => { self.layers.retained.swap_remove(at); }
                 Move::Drop(Kept::Spare(at)) => { self.layers.spare.swap_remove(at); }
             }
@@ -641,7 +734,7 @@ impl Renderer {
         self.layers.allocations += 1;
         Target { texture, view, projection,
             identity: self.layers.allocations, composite_parent: None,
-            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), image_generation: u64::MAX, blur: None,
+            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), image_generation: u64::MAX, blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             #[cfg(test)]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
@@ -675,8 +768,17 @@ impl Renderer {
                     t.cache = cache;
                     t.last_used = stamp;
                     t.content_size = [rect[2], rect[3]];
-                    // A scratch the layer no longer wants was dropped by `Move::Unblur`, before any
-                    // later layer's texture existed.
+                    // A scratch the layer no longer wants was dropped by `Move::Unshader` /
+                    // `Move::Unblur`, before any later layer's texture existed.
+                    if let Some(shader_idx) = l.shader {
+                        let cache = self.layers.element_shaders.as_ref().expect("prepared element shader cache");
+                        if t.shader.is_none() {
+                            t.shader = Some(cache.scratch(device, t.texture.size()));
+                            self.layers.allocations += 1;
+                        }
+                        let draw = &self.layers.pending_shaders[shader_idx];
+                        t.shader.as_mut().unwrap().prepare(staging, draw, draw.spec.content_hash(), rect, self.srgb_blend);
+                    }
                     if l.blur > 0.0 {
                         let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                         if t.blur.is_none() {
@@ -719,6 +821,24 @@ impl Renderer {
     /// without the ones the device refused or hasn't taken yet: a dissolve as source-over, a blur
     /// unblurred. Whether layers can isolate; when they can't, each group draws in its parent.
     fn check_layer_features(&mut self, device: &wgpu::Device) -> bool {
+        // Validate/compile any custom element shaders first; invalid or pending shaders clear
+        // `l.shader` so the layer falls back to drawing unshaded cleanly.
+        let has_shaders = self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some());
+        if has_shaders {
+            #[cfg(target_arch = "wasm32")]
+            let wake = self.uber_check_wake.clone();
+            let cache = self.layers.element_shaders.get_or_insert_with(|| element_shader::Cache::new(device));
+            for l in &mut self.layers.plan {
+                if l.planned == Planned::Hidden { continue; }
+                let Some(idx) = l.shader else { continue };
+                let spec = &self.layers.pending_shaders[idx].spec;
+                if cache.prepare_pipeline(device, spec, #[cfg(target_arch = "wasm32")] &wake).is_none() {
+                    l.shader = None;
+                }
+            }
+        } else if let Some(cache) = &mut self.layers.element_shaders {
+            cache.poll_checks();
+        }
         // A layer a cache covers counts: the cache can still miss and draw it this frame.
         let shown = || self.layers.plan.iter().enumerate().filter(|(_, l)| l.planned != Planned::Hidden);
         let isolation = shown().any(|(index, _)| self.isolates(index));
@@ -735,6 +855,7 @@ impl Renderer {
         for l in &mut self.layers.plan {
             if !add { l.blend = Blend::SourceOver; }
             if !blur { l.blur = 0.0; }
+            if !isolate { l.shader = None; }
         }
         isolate
     }
@@ -743,8 +864,18 @@ impl Renderer {
     fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        l.cache.is_some() || l.opacity != 1.0 || l.blend != Blend::SourceOver || additive_parent
-            || l.blur != 0.0 || l.fade[3] != 0 || l.clip != NO_CLIP || l.turn.is_some() || l.hole[3] != 0.0
+        spec_isolates(
+            l.cache.is_some(),
+            l.shader.is_some(),
+            l.opacity,
+            l.blend,
+            additive_parent,
+            l.blur,
+            l.fade,
+            l.clip,
+            l.turn.is_some(),
+            l.hole,
+        )
     }
 
     /// Drops the composite pipelines (`breaker`), and with `targets` every target, which no
@@ -779,7 +910,7 @@ impl Renderer {
             None
         };
         let pipeline = pipeline.unwrap_or_else(|| {
-            Self::pipeline(device, &self.layout, &self.shader, format, "vs", Blend::SourceOver)
+            Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, "vs", Blend::SourceOver)
         });
         self.layers.pipelines.push((format, pipeline));
     }
@@ -849,6 +980,32 @@ impl Renderer {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spec_isolates(
+    has_cache: bool,
+    has_shader: bool,
+    opacity: f32,
+    blend: Blend,
+    additive_parent: bool,
+    blur: f32,
+    fade: [u32; 4],
+    clip: [f32; 4],
+    has_turn: bool,
+    hole: [f32; 4],
+) -> bool {
+    has_cache
+        || has_shader
+        || opacity != 1.0
+        || blend != Blend::SourceOver
+        || additive_parent
+        || blur != 0.0
+        || fade[3] != 0
+        || clip != NO_CLIP
+        || has_turn
+        || hole[3] != 0.0
+}
+
 /// Scans `instances` for visible layer scopes that require `Feature::Isolation`,
 /// `Feature::PlusLighter`, or `Feature::LayerBlur`, matching `prepare_layers` / `isolates`.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -866,19 +1023,24 @@ pub(super) fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool
                 if !hidden {
                     let sigma = layer_blur::sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
+                    let shader = i.params[3] == LAYER_SHADER_PARAM;
                     let turn = i.border[1] != 0.0;
                     let hole = if cache { [0.0; 4] } else { i.radii };
+                    let blend = if additive { Blend::PlusLighter } else { Blend::SourceOver };
                     plus_lighter |= additive;
                     blur |= sigma > 0.0;
-                    isolation |= cache
-                        || opacity != 1.0
-                        || additive
-                        || parent_additive
-                        || sigma > 0.0
-                        || i.fade[3] != 0
-                        || i.clip != NO_CLIP
-                        || turn
-                        || hole[3] != 0.0;
+                    isolation |= spec_isolates(
+                        cache,
+                        shader,
+                        opacity,
+                        blend,
+                        parent_additive,
+                        sigma,
+                        i.fade,
+                        i.clip,
+                        turn,
+                        hole,
+                    );
                 }
             }
             Some(Kind::LayerEnd) => { stack.pop(); }

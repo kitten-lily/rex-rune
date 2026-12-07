@@ -148,6 +148,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.handlers.on_drag.is_some()
             || self.drags_out(n)
+            || n.handlers.app_drag.is_some()
             || self.is_selectable(i)
             || self.textbox_input(i).is_some()
         {
@@ -197,7 +198,7 @@ impl RuntimeCore {
         }
         let i = self.live_index(&held.path)?;
         let n = &self.tree.nodes[i];
-        if n.handlers.on_drag.is_some() || self.drags_out(n) {
+        if n.handlers.on_drag.is_some() || self.drags_out(n) || n.handlers.app_drag.is_some() {
             return None;
         }
         let mut p = n.parent;
@@ -231,10 +232,10 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some(at) = self.pointer.press.held().map(|h| h.at) else { return false };
+        let Some((at, touch, activation, press_mods)) = self.pointer.press.held().map(|h| (h.at, h.touch, h.activation, h.drag.press_mods)) else { return false };
         let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
         let path = self.tree.nodes[ai].path.clone();
-        let down = self.down_drag(ai, at.0, at.1, 1);
+        let down = Drag { press_mods, ..self.down_drag(ai, at.0, at.1, 1, touch) };
         let Some(held) = self.pointer.press.held_mut() else { return false };
         held.path = path.clone();
         held.drag = down;
@@ -247,7 +248,7 @@ impl RuntimeCore {
         held.claim = DragClaim::Settled;
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
-        self.frame.queue.push(Action::Drag(path, down, crate::PointerButton::Primary));
+        self.frame.queue.push_press(Action::Drag(path, down, crate::PointerButton::Primary), activation);
         true
     }
 }

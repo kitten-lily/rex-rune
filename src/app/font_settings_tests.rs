@@ -1,7 +1,7 @@
 //! Settings → Terminal's font picker, its Advanced font settings page, and what the
 //! typography settings do to a pane. The pickers list `font_picker::TEST_FAMILIES`, not this
 //! machine's fonts.
-use super::pane_verb_tests::{Camera, framed_terminal, rect};
+use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
 use crate::app::{
     font_picker::{FontPick, FontPurpose},
@@ -58,9 +58,8 @@ fn settings_on(section: Place, prepare: impl FnOnce(&mut Workspace)) -> Runtime<
         Place::AdvancedFont => ws.open_advanced_fonts(&mut rune::Tx::default()),
         Place::Section(section) => ws.open_section(section),
     }
-    let mut rt = runtime_at(ws, (1440., 1000.));
     // The app's own frame hook: it scrolls a list's selection into view.
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime_at(ws, (1440., 1000.));
     settle(&mut rt);
     rt
 }
@@ -155,6 +154,37 @@ fn choose(rt: &mut Runtime<Workspace>, control: &str, label: &str) {
     rt.pointer_down(row[0] + row[2] / 2., row[1] + row[3] / 2.);
     rt.pointer_up(row[0] + row[2] / 2., row[1] + row[3] / 2.);
     settle(rt);
+}
+
+#[test]
+fn the_font_picker_finds_families_by_abbreviation_best_first() {
+    let mut rt = settings_on(TERMINAL, |_| {});
+    tap(&mut rt, "font-choose");
+    press(&mut rt, Key::Tab);
+    settle(&mut rt);
+    assert_eq!(listed(&rt), ALL);
+    type_text(&mut rt, "jbm");
+    assert_eq!(listed(&rt), ["JetBrainsMono Nerd Font"]);
+    // The row is still one label for assistive technology, and one text element.
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some("JetBrainsMono Nerd Font"));
+    assert!(label.is_some(), "the label is drawn whole");
+    for _ in 0..3 {
+        press(&mut rt, Key::Backspace);
+    }
+    // A word inside each name: best placed first, not alphabetical. JetBrainsMono's is
+    // furthest in, so it is last.
+    type_text(&mut rt, "nerd");
+    assert_eq!(
+        listed(&rt),
+        [
+            "Symbols Nerd Font",
+            "Hack Nerd Font Mono",
+            "JetBrainsMono Nerd Font"
+        ]
+    );
 }
 
 #[test]
@@ -496,7 +526,10 @@ fn line_height_and_character_spacing_change_the_rows_and_columns_a_server_is_tol
         )
     };
     let plain = *resizes(&sent).last().expect("the pane's size");
-    assert_eq!(plain.3, 21);
+    // The natural row height at the saved size in points, converted to pixels.
+    let natural =
+        (rt.state.settings.font_size * crate::app::platform::fonts::PT_TO_PX * 1.4).ceil();
+    assert_eq!(plain.3, natural as u16);
     assert_eq!(plain, expected_resize(rt.state.metrics().cell));
 
     // +20%: four steps of the stepper.
@@ -504,16 +537,20 @@ fn line_height_and_character_spacing_change_the_rows_and_columns_a_server_is_tol
         tap(&mut rt, "line-height-larger");
     }
     assert_eq!(rt.state.settings.terminal.font.line_height, 20);
-    assert_eq!(rt.state.metrics().cell.1, 26.);
+    let tall_height = (natural * 1.2).ceil();
+    assert_eq!(rt.state.metrics().cell.1, tall_height);
     let told = resizes(&sent);
     assert_eq!(told.len(), 4, "one size for each step: {told:?}");
     let tall = told[3];
-    assert_eq!(tall.3, 26, "the cell's new height in points");
+    assert_eq!(
+        tall.3, tall_height as u16,
+        "the cell's new height in points"
+    );
     assert_eq!(tall, expected_resize(rt.state.metrics().cell));
     assert!(tall.1 < plain.1, "fewer rows: {plain:?} then {tall:?}");
     // The preview's three lines are three of the new rows.
     let sample = rect(&rt, "advanced-font-preview-sample");
-    assert!((sample[3] - 3. * 26.).abs() < 0.5, "{sample:?}");
+    assert!((sample[3] - 3. * tall_height).abs() < 0.5, "{sample:?}");
 
     // Two points of character spacing: wider cells, so fewer columns, and the same rows.
     tap(&mut rt, "char-spacing-larger");
@@ -525,9 +562,10 @@ fn line_height_and_character_spacing_change_the_rows_and_columns_a_server_is_tol
     assert_eq!((wide.1, wide.3), (tall.1, tall.3), "the same rows");
     let font = rt.state.settings.terminal.font.clone();
     assert_eq!(font.spacing, 2);
-    let before = term::metrics_for(15., &Typography::default()).cell.0;
-    let after = term::metrics_for(15., &font).cell.0;
-    assert!((after - before - 2.).abs() < 1e-3);
+    let size = rt.state.settings.font_size * crate::app::platform::fonts::PT_TO_PX;
+    let before = term::metrics_for(size, &Typography::default()).cell.0;
+    let after = term::metrics_for(size, &font).cell.0;
+    assert!((after - before - 2. * crate::app::platform::fonts::PT_TO_PX).abs() < 1e-3);
     assert!((pane[2] / after).floor() < (pane[2] / before).floor());
 
     // A step at the end of the range changes nothing and tells the server nothing.
@@ -562,9 +600,13 @@ fn a_pane_this_client_does_not_size_is_never_told_a_size() {
     settle(&mut rt);
     assert!(resizes(&sent).is_empty(), "another client owns its size");
     // It is drawn on the new grid all the same: its cursor is one of the new cells.
-    assert_eq!(rt.state.metrics().cell.1, 30.);
+    // +40% over the natural height at the saved size in points, in pixels.
+    let natural =
+        (rt.state.settings.font_size * crate::app::platform::fonts::PT_TO_PX * 1.4).ceil();
+    let height = (natural * 1.4).ceil();
+    assert_eq!(rt.state.metrics().cell.1, height);
     let cursor = rect(&rt, "gblock:a/cursor");
-    assert_eq!(cursor[3], 30., "{cursor:?} is a cell tall");
+    assert_eq!(cursor[3], height, "{cursor:?} is a cell tall");
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -830,8 +872,10 @@ fn font_fallback_on_the_command_line_still_overrides_the_saved_list() {
         )
     );
     let handle = rune::App::new(AppSpec::new("Rex", (1024., 700.), placeholder, view)).handle();
-    let path = std::env::temp_dir().join(format!("rex-font-override-{}.json", std::process::id()));
+    let scratch = crate::app::scratch::Folder::new("font-override");
+    let path = scratch.join("workspace.json");
     let mut ws = Workspace::new(options, settings, path, handle, None);
+    ws.test_folder = Some(scratch);
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     ws.open_advanced_fonts(&mut rune::Tx::default());
     let mut rt = runtime_at(ws, (1440., 1000.));
@@ -865,8 +909,7 @@ fn advanced_controls_are_searchable_and_pickers_fit_the_minimum_window() {
     ws.settings.font_family = "A very long missing family with an apostrophe's name".into();
     ws.settings.font_fallbacks = vec!["Gone fallback with a long family name".into()];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
-    let mut rt = runtime_at(ws, (640., 480.));
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime_at(ws, (640., 480.));
     settle(&mut rt);
     let mut camera = Camera::new();
     for (query, label, control) in [
@@ -958,12 +1001,6 @@ fn listed_fallbacks(rt: &Runtime<Workspace>) -> Vec<String> {
             })
         })
         .collect()
-}
-
-/// The app's own fonts, for the camera (see `terminal_settings_tests::app_fonts`).
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
 }
 
 /// The font settings as drawn: the Typography card, the picker on each scope, and the

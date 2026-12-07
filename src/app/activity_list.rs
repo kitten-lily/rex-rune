@@ -326,7 +326,7 @@ pub fn session_activity(model: &HostModel, session: &str) -> Option<(TabActivity
             )
         })
         .count();
-    Some((activity::view_activity(model, view), needing))
+    Some((activity::view_activity(model, session)?, needing))
 }
 
 #[cfg(test)]

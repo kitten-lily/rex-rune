@@ -35,6 +35,48 @@ pub(crate) enum FullScreenRequest {
 }
 
 impl Tx {
+    /// Clears this window's panicked state after [`App::recover_panics`](crate::App::recover_panics),
+    /// [`App::recover_panics_with`](crate::App::recover_panics_with), or
+    /// [`App::on_panic`](crate::App::on_panic) caught a panic, so the next commit rebuilds the
+    /// app's normal view from a fresh memo cache.
+    ///
+    /// Has no effect when the window is not currently in panic recovery.
+    pub fn recover_panic(&mut self) {
+        self.cold_mut().recover_panic = true;
+    }
+
+    /// Opens a secondary native window sharing this window's app state `S`, with its own
+    /// view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// The window starts at the end of the turn. Mutating `S` in either window automatically
+    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
+    /// only that window without dropping `S` or closing the primary window, so the same key can
+    /// be opened again later. Its key must differ from every currently open window's key.
+    ///
+    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    pub fn open_shared_window<S: 'static>(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
+    }
+
+    /// Requests activation of the currently open window keyed `key` at the end of the turn,
+    /// restoring a minimized target and respecting the platform's activation rules.
+    ///
+    /// Matches the primary window key (for example `"main"`) and any open secondary shared window
+    /// key (from `App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
+    /// Calling this with the running window's own key focuses or restores that window. Unknown,
+    /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
+    /// the same turn, the last call wins.
+    ///
+    /// Has no effect on single-canvas `wasm32` hosts.
+    pub fn focus_window(&mut self, key: impl Into<String>) {
+        self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
@@ -88,8 +130,11 @@ impl Tx {
     /// its display, which hides a custom titlebar's caption buttons (`Cx::chrome_insets`).
     /// Does nothing for overlays, macOS non-activating panels, and headless runs. When both
     /// `toggle_full_screen` and [`Self::set_full_screen`] run in one turn, the last call wins.
+    /// On web (`wasm32`), calls the browser Fullscreen API synchronously on input commits
+    /// (targeting `document.documentElement` for full-window pages and the canvas container for
+    /// inline `App::canvas_id` embeds); entering requires transient user activation.
     /// Read the current full-screen state with [`crate::Cx::is_full_screen`] (flips at transition
-    /// start on macOS and on OS confirmation on Windows and Linux).
+    /// start on macOS, on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     pub fn toggle_full_screen(&mut self) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Toggle);
     }
@@ -99,9 +144,12 @@ impl Tx {
     /// its display, on macOS a native full-screen Space. Does nothing for overlays, macOS
     /// non-activating panels, and headless runs, and is a no-op when the window is already in
     /// the requested state. When multiple calls to `set_full_screen` or
-    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. Read the current
-    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS
-    /// and on OS confirmation on Windows and Linux).
+    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. On web (`wasm32`),
+    /// calls the browser Fullscreen API synchronously on input commits (targeting
+    /// `document.documentElement` for full-window pages and the canvas container for inline
+    /// `App::canvas_id` embeds); entering requires transient user activation. Read the current
+    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS,
+    /// on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     ///
     /// ```
     /// # use rune::{el, Tx};
@@ -305,6 +353,23 @@ impl Tx {
         self.cold_mut().window_aspect_ratio = Some(crate::window::spec::sanitize_aspect_ratio(ratio));
     }
 
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown (last call in a turn wins; retained across native window recreation).
+    ///
+    /// See [`App::keep_awake`](crate::App::keep_awake) for platform backends; read the current
+    /// requested state with [`crate::Cx::keep_awake`] or
+    /// [`WindowHandle::keeps_awake`](crate::WindowHandle::keeps_awake).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| tx.set_keep_awake(true));
+    /// let _ = button;
+    /// ```
+    pub fn set_keep_awake(&mut self, keep_awake: bool) {
+        self.cold_mut().keep_awake = Some(keep_awake);
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
@@ -384,6 +449,30 @@ impl Tx {
     /// [`App::on_visibility`]: crate::App::on_visibility
     pub fn window_visible(&self) -> bool {
         !self.window_hidden
+    }
+
+    /// The key of the window this handler or hook is running in: the key passed to
+    /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
+    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
+    /// (matching [`Cx::window_key`](crate::Cx::window_key) and
+    /// [`WindowHandle::key`](crate::WindowHandle::key)), or the `canvas_id` of a shared
+    /// [`WebIsland`](crate::WebIsland).
+    ///
+    /// Returns `None` for native overlays, standalone headless [`Runtime`](crate::Runtime)s
+    /// unless set with [`Runtime::set_window_key`](crate::Runtime::set_window_key), and a
+    /// standalone [`Tx::default`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// # fn view(_: &Option<String>, _: &mut Cx<Option<String>>) -> El { el() }
+    /// let mut rt = Runtime::new(None, view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("inspector"));
+    /// rt.update(|seen, tx| *seen = tx.window_key().map(str::to_owned));
+    /// assert_eq!(rt.state.as_deref(), Some("inspector"));
+    /// ```
+    #[inline]
+    pub fn window_key(&self) -> Option<&str> {
+        self.window_key.as_deref()
     }
 
     /// Whether the host window is currently maximized (zoomed on macOS), as confirmed by the

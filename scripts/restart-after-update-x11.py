@@ -1,59 +1,54 @@
 #!/usr/bin/env python3
 """Run after `cargo build --locked --example restart_after_update`.
 
-Requires xvfb-run, xauth and Mesa software rendering. It uses a private X11
-display and settings, seeds an already completed update, then clicks Restart
-to finish in Rune's native loop. Nothing installs or runs the returned binary.
+Requires Xvfb and Mesa software rendering. It starts its own Xvfb on a free high display
+(scripts/private_xvfb.py, never the person's) and uses private settings, seeds an already
+completed update, then clicks Restart to finish in Rune's native loop: the fast exit must
+hand the installed binary to the restart, replace the process with a stand-in program, and
+report a restart that cannot start with status 1 (scripts/restart_after_update.py). The
+client runs directly, not through xvfb-run, so its stdout and stderr stay apart everywhere
+(Debian's xvfb-run merges them). Nothing installs or runs a real client.
 REX_BIN can override the path to the native test entry point.
 """
 
-import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from private_xvfb import start_xvfb
+from restart_after_update import base_env, binary, check_all
+
 
 def main():
-    root = Path(__file__).resolve().parent.parent
-    binary = Path(os.environ.get("REX_BIN", root / "target/debug/examples/restart_after_update"))
     with tempfile.TemporaryDirectory(prefix="rex-update-restart-") as scratch:
         private = Path(scratch)
-        script = private / "restart.json"
-        # Rune times the click from the first drawn frame, after Settings opens.
-        script.write_text('[{"t": 1, "key": "updates-restart"}]')
-        env = {
-            "PATH": os.environ["PATH"],
-            "HOME": scratch,
-            "XDG_RUNTIME_DIR": scratch,
-            "TMPDIR": scratch,
-            "LANG": "C.UTF-8",
-            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={private / 'unused-bus'}",
-            "REX_RUNE_NO_UPDATE_CHECK": "1",
-            "LIBGL_ALWAYS_SOFTWARE": "1",
-            "RUNE_CPU_FIRST": "0",
-        }
-        result = subprocess.run(
-            [
-                "xvfb-run", "-a", "timeout", "--kill-after=5s", "30s", str(binary.resolve()),
-                "--config", str(private / "workspace.json"),
-                "--endpoint", f"unix://{private / 'unused-rex.sock'}",
-                "--window-size", "1024x700", "--", "--window-script", str(script),
-            ],
-            cwd=private,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        # Fast exit also returns process status 0, but skips everything after app::run().
-        if (
-            result.returncode != 0
-            or "app::run returned the restart binary" not in result.stdout.splitlines()
-        ):
-            raise SystemExit(
-                f"Restart did not return the binary (exit {result.returncode}):\n"
-                f"{result.stdout}{result.stderr}"
-            )
-        print("PASS: app::run returned the restart binary")
+        server, display = start_xvfb(
+            "1280x800x24", env=base_env(private), stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        try:
+            def run(args, extra):
+                # base_env has no WAYLAND_DISPLAY, so the client can only use this display.
+                return subprocess.run(
+                    ["timeout", "--kill-after=5s", "30s", str(binary()), *args],
+                    cwd=private,
+                    env=dict(base_env(private), DISPLAY=display, **extra),
+                    capture_output=True,
+                    text=True,
+                )
+
+            check_all(run, private, "x11")
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
 
 
 if __name__ == "__main__":

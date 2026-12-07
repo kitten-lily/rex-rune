@@ -479,3 +479,27 @@ fn pacman_update_draw() {
     settle(&mut rt);
     camera.snap(&mut rt, "pacman-update-ready");
 }
+
+#[test]
+fn restart_to_finish_saves_records_the_binary_and_closes_through_the_fast_exit() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    let mut ws = pacman_workspace(false);
+    ws.finish_pacman_update(rex_rune::update::pacman::Outcome::Installed);
+    ws.open_updates_settings();
+    let restart = ws.restart.clone();
+    let _ = std::fs::remove_file(&ws.settings_path);
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    assert_eq!(rt.shell_request, None);
+    click(&mut rt, "updates-restart");
+    assert_eq!(
+        restart.lock().unwrap().as_deref(),
+        Some(std::path::Path::new("/usr/bin/rex-rune")),
+        "the exit's last step finds the installed client"
+    );
+    assert!(rt.state.settings_path.exists(), "the workspace was saved");
+    // Closing the last window quits, and a quit takes Rune's fast exit (#256): nothing here
+    // asks for an orderly one, whose Wayland teardown crashed before the restart.
+    assert_eq!(rt.shell_request, Some(rune::Shell::Close));
+    let _ = std::fs::remove_file(&rt.state.settings_path);
+}

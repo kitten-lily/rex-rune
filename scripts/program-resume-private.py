@@ -514,7 +514,7 @@ def verify_new_metadata(probe, fixture):
                 flush=True,
             )
             return
-        maximum = min(revision, 31)
+        maximum = min(revision, 37)
         if maximum >= 31:
             fixture.config.write_text(rule + f', env = {{ {FIXTURE_ENV_NAME} = "keep" }} }})\n')
             fixture.reload()
@@ -564,7 +564,7 @@ def verify_new_metadata(probe, fixture):
         assert rows(model, reported)[0]["verdict"] == {"trusted": True, "rule": "unlisted"}
         print("PASS [8] detected events, extra_argument and API 25/27 metadata gates", flush=True)
         if maximum >= 31:
-            print("PASS [9] API 31 reports kept env only in reads; worker omits it", flush=True)
+            print(f"PASS [9] API 31-{maximum} reports kept env only in reads; worker omits it", flush=True)
 
 
 def verify_restart(fixture):

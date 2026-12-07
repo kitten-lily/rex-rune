@@ -331,7 +331,7 @@ fn idle_rule_own_action_exception_submit_guards_and_cancel_cooldown() {
 
     // Even with idle typing + own action, a new prompt during the 10 s cool-down waits as chip!
     ws.last_keypress = Some(t_ready);
-    let t_during_cooldown = t_ready + IDLE_DELAY + Duration::from_secs(2);
+    let t_during_cooldown = t_ready + CANCEL_COOLDOWN - Duration::from_millis(1);
     push_prompt_event_at(
         &mut ws,
         0,
@@ -353,6 +353,110 @@ fn idle_rule_own_action_exception_submit_guards_and_cancel_cooldown() {
         t_after_cooldown,
     );
     assert!(ws.is_prompt_open());
+}
+
+#[test]
+fn disabled_cancel_cooldown_allows_another_prompt_immediately() {
+    for own_action in [false, true] {
+        let (mut ws, rxs) = connected_ws(1);
+        ws.settings.prompt_cancel_cooldown = false;
+        let now = Instant::now();
+        if own_action {
+            ws.last_keypress = Some(now);
+            ws.hosts[0]
+                .connection
+                .model
+                .lock()
+                .unwrap()
+                .actions_in_flight = 1;
+        }
+        push_prompt_event_at(
+            &mut ws,
+            0,
+            PromptEventKind::Requested(input_prompt("first", "First question")),
+            now,
+        );
+        assert!(ws.is_prompt_open());
+        ws.cancel_open_prompt_at(Some(&mut Tx::default()), now);
+        assert!(matches!(
+            prompt_replies(&rxs[0]).as_slice(),
+            [(1, call_id, PromptAnswer::Cancelled)] if call_id == "first"
+        ));
+        assert!(ws.prompts.cooldowns.is_empty());
+
+        push_prompt_event_at(
+            &mut ws,
+            0,
+            PromptEventKind::Requested(input_prompt("next", "Next question")),
+            now,
+        );
+        assert!(ws.is_prompt_open(), "own_action={own_action}");
+        assert!(!ws.has_waiting_prompt());
+    }
+}
+
+#[test]
+fn prompt_cooldown_switch_clears_active_wait_without_restoring_it_when_reenabled() {
+    let (mut ws, _rxs) = connected_ws(1);
+    let now = Instant::now();
+    push_prompt_event_at(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("first", "First question")),
+        now,
+    );
+    assert!(ws.is_prompt_open());
+    ws.cancel_open_prompt_at(Some(&mut Tx::default()), now);
+    assert!(!ws.can_auto_open_prompt(0, now));
+
+    let mut rt = runtime_at(ws, (640., 480.));
+    for enabled in [false, true] {
+        rt.update(|s, tx| {
+            s.perform(Intent::Settings, tx);
+            s.open_section(SettingsSection::Interface);
+            s.settings_nav.search = rune::TextEdit::new("prompt cool-down");
+            s.settings_search_changed();
+        });
+        assert!(
+            rt.state
+                .settings_nav
+                .hits()
+                .iter()
+                .any(|h| h.label == "Prompt cool-down" && h.page == SettingsSection::Interface)
+        );
+        rt.frame(1. / 60.);
+        rt.update(|s, tx| {
+            s.clear_settings_search();
+            tx.scroll_center("prompt-cool-down");
+        });
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        click(&mut rt, "prompt-cool-down");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.settings.prompt_cancel_cooldown, enabled);
+        assert!(rt.state.prompts.cooldowns.is_empty());
+        let reloaded = rex_rune::settings::Settings::load(&rt.state.settings_path).unwrap();
+        assert_eq!(reloaded.prompt_cancel_cooldown, enabled);
+
+        rt.update(|s, tx| {
+            s.close_panel(tx);
+            push_prompt_event_at(
+                s,
+                0,
+                PromptEventKind::Requested(input_prompt(
+                    if enabled { "on-again" } else { "off" },
+                    "Another question",
+                )),
+                now,
+            );
+            assert!(s.is_prompt_open(), "cool-down enabled={enabled}");
+            assert!(!s.has_waiting_prompt());
+            if !enabled {
+                s.cancel_open_prompt_at(Some(tx), now);
+            }
+        });
+    }
 }
 
 #[test]
@@ -673,9 +777,36 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
         None,
     );
     rt.frame(1. / 60.);
+    // Caps Lock and Num Lock reach a terminal only from the bare main view.
+    for (code, lock) in [
+        (Code::CapsLock, Key::CapsLock),
+        (Code::Escape, Key::CapsLock),
+        (Code::NumLock, Key::NumLock),
+    ] {
+        for pressed in [true, false] {
+            rt.physical_key_input(
+                PhysicalInput::Key {
+                    key: code,
+                    mods: Mods::default(),
+                    pressed,
+                    repeat: false,
+                    text: None,
+                    consumed_mods: Mods::default(),
+                },
+                KeyEvent {
+                    key: lock.clone(),
+                    mods: Mods::default(),
+                },
+                None,
+            );
+            rt.frame(1. / 60.);
+        }
+    }
     for key in [
         Key::Text("a".into()),
         Key::Text("b".into()),
+        Key::CapsLock,
+        Key::NumLock,
         Key::Backspace,
         Key::Up,
         Key::Down,

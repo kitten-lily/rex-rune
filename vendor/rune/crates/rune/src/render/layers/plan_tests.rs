@@ -123,7 +123,7 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
             fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blur: spec.blur,
-            support: 0.0, cache: spec.cache, planned: planned[index], turn: spec.turn,
+            shader: None, support: 0.0, cache: spec.cache, cached_hit: false, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), frame: spec.edges, hole: spec.hole,
         }
     }).collect()
@@ -221,6 +221,7 @@ struct Old { retained: Vec<OldHeld>, spare: Vec<OldHeld>, slots: Vec<Option<OldH
 
 impl Old {
     fn park(&mut self, mut t: OldHeld) {
+        if t.bytes() > SPARE_BYTES { return; }
         t.cache = None;
         self.spare.push(t);
         let mut bytes: u64 = self.spare.iter().map(OldHeld::bytes).sum();
@@ -385,6 +386,7 @@ fn apply(pools: &mut Old, moves: &[Move]) {
             Move::Unblur(slot) => {
                 if let Some(t) = pools.slots[slot].as_mut() { t.blur = None; }
             }
+            Move::Unshader(_) => {}
             Move::Drop(Kept::Retained(at)) => { pools.retained.swap_remove(at); }
             Move::Drop(Kept::Spare(at)) => { pools.spare.swap_remove(at); }
         }
@@ -805,4 +807,21 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
     }
     // 640 -> 320 (at 319) -> 192 (at 159) -> 128 (at 95): 4 creates total (3 after initial).
     assert_eq!(creates, 4, "thin layer reallocates at halvings, not every 64 px step");
+}
+
+/// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into
+/// the spare pool and evicting smaller warm spares.
+#[test]
+fn oversized_target_drops_without_evicting_smaller_spares() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    // Park two small warm spares (64x64 = 32 KiB each).
+    pools.spare.push(OldHeld::new([64, 64]));
+    pools.spare.push(OldHeld::new([128, 64]));
+    // Slot 0 holds a 2048x2048 Rgba16Float target (32 MiB > 16 MiB SPARE_BYTES).
+    pools.slots = vec![Some(OldHeld::new([2048, 2048]))];
+    let flat = Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0]);
+    let moves = step_plan(&mut planner, &mut pools, &[flat], 10);
+    assert!(moves.contains(&Move::DropSlot(0)), "oversized target drops directly: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))), "must not park or evict spares: {moves:?}");
+    assert_eq!(pools.spare.len(), 2, "smaller warm spares stay intact");
 }

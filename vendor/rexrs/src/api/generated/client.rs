@@ -1272,9 +1272,10 @@ impl KeymapDefault {
 /// - A layer's `name` becomes the `source` of its bindings and of warnings about it. If a name is
 ///   empty, contains a colon, or is used by another layer in either list, the call fails with
 ///   `bad_request`.
-/// - The keymap is always the calling client's, so a request that includes `client_id` fails with
-///   `bad_request`. So does a top-level `bindings` list, which older servers accepted. Send those
-///   bindings as a layer in `defaults` instead.
+/// - The keymap is always the calling client's. `client_id` is optional, but if present it must
+///   name the calling client, or the call fails with `bad_request`. A top-level `bindings` list,
+///   which older servers accepted, also fails with `bad_request`. Send those bindings as a layer
+///   in `defaults` instead.
 /// - A key sequence such as ctrl+b followed by c is `["ctrl+b", "c"]` in `keys`. The
 ///   configuration file writes it as `ctrl+b>c`, but the result always lists the keys separately.
 ///   The server doesn't split an element such as `ctrl+b>c`. It treats it as a key it can't read.
@@ -1769,8 +1770,8 @@ impl crate::api::Method for Reply {
 
 /// Set or remove this client's label.
 ///
-/// - The label always belongs to the client that sends the request. A request that includes
-///   `client_id` fails with `bad_request`.
+/// - The label always belongs to the client that sends the request. `client_id` is optional, but
+///   if present it must name that client, or the call fails with `bad_request`.
 /// - The server removes whitespace from both ends of `label` before it checks the label, so a
 ///   label of only spaces removes the current one.
 /// - A label longer than 64 bytes, or one that isn't valid UTF-8 or contains a control character,
@@ -1867,7 +1868,8 @@ impl Script {
 /// Load Lua scripts for this client, replacing any it loaded before.
 ///
 /// - The scripts belong to this client and apply in every session it's attached to. A request
-///   that includes `session_id` or `client_id` fails with `bad_request`.
+///   that includes `session_id` fails with `bad_request`. `client_id` is optional, but if present
+///   it must name the calling client, or the call fails with `bad_request`.
 /// - If a script has a syntax error, raises an error, or runs longer than 5 seconds while it
 ///   loads, the call fails with `bad_request`. The scripts loaded before keep running.
 /// - To see every key and key sequence the scripts bound to a function, call `client.keymap`. It
@@ -1943,20 +1945,21 @@ pub struct UndoCloseResponse {
 /// - The call reopens the caller's newest close that can still be undone, in whichever session it
 ///   was. Each client has one history of closes for the whole server, and calling again reopens
 ///   the one before. There is no redo.
-/// - A close can be undone only if it asked to be, with `undoable` set to true. `block.close`,
-///   `session.close_window`, and `session.destroy` take it. Send it when a person closed
-///   something. A close without it can't be undone.
+/// - A close can be undone only if it asked to be, with `undoable_for_secs` above zero.
+///   `block.close`, `session.close_window`, and `session.destroy` take it. Send it when a person
+///   closed something, with how many seconds they should be able to undo it for. The server holds
+///   for at most 600 seconds. A close without it can't be undone.
 /// - When an attached client closes a block with `block.close`, or a window with
-///   `session.close_window`, and sends `undoable`, the server keeps the blocks running, out of
-///   every window, for about a minute, and sends `block_closed` only once it frees a block.
+///   `session.close_window`, and sends `undoable_for_secs`, the server keeps the blocks running,
+///   out of every window, for that long, and sends `block_closed` only once it frees a block.
 ///   Leaving the session frees the client's held blocks there at once.
-/// - When an attached client destroys a session with `session.destroy`, and sends `undoable`, the
-///   server keeps the whole session, hidden, for about a minute. Undoing that brings the session
-///   back at its place in the session list, with the same ID, as it was. A `session_created`
-///   event announces it, and a `session_moved` event follows unless it is last. No client is
-///   attached to it, the caller included, and its blocks have no owner: attach to it as to a new
-///   session. The closes the caller could have undone in the session before it destroyed it are
-///   still its to undo, by calling again. Another client's are freed.
+/// - When an attached client destroys a session with `session.destroy`, and sends
+///   `undoable_for_secs`, the server keeps the whole session, hidden, for that long. Undoing that
+///   brings the session back at its place in the session list, with the same ID, as it was. A
+///   `session_created` event announces it, and a `session_moved` event follows unless it is last.
+///   No client is attached to it, the caller included, and its blocks have no owner: attach to it
+///   as to a new session. The closes the caller could have undone in the session before it
+///   destroyed it are still its to undo, by calling again. Another client's are freed.
 /// - The blocks come back where they were, with the same block, split, layer, and window IDs,
 ///   owned by the caller. A closed window comes back at its place in the window order.
 /// - Focus moves to what came back, for every client attached to the session. A reopened block
@@ -1966,8 +1969,9 @@ pub struct UndoCloseResponse {
 ///   The answer names the session, window, and block, so the client can show them, and the place
 ///   becomes the newest in the caller's focus history.
 /// - The close ended the blocks' data streams with `block_closed`. Open them again.
-/// - If there is nothing left to reopen, the call fails with `not_found`. A request that includes
-///   `client_id` fails with `bad_request`.
+/// - If there is nothing left to reopen, the call fails with `not_found`. `client_id` is
+///   optional, but if present it must name the calling client, or the call fails with
+///   `bad_request`.
 ///
 /// Wire method: `client.undo_close`.
 ///

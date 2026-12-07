@@ -37,6 +37,97 @@ pub(super) struct SettleReadyOutcome {
     pub(super) wait_ms: f64,
 }
 
+impl SettleReadyOutcome {
+    pub(super) fn to_json(self) -> Value {
+        json!({
+            "ready": self.ready,
+            "timedOut": self.timed_out,
+            "waitMs": round_ms(self.wait_ms),
+        })
+    }
+}
+
+/// Aggregate `App::settle_ready` statistics across settled capture frames in a headless run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct SettleSummary {
+    pub(super) frames: usize,
+    pub(super) timeouts: usize,
+    pub(super) total_wait_ms: f64,
+    pub(super) max_wait_ms: f64,
+}
+
+impl SettleSummary {
+    pub(super) fn record(&mut self, outcome: SettleReadyOutcome) {
+        self.frames += 1;
+        if outcome.timed_out {
+            self.timeouts += 1;
+        }
+        self.total_wait_ms += outcome.wait_ms;
+        self.max_wait_ms = self.max_wait_ms.max(outcome.wait_ms);
+    }
+
+    pub(super) fn timeout_summary_line(&self) -> Option<String> {
+        (self.timeouts > 0).then(|| format!(
+            "rune: --settle timed out on {} of {} frame(s) (total wait {:.1} ms, max {:.1} ms)",
+            self.timeouts, self.frames, self.total_wait_ms, self.max_wait_ms,
+        ))
+    }
+
+    pub(super) fn to_json(&self) -> Option<Value> {
+        (self.frames > 0).then(|| json!({
+            "frames": self.frames,
+            "timeouts": self.timeouts,
+            "totalWaitMs": round_ms(self.total_wait_ms),
+            "maxWaitMs": round_ms(self.max_wait_ms),
+        }))
+    }
+}
+
+#[inline]
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
+}
+
+pub(super) fn shot_for(
+    k: usize,
+    start_frame: usize,
+    frames: usize,
+    snap_frame: usize,
+    args: &Args,
+    has_video: bool,
+) -> Shot {
+    let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
+    Shot {
+        k,
+        dump: in_range
+            && (args.out.is_some() || args.strip.is_some())
+            && (k - start_frame).is_multiple_of(args.every),
+        video: in_range && has_video,
+        snap: k == snap_frame && args.snap.is_some(),
+    }
+}
+
+pub(super) fn should_settle_frame(
+    k: usize,
+    start_frame: usize,
+    frames: usize,
+    snap_frame: usize,
+    tree_frames: &[(usize, usize)],
+    args: &Args,
+    has_video: bool,
+) -> bool {
+    let shot = shot_for(k, start_frame, frames, snap_frame, args, has_video);
+    let tree_at_snap = k == snap_frame && args.tree.is_some();
+    let tree_extra = tree_frames.iter().any(|&(f, _)| f == k);
+    let in_range = k >= start_frame && k < start_frame.saturating_add(frames);
+    let bare_frames = in_range
+        && args.frames.is_some()
+        && !has_video
+        && args.out.is_none()
+        && args.strip.is_none();
+    shot.snap || shot.video || shot.dump || tree_at_snap || tree_extra || bare_frames
+}
+
 /// A frame readback's destination and, when `--chrome` is active, the resolved macOS chrome on
 /// that frame so asynchronous readbacks paint the traffic lights that frame drew with.
 #[derive(Clone, Copy)]
@@ -51,6 +142,7 @@ pub(super) struct FrameShot {
 pub(super) struct PreparedHeadlessFrame {
     encoder: wgpu::CommandEncoder,
     shot: FrameShot,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -91,17 +183,32 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) placed: Option<Value>,
     pub(super) wake: super::HeadlessWake,
     pub(super) settle_outcome: Option<SettleReadyOutcome>,
+    pub(super) settle_summary: SettleSummary,
+    pub(super) crop_locked: bool,
+    pub(super) clip_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) snap_crop: &'a Cell<Option<[u32; 4]>>,
     pub(super) cpu_boot: &'a RefCell<Option<crate::render::cpu_boot::tool::Tool>>,
     pub(super) loop_check: loop_check::Tally,
     pub(super) cpu_ms: Vec<f64>,
     pub(super) anim_ms: Vec<f64>,
     pub(super) rest_ms: Vec<f64>,
+    pub(super) error: Option<String>,
     #[cfg(feature = "frame-profile")]
     pub(super) profile: crate::frame::profile::Log,
 }
 
 impl HeadlessLoop<'_> {
+    fn record_error(&mut self, err: String) {
+        self.error.get_or_insert(err);
+    }
+    #[inline]
+    fn frame_shot(&self, k: usize) -> Shot {
+        shot_for(k, self.start_frame, self.frames, self.snap_frame, self.args, self.has_video)
+    }
+    #[inline]
+    fn is_settle_frame(&self, k: usize) -> bool {
+        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video)
+    }
     #[inline]
     fn reblend_offscreen(&mut self, rt: &mut RuntimeCore) {
         let rt_srgb = rt.srgb_blend();
@@ -135,7 +242,7 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) want_pixels: bool,
     pub(super) first_pixels: bool,
     pub(super) encoded_stamp: Option<Instant>,
-    pub(super) redraw_stage: crate::frame::stage::StageGuard,
+    pub(super) frame_scope: crate::frame::stage::FrameStageScope,
     #[cfg(feature = "frame-profile")]
     pub(super) fp_alloc0: u64,
     #[cfg(feature = "frame-profile")]
@@ -146,7 +253,64 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) fp_events: usize,
 }
 
-impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
+impl<F> HeadlessFrame<'_, '_, F> {
+    fn wait_settle_ready(&mut self, timeout: std::time::Duration, animating: &mut bool) -> SettleReadyOutcome {
+        let start = crate::time::now();
+        if self.app.is_settle_ready() {
+            return SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
+        }
+        let deadline = start.checked_add(timeout);
+        loop {
+            let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
+            match remaining {
+                Some(r) if r.is_zero() => {}
+                Some(r) => { self.state.wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
+                None => { self.state.wake.wait_timeout(SETTLE_POLL_STEP); }
+            }
+            self.shortcuts.drain();
+            self.menus.drain();
+            self.app.drain_updates(self.menus);
+            let ready_before = self.app.is_settle_ready();
+            *animating = self.app.frame(0.0);
+            if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
+                *animating = settled;
+            }
+            if ready_before {
+                return SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            if self.app.is_settle_ready() {
+                // Ready flipped during or right before the drain/frame above: run one
+                // final zero-dt pass so any state published alongside readiness is built.
+                self.shortcuts.drain();
+                self.menus.drain();
+                self.app.drain_updates(self.menus);
+                *animating = self.app.frame(0.0);
+                if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
+                    *animating = settled;
+                }
+                return SettleReadyOutcome {
+                    ready: true,
+                    timed_out: false,
+                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            if deadline.is_some_and(|d| crate::time::now() >= d) {
+                let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "rune: --settle timed out on frame {} (t={:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)",
+                    self.k, self.real_t
+                );
+                return SettleReadyOutcome { ready: false, timed_out: true, wait_ms };
+            }
+        }
+    }
+}
+
+impl<F: FnMut(FrameShot, Vec<u8>) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
     type Drawable = ();
     type Prepared = PreparedHeadlessFrame;
 
@@ -196,74 +360,15 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         if let Some(asked) = asked {
             s.loop_check.add(self.real_t, self.script_had_events, asked, self.app.rt_mut().loop_checked());
         }
-        let settle_frame = self.k == s.snap_frame || s.tree_frames.iter().any(|&(f, _)| f == self.k);
-        if s.args.settle && settle_frame {
-            s.settle_outcome = None;
+        s.settle_outcome = None;
+        if s.args.settle && s.is_settle_frame(self.k) {
             if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
                 animating = settled;
             }
             if let Some(timeout) = self.app.settle_ready_timeout() {
-                let start = crate::time::now();
-                if self.app.is_settle_ready() {
-                    s.settle_outcome = Some(SettleReadyOutcome {
-                        ready: true,
-                        timed_out: false,
-                        wait_ms: 0.0,
-                    });
-                } else {
-                    let deadline = start + timeout;
-                    loop {
-                        let remaining = deadline.saturating_duration_since(crate::time::now());
-                        if !remaining.is_zero() {
-                            s.wake.wait_timeout(remaining.min(SETTLE_POLL_STEP));
-                        }
-                        self.shortcuts.drain();
-                        self.menus.drain();
-                        self.app.drain_updates(self.menus);
-                        let ready_before = self.app.is_settle_ready();
-                        animating = self.app.frame(0.0);
-                        if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                            animating = settled;
-                        }
-                        if ready_before {
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: true,
-                                timed_out: false,
-                                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            });
-                            break;
-                        }
-                        if self.app.is_settle_ready() {
-                            // Ready flipped during or right before the drain/frame above: run one
-                            // final zero-dt pass so any state published alongside readiness is built.
-                            self.shortcuts.drain();
-                            self.menus.drain();
-                            self.app.drain_updates(self.menus);
-                            animating = self.app.frame(0.0);
-                            if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                                animating = settled;
-                            }
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: true,
-                                timed_out: false,
-                                wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            });
-                            break;
-                        }
-                        if crate::time::now() >= deadline {
-                            let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            eprintln!(
-                                "rune: --settle timed out after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)"
-                            );
-                            s.settle_outcome = Some(SettleReadyOutcome {
-                                ready: false,
-                                timed_out: true,
-                                wait_ms,
-                            });
-                            break;
-                        }
-                    }
-                }
+                let outcome = self.wait_settle_ready(timeout, &mut animating);
+                self.state.settle_outcome = Some(outcome);
+                self.state.settle_summary.record(outcome);
             }
         }
         StepInfo {
@@ -333,13 +438,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         let s = &mut *self.state;
         prepare_gpu_resources(&mut s.renderer, s.gpu, self.app.rt_mut(), (s.wp, s.hp), false);
         let encoder = s.gpu.device.create_command_encoder(&Default::default());
-        let in_range = self.k >= s.start_frame && self.k < s.start_frame + s.frames;
-        let shot = Shot {
-            k: self.k,
-            dump: in_range && (s.args.out.is_some() || s.args.strip.is_some()) && (self.k - s.start_frame).is_multiple_of(s.args.every),
-            video: in_range && s.has_video,
-            snap: self.k == s.snap_frame && s.args.snap.is_some(),
-        };
+        let shot = s.frame_shot(self.k);
         let first_pixels = s.args.first_pixels && self.k == 0;
         let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
@@ -348,6 +447,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         RenderPrep::Ready(PreparedHeadlessFrame {
             encoder,
             shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp },
+            capture: None,
         })
     }
 
@@ -375,22 +475,60 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             false
         };
         if let Some((ov, ui)) = s.overlay.as_mut() {
-            let ort = ov.frame(self.real_t, info.dt, self.app.rt().backdrop_dark().unwrap_or(s.dark));
+            let _mask = crate::frame::stage::mask_outer_scope();
+            let rt = self.app.rt();
+            let ort = ov.frame(self.real_t, info.dt, rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), s.dark));
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
+                ui.set_element_shaders(ort.element_shaders());
                 ui.prepare_ui(&s.gpu.device, &s.gpu.queue, &mut ort.text.atlas, &ort.instances, (s.wp, s.hp));
                 ui.draw_over(&mut prepared.encoder, view);
             }
         }
+        let captures = self.app.rt_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &s.gpu.device,
+                &mut prepared.encoder,
+                src_texture,
+                true,
+                s.target_format,
+                (s.wp, s.hp),
+                s.scale,
+                captures,
+                &mut |id, res| self.app.rt_mut().answer_frame_capture(id, res),
+            );
+        }
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
+        if !s.crop_locked && self.k >= s.start_frame {
+            match crop::clip_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+                Ok(rect) => {
+                    s.clip_crop.set(rect);
+                    if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+                }
+                Err(err) => s.record_error(err),
+            }
+            s.crop_locked = true;
+        }
         if prepared.shot.shot.snap {
-            s.snap_crop.set(crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)));
+            match crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+                Ok(rect) => s.snap_crop.set(rect),
+                Err(err) => s.record_error(err),
+            }
         }
         if self.want_pixels {
-            for (shot, px) in s.readback.make_room(&s.gpu.device) { (self.deliver)(shot, px); }
-            s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+            match s.readback.try_make_room(&s.gpu.device) {
+                Ok(done) => {
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                    s.readback.copy(&mut prepared.encoder, &s.target, prepared.shot);
+                }
+                Err(err) => s.record_error(err),
+            }
         }
         comp_animating
     }
@@ -405,6 +543,15 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         s.in_flight.push(submission);
         self.encoded_stamp = s.reports.stamp();
         if self.want_pixels { s.readback.submitted(); }
+        if let Some(batch) = prepared.capture {
+            for (id, res) in batch.finish_blocking(&s.gpu.device) {
+                self.app.rt_mut().answer_frame_capture(id, res);
+            }
+        }
+        let rt = self.app.rt_mut();
+        for id in rt.take_after_presented() {
+            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
         crate::time::now()
     }
 
@@ -416,7 +563,8 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     #[inline]
     fn settle(&mut self, _submitted: Instant, info: &StepInfo) {
         let s = &mut *self.state;
-        self.redraw_stage.end();
+        self.frame_scope.end();
+        s.reports.set_cache_counts(self.app.rt().cache_counts());
         s.reports.drawn(self.encoded_stamp, None, self.frame_start, info.update_ms);
         let ms = self.frame_start.elapsed().as_secs_f64() * 1000.0;
         #[cfg(feature = "frame-profile")]
@@ -439,6 +587,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 cpu_ms,
             });
         }
+        s.idle &= !info.animating;
         s.cpu_ms.push(ms);
         if self.k > 0 {
             if info.animating { s.anim_ms.push(ms) } else { s.rest_ms.push(ms) }
@@ -448,25 +597,39 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
             rune_gpu::health::poll(&s.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
             s.in_flight.clear();
         }
-        if let Some(tr) = s.trace.as_mut() {
+        // Cropped traces begin with the captured range so their header has the locked crop.
+        if let Some(tr) = s.trace.as_mut() && (!s.args.capture_crop_requested() || s.crop_locked) {
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }
         if self.first_pixels {
             let wait = crate::time::now();
-            let done = s.readback.finish(&s.gpu.device);
-            s.in_flight.clear();
-            let marker = json!({
-                "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
-                "state_ms": s.state_ms, "runtime_ms": s.runtime_ms, "gpu_init_ms": s.init_ms,
-                "frame_cpu_ms": ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
-                "pixel_bytes": done.last().map_or(0, |(_, px)| px.len()),
-            });
-            println!("rune-first-pixels {marker}");
-            std::io::stdout().flush().unwrap();
-            for (shot, px) in done { (self.deliver)(shot, px); }
+            match s.readback.try_finish(&s.gpu.device) {
+                Ok(done) => {
+                    s.in_flight.clear();
+                    let marker = json!({
+                        "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
+                        "state_ms": s.state_ms, "runtime_ms": s.runtime_ms, "gpu_init_ms": s.init_ms,
+                        "frame_cpu_ms": ms, "readback_ms": wait.elapsed().as_secs_f64() * 1000.0,
+                        "pixel_bytes": done.last().map_or(0, |(_, px)| px.len()),
+                    });
+                    println!("rune-first-pixels {marker}");
+                    std::io::stdout().flush().unwrap();
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                }
+                Err(err) => s.record_error(err),
+            }
         } else if self.want_pixels {
-            for (shot, px) in s.readback.ready(&s.gpu.device) { (self.deliver)(shot, px); }
+            match s.readback.try_ready(&s.gpu.device) {
+                Ok(done) => {
+                    for (shot, px) in done {
+                        if let Err(err) = (self.deliver)(shot, px) { s.record_error(err); }
+                    }
+                }
+                Err(err) => s.record_error(err),
+            }
         }
         s.in_flight.pace(&s.gpu.device);
         if self.k == s.snap_frame
@@ -482,21 +645,18 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 let mut tree = tree_json_core(self.app.rt(), self.real_t);
                 if let Some(placed) = &s.placed { tree["placed"] = placed.clone(); }
                 if let Some(outcome) = s.settle_outcome {
-                    let wait_ms = (outcome.wait_ms * 1000.0).round() / 1000.0;
-                    tree["settle"] = json!({
-                        "ready": outcome.ready,
-                        "timedOut": outcome.timed_out,
-                        "waitMs": wait_ms,
-                    });
+                    tree["settle"] = outcome.to_json();
                 }
                 crate::tooling::apply_tree_hook(&mut tree);
                 let text = serde_json::to_string_pretty(&tree).unwrap();
-                if at_snap {
-                    crate::tooling::write_tree_file(base, &text);
+                if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
+                    s.record_error(err);
                 }
                 for &(frame, idx) in &s.tree_frames {
-                    if frame == self.k {
-                        crate::tooling::write_tree_file(&crate::tooling::tree_at_path(base, idx), &text);
+                    if frame == self.k
+                        && let Err(err) = crate::tooling::try_write_tree_file(&crate::tooling::tree_at_path(base, idx), &text)
+                    {
+                        s.error.get_or_insert(err);
                     }
                 }
             }

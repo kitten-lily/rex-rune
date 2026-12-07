@@ -9,15 +9,26 @@ pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 pub(super) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
+    pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
     /// True when routed through `Route::Callback` (no `winit::window::Window` backs this handle).
     pub(super) non_winit: AtomicBool,
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
+    /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
+    pub(super) keep_awake: std::sync::atomic::AtomicU8,
+    /// Whether pointer hit-testing is currently disabled (`WindowOptions::click_through` /
+    /// `WindowHandle::set_click_through`).
+    pub(super) click_through: AtomicBool,
+    /// Whether the window is currently concealed (`WindowHandle::set_concealed`): invisible and
+    /// transparent to pointer hit-testing while staying open, shown, and key.
+    pub(super) concealed: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) tool_window: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(super) skip_taskbar: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) route: Mutex<Route>,
@@ -155,7 +166,6 @@ impl WindowHandle {
     }
 
     /// A headless run never binds a host; it takes the queued requests instead.
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
         let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
@@ -213,7 +223,26 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
+        let window = crate::sync::lock_unpoisoned(&self.native.window).upgrade();
+        #[cfg(target_os = "windows")]
+        let window = window.filter(|w| crate::platform::win32::is_live_window(w));
+        window.ok_or_else(|| "window is closed".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
+        self.window().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
+        self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
+    }
+    /// Outcome of attaching this window to its configured [`TransientParent`](crate::TransientParent)
+    /// before it mapped for the current native lifetime. Returns `None` when no transient parent was
+    /// configured, before the native window exists, or after it closes.
+    pub fn transient_outcome(&self) -> Option<crate::TransientOutcome> {
+        let _window = self.window().ok()?;
+        crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire))
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
@@ -267,6 +296,29 @@ impl WindowHandle {
         let panel = false;
         crate::window::placement::sample_native_placement(&window, panel, None)
     }
+    /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
+    /// `NSWindow.encodeRestorableState(with:)`), including its Space assignment, so passing the
+    /// bytes back to [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state)
+    /// on the next launch reopens the window on that Space. Returns `None` before creation, after
+    /// closing, off the UI thread, and on non-macOS, headless, or web runs.
+    ///
+    /// Moving a window to another Space via Mission Control without changing its frame or
+    /// maximized/full-screen flags does not re-fire [`App::on_placement`](crate::App::on_placement),
+    /// which deduplicates against [`WindowPlacement`](crate::WindowPlacement). Sample this method
+    /// in [`App::on_quit`](crate::App::on_quit) or [`App::on_close`](crate::App::on_close) (or
+    /// [`App::on_close_request`](crate::App::on_close_request) while the window is still on
+    /// screen) so Space-only moves are preserved. Call it on the UI thread.
+    pub fn restorable_state(&self) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window().ok()?;
+            crate::platform::macos::restorable_state::capture(&window)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
     /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
     /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
     /// (the Dock has no progress bar of its own). Call it on the UI thread.
@@ -290,16 +342,87 @@ impl WindowHandle {
     }
     pub fn set_click_through(&self, click_through: bool) -> Result<(), String> {
         let window = self.window()?;
-        window.set_cursor_hittest(!click_through).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "windows")]
-        if let Some(hwnd) = crate::platform::win32::hwnd(&window) {
+        let hittest = accepts_pointer_hittest(click_through, self.native.concealed.load(Ordering::Acquire));
+        window.set_cursor_hittest(hittest).map_err(|e| e.to_string())?;
+        self.native.click_through.store(click_through, Ordering::Release);
+        self.reapply_win32_styles(&window);
+        Ok(())
+    }
+    /// Moves the pointer to `position` in logical window points from the top-left of the
+    /// window's content (view points times [`Cx::zoom`](crate::Cx::zoom), independent of display
+    /// scale), synchronously on the UI thread.
+    ///
+    /// Returns an error rather than silently doing nothing when the pointer cannot be moved:
+    /// - **X11, Windows, macOS:** moves via winit's `set_cursor_position`.
+    /// - **Wayland:** warps pointers over this window via `wp_pointer_warp_v1` (returning an error
+    ///   when `position` is outside the window or no pointer is over it; the compositor may still
+    ///   decline silently). While locked (`El::pointer_lock` or `PointerGrab::Locked`), sets the
+    ///   unlock position hint; without `wp_pointer_warp_v1`, returns an error unless locked.
+    /// - **Non-finite coordinates, before creation, after close, headless, web, iOS, Android:**
+    ///   returns an error.
+    pub fn set_pointer_position(&self, position: (f64, f64)) -> Result<(), String> {
+        let pos = validate_pointer_position(position)?;
+        let window = self.window()?;
+        window.set_cursor_position(pos).map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    fn reapply_win32_styles(&self, window: &Window) {
+        if let Some(hwnd) = crate::platform::win32::hwnd(window) {
             crate::platform::win32::apply_hwnd_styles(
                 hwnd,
                 self.native.no_activate.load(Ordering::Acquire),
                 self.native.tool_window.load(Ordering::Acquire),
             );
+            if self.native.skip_taskbar.load(Ordering::Acquire) {
+                let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
+            }
         }
-        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    fn reapply_win32_styles(&self, _: &Window) {}
+    /// Conceals (`true`) or reveals (`false`) this window visually and makes it transparent to
+    /// pointer hit-testing while keeping it open, shown, and key, so any press or drag it holds
+    /// continues uninterrupted. Revealing restores full opacity and [`Self::set_click_through`].
+    ///
+    /// Supported on macOS (`NSWindow.alphaValue` + `ignoresMouseEvents`) and Windows
+    /// (`DWMWA_CLOAK` + `WS_EX_TRANSPARENT`). Returns `false` elsewhere or when closed/hidden.
+    pub fn set_concealed(&self, concealed: bool) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let Ok(window) = self.window() else { return false };
+            apply_conceal_with(&self.native, concealed, true, &mut NativeConcealSeam { handle: self, window: &window })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { let _ = concealed; false }
+    }
+    /// Whether this window is currently concealed ([`Self::set_concealed`]).
+    /// Returns `false` before creation, after it hides or closes, and on unsupported platforms.
+    pub fn is_concealed(&self) -> bool { self.native.concealed.load(Ordering::Acquire) && self.window().is_ok() }
+    /// Clears conceal state after `Host::wind_down` hides the window so a later show never
+    /// reappears invisible or click-through.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_concealed_on_hide(&self, restore_native: bool) {
+        if !self.native.concealed.load(Ordering::Acquire) { return; }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if restore_native && let Ok(window) = self.window() {
+            let _ = apply_conceal_with(&self.native, false, false, &mut NativeConcealSeam { handle: self, window: &window });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = restore_native;
+        self.native.concealed.store(false, Ordering::Release);
+    }
+    /// Brings an open, visible window in front of this app's other windows without activating it
+    /// or stealing keyboard focus, so a held press or drag on another window is not cancelled.
+    ///
+    /// Supported on macOS (`orderFront:`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+    /// Returns `false` elsewhere, or when closed or hidden. Call on the UI thread.
+    pub fn raise(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { self.window().ok().is_some_and(|w| crate::platform::macos::raise_without_focus(&w)) }
+        #[cfg(target_os = "windows")]
+        { self.window().ok().is_some_and(|w| crate::platform::win32::raise_without_focus(&w)) }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { false }
     }
     pub fn set_always_on_top(&self, on: bool) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -331,6 +454,37 @@ impl WindowHandle {
         self.send(move |slot| WakeEvent::ExcludeFromCapture(slot, exclude));
         #[cfg(target_arch = "wasm32")]
         let _ = exclude;
+    }
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown, retained across native window recreation and overriding any creation-time
+    /// [`App::keep_awake`](crate::App::keep_awake) option.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it
+    /// shows. Read the latest requested state immediately with [`Self::keeps_awake`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("wall", AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_keep_awake(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_keep_awake(&self, keep_awake: bool) {
+        self.set_keep_awake_state(keep_awake);
+        self.send(move |slot| WakeEvent::KeepAwake(slot, keep_awake));
+    }
+    /// Whether display idle inhibition is currently requested for this window
+    /// ([`App::keep_awake`](crate::App::keep_awake), [`Self::set_keep_awake`], or
+    /// [`crate::Tx::set_keep_awake`]).
+    pub fn keeps_awake(&self) -> bool {
+        self.native.keep_awake.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn seed_keep_awake(&self, keep_awake: bool) {
+        let encoded = if keep_awake { 2 } else { 1 };
+        self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
+        self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
     }
     /// Overrides this window's native light or dark chrome at runtime, retained across native
     /// recreation.
@@ -396,7 +550,7 @@ impl WindowHandle {
     }
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
-        self.send(move |slot| WakeEvent::Place(slot, place));
+        self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),
@@ -589,6 +743,70 @@ pub(super) fn native_window_number(window: &Window) -> Option<u32> {
 }
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
+
+/// Validates `position` for [`WindowHandle::set_pointer_position`] as finite logical window points.
+pub(super) fn validate_pointer_position(position: (f64, f64)) -> Result<winit::dpi::LogicalPosition<f64>, String> {
+    if !position.0.is_finite() || !position.1.is_finite() {
+        return Err("pointer position must be finite".into());
+    }
+    Ok(winit::dpi::LogicalPosition::new(position.0, position.1))
+}
+
+/// Whether the native window should accept pointer hit-testing given `click_through` and `concealed`.
+pub(super) const fn accepts_pointer_hittest(click_through: bool, concealed: bool) -> bool { !click_through && !concealed }
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) trait ConcealSeam {
+    fn is_visible(&self) -> bool;
+    fn set_visually_concealed(&mut self, concealed: bool) -> bool;
+    fn set_cursor_hittest(&mut self, hittest: bool) -> bool;
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn apply_conceal_with(native: &NativeWindow, concealed: bool, require_visible: bool, seam: &mut impl ConcealSeam) -> bool {
+    let was = native.concealed.load(Ordering::Acquire);
+    if require_visible && !seam.is_visible() && !(was && !concealed) { return false; }
+    if was == concealed { return true; }
+    let hittest = accepts_pointer_hittest(native.click_through.load(Ordering::Acquire), concealed);
+    if !seam.set_visually_concealed(concealed) { return false; }
+    if !seam.set_cursor_hittest(hittest) { let _ = seam.set_visually_concealed(was); return false; }
+    native.concealed.store(concealed, Ordering::Release);
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct NativeConcealSeam<'a> { handle: &'a WindowHandle, window: &'a Window }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ConcealSeam for NativeConcealSeam<'_> {
+    fn is_visible(&self) -> bool {
+        #[cfg(target_os = "macos")] { crate::platform::macos::is_visible(self.window) }
+        #[cfg(target_os = "windows")] { crate::platform::win32::is_visible(self.window) }
+    }
+    fn set_visually_concealed(&mut self, concealed: bool) -> bool {
+        #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { 1.0 }) }
+        #[cfg(target_os = "windows")] { crate::platform::win32::set_cloaked(self.window, concealed) }
+    }
+    fn set_cursor_hittest(&mut self, hittest: bool) -> bool {
+        if self.window.set_cursor_hittest(hittest).is_err() { return false; }
+        self.handle.reapply_win32_styles(self.window);
+        true
+    }
+}
+
+mod frame;
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) use frame::{MacZoomAction, macos_zoom_action};
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows"), not(target_arch = "wasm32")), test))]
+pub(in crate::window) use frame::outer_to_inner_logical_size;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(in crate::window) use frame::sanitize_outer_frame;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use frame::physical_outer_size_to_logical;
+#[cfg(target_os = "windows")]
+pub(crate) use frame::sanitize_scale;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use frame::top_down_to_appkit_rect;
 
 #[cfg(test)]
 #[path = "handle_tests.rs"]

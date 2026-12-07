@@ -649,6 +649,23 @@ fn a_rebound_verb_shows_its_keys_in_the_menu() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// The app's Plex Mono stack, as a launch loads it, instead of the headless system mono slot:
+/// in a picture, terminal text sits on its cell grid with its marks and cursors.
+pub(super) fn app_fonts() -> rune::text::TextSystem {
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    rune::text::TextSystem::new(fonts.files, fonts.families)
+}
+
+/// A runtime for `ws` in the app's fonts while the camera is `on`, and in the headless
+/// tests' fonts (`fonts::test_runtime`) otherwise, so the checks are the same either way.
+pub(super) fn studio(ws: Workspace, size: (f32, f32), env: Env, on: bool) -> Runtime<Workspace> {
+    if on {
+        Runtime::with_text(ws, view, size, env, app_fonts())
+    } else {
+        crate::app::fonts::test_runtime(ws, view, size, env)
+    }
+}
+
 /// Draws the window to `REX_TEST_SNAP_DIR/<name>.png` at 2×, when that directory is named.
 /// One painter for a run: the glyph atlas uploads each glyph once.
 /// With the directory named, run the draw tests one at a time (`-- draw --test-threads=1`):
@@ -703,7 +720,8 @@ fn the_pane_menu_and_commands_draw_their_groups() {
         b"$ cargo test\r\nrunning 12 tests\r\ntest result: ok",
     );
     framed_terminal(&mut ws, "block:c", &sender, b"$ tail -f server.log");
-    let mut rt = crate::app::fonts::test_runtime(ws, view, (1024., 700.), Env::new(true, 2.));
+    let mut camera = Camera::new();
+    let mut rt = studio(ws, (1024., 700.), Env::new(true, 2.), camera.is_some());
     rt.on_key = Some(crate::app::input::on_key);
     let settle = |rt: &mut Runtime<Workspace>| {
         for _ in 0..90 {
@@ -711,7 +729,6 @@ fn the_pane_menu_and_commands_draw_their_groups() {
         }
     };
     settle(&mut rt);
-    let mut camera = Camera::new();
     let mut snap = |rt: &mut Runtime<Workspace>, name: &str| {
         if let Some(camera) = &mut camera {
             camera.snap(rt, name);

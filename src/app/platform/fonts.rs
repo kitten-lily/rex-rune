@@ -10,6 +10,14 @@ pub const STAND_INS: &[&str] = &[];
 
 pub const NOT_FOUND: &str = "No installed font family has this name";
 
+/// Logical pixels per point of terminal font size: 4/3 at the 96 dpi reference,
+/// 1 on macOS, where a point already is a logical pixel.
+pub const PT_TO_PX: f32 = if cfg!(target_os = "macos") {
+    1.
+} else {
+    96. / 72.
+};
+
 /// Core Text hides SF Mono's system family. Rune exposes it as `ui-monospace`, but
 /// an installed family actually called SF Mono still takes precedence.
 const SYSTEM_MONO_NAME: Option<&str> = if cfg!(target_os = "macos") {
@@ -63,6 +71,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pt_to_px_is_the_96_dpi_reference_except_on_macos() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(PT_TO_PX, 1.);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(PT_TO_PX, 4. / 3.);
+    }
+
+    #[test]
     fn missing_family_is_not_resolved_to_an_unrelated_face() {
         assert_eq!(resolve("No Such Family 7f3a"), None);
     }
@@ -82,6 +98,69 @@ mod tests {
         for name in ["monospace", "sans-serif", "serif"] {
             assert_eq!(resolve(name), Some((name, name)));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn installed_family_survives_prepend_first() {
+        const CHILD: &str = "REX_TEST_FONTCONFIG_PREPEND_FIRST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(installed().any(|entry| entry == ("Inter", false)));
+            assert_eq!(
+                resolve("ibm plex mono"),
+                Some(("IBM Plex Mono", "IBM Plex Mono")),
+                "prepend_first must not hide an explicitly requested installed family"
+            );
+            assert!(installed().any(|entry| entry == ("IBM Plex Mono", true)));
+            return;
+        }
+
+        // Start a fresh process before Rune can cache the host's font catalog.
+        let fixture = crate::app::scratch::Folder::new("fontconfig-prepend-first");
+        std::fs::create_dir(fixture.join("fonts")).unwrap();
+        let assets =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/rune/crates/rune/assets");
+        for font in ["IBMPlexMono-Regular.ttf", "Inter-Medium.ttf"] {
+            std::fs::copy(assets.join(font), fixture.join("fonts").join(font)).unwrap();
+        }
+        let config = fixture.join("fonts.conf");
+        // The first rule supplies the generic alias a system config can add to
+        // a named monospace family. The second mirrors Omarchy's preference.
+        std::fs::write(
+            &config,
+            r#"<fontconfig>
+                <dir prefix="relative">fonts</dir>
+                <cachedir prefix="xdg">fontconfig</cachedir>
+                <match target="pattern">
+                    <test name="family"><string>IBM Plex Mono</string></test>
+                    <edit name="family" mode="append"><string>monospace</string></edit>
+                </match>
+                <match target="pattern">
+                    <test name="family" qual="any"><string>monospace</string></test>
+                    <edit name="family" mode="prepend_first" binding="strong"><string>Inter</string></edit>
+                </match>
+            </fontconfig>"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::platform::fonts::tests::installed_family_survives_prepend_first",
+            ])
+            .env(CHILD, "1")
+            .env("FONTCONFIG_FILE", config)
+            .env("FONTCONFIG_PATH", fixture.path())
+            .env_remove("FONTCONFIG_SYSROOT")
+            .env("XDG_CACHE_HOME", fixture.join("cache"))
+            .env("RUNE_SYSTEM_FONTS", "on")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

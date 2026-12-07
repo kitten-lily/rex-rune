@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.96.1", components = "clippy,rustfmt" }
+rust = { version = "1.99.1", components = "clippy,rustfmt" }
 zig = "0.17.1"
 
 [tasks.fetch-dracula-pro]
@@ -23,6 +23,10 @@ run = "bash scripts/install-desktop.sh --uninstall"
 [tasks.test]
 description = "Run unit and headless UI tests"
 run = "cargo test --locked --all-features"
+
+[tasks.smoke]
+description = "Build rex-probe from this checkout and check a missing or stale socket never runs Rex"
+run = "python3 scripts/connection-only-smoke.py"
 
 [tasks.fmt]
 description = "Check Rust formatting"

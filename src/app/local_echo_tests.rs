@@ -124,7 +124,6 @@ impl Pane {
     fn server(&mut self, output: &str) {
         self.terminal.vt_write(output.as_bytes());
         let mut f = self.renderer.frame(&self.terminal).unwrap();
-        f.alt_screen = false;
         f.viewport_active = true;
         let t = self.ws.active_terminal_mut().unwrap();
         f.output_position = t.frame.as_ref().map_or(1, |f| f.output_position + 1);

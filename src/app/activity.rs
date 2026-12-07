@@ -112,15 +112,13 @@ pub fn tab_activity(model: &HostModel, window: &session::Window) -> TabActivity 
     fold_activity(model, blocks(window), focused_block(window))
 }
 
-/// A session's activity: the fold over every pane of every tab in its view.
-pub fn view_activity(model: &HostModel, view: &session::ViewResponse) -> TabActivity {
+/// A session's activity: the fold over every pane of every tab in its view, with the focused
+/// pane of the tab this client shows.
+pub fn view_activity(model: &HostModel, session: &str) -> Option<TabActivity> {
+    let view = model.views.get(session)?;
     let blocks = view.windows.iter().flat_map(blocks);
-    let focused = view
-        .windows
-        .iter()
-        .find(|w| w.window_id == view.active_window_id)
-        .and_then(focused_block);
-    fold_activity(model, blocks, focused)
+    let focused = model.window_of(session).and_then(focused_block);
+    Some(fold_activity(model, blocks, focused))
 }
 
 /// One pane's activity: the same fold as its tab's, over its own records.
@@ -191,9 +189,19 @@ pub fn tab_programs(model: &HostModel, window: &session::Window) -> Vec<PaneProg
 
 /// The record that speaks for a set: the highest state, and among equals one that reports
 /// progress, then the latest report, so neither depends on record or pane order. A set is
-/// one host's, so its report times all come from one server clock.
+/// one host's, so its report times all come from one server clock. Records without a report
+/// time, or reported at the same time, go by the one whose state began last.
 fn deciding<'a>(records: impl Iterator<Item = &'a StatusRecord>) -> Option<&'a StatusRecord> {
-    records.max_by_key(|r| (r.state, r.progress.is_some(), r.updated_at))
+    records.max_by(|a, b| {
+        (a.state, a.progress.is_some(), a.updated_at)
+            .cmp(&(b.state, b.progress.is_some(), b.updated_at))
+            .then_with(|| match (a.age, b.age) {
+                (Some(a), Some(b)) => a.cmp_start(b),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+    })
 }
 
 fn fold_activity<'a>(
@@ -417,10 +425,7 @@ impl Workspace {
         let model = &self.hosts[index].model;
         index == self.active
             && model.selected.as_deref() == Some(session)
-            && model
-                .views
-                .get(session)
-                .is_some_and(|v| v.active_window_id.as_deref() == Some(window))
+            && model.is_active_window(session, window)
     }
 
     /// The tab is in front of the user: this window has focus and shows that tab.
@@ -908,14 +913,7 @@ impl Workspace {
     pub fn session_icon(&self, host: usize, session: &str) -> &'static ProgramIcon {
         let model = &self.hosts[host].model;
         model
-            .views
-            .get(session)
-            .and_then(|view| {
-                view.windows
-                    .iter()
-                    .find(|w| w.window_id.is_some() && w.window_id == view.active_window_id)
-                    .or_else(|| view.windows.first())
-            })
+            .window_of(session)
             .and_then(focused_block)
             .map_or_else(shell, |block| PaneProgram::of(model, block).icon())
     }
@@ -967,6 +965,107 @@ mod tests {
             ..Default::default()
         };
         (model, window)
+    }
+
+    #[test]
+    fn the_newest_record_of_a_state_speaks_whatever_its_id() {
+        use rex_rune::connection::activity::time::Age;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let working = |title: &str, minutes: u64| StatusRecord {
+            state: ProgramState::Working,
+            title: Some(title.into()),
+            age: Some(Age {
+                observed: now,
+                initial: Duration::from_secs(60 * minutes),
+                reported: true,
+            }),
+            ..Default::default()
+        };
+        let (mut model, window) = tab("window", None);
+        // A program's background tasks, each a record of its own: the id that sorts last
+        // started first.
+        model.activity.insert(
+            "block".into(),
+            [
+                ("task-a".into(), working("Wait for the build", 2)),
+                ("task-b".into(), working("Read the logs", 40)),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Wait for the build")
+        );
+        // A higher state still speaks first, and among equals a percentage.
+        let mut blocked = working("Approve the deploy", 90);
+        blocked.state = ProgramState::Blocked;
+        let mut counted = working("Copy files", 60);
+        counted.progress = Some(40);
+        let block = "block".to_owned();
+        model
+            .activity
+            .get_mut(&block)
+            .unwrap()
+            .insert("task-c".into(), counted);
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Copy files")
+        );
+        model
+            .activity
+            .get_mut(&block)
+            .unwrap()
+            .insert("task-d".into(), blocked);
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Approve the deploy")
+        );
+    }
+
+    #[test]
+    fn records_older_than_any_boot_uptime_still_order_by_start() {
+        use rex_rune::connection::activity::time::Age;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let record = |title: &str, days: u64| StatusRecord {
+            state: ProgramState::Working,
+            title: Some(title.into()),
+            age: Some(Age {
+                observed: now,
+                initial: Duration::from_secs(days * 86400),
+                reported: true,
+            }),
+            ..Default::default()
+        };
+        let (mut model, window) = tab("window", None);
+        // Both starts lie before any real boot, so subtracting them from the monotonic
+        // clock would leave nothing to compare; the newer one still speaks, though its id
+        // sorts first.
+        model.activity.insert(
+            "block".into(),
+            [
+                ("task-a".into(), record("Report from ten months ago", 300)),
+                ("task-z".into(), record("Report from last year", 360)),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Report from ten months ago")
+        );
+        // A record with no clock at all sorts below one that has one.
+        let mut clockless = record("No clock", 1);
+        clockless.age = None;
+        model
+            .activity
+            .get_mut("block")
+            .unwrap()
+            .insert("task-zz".into(), clockless);
+        assert_eq!(
+            tab_activity(&model, &window).msg.as_deref(),
+            Some("Report from ten months ago")
+        );
     }
 
     #[test]

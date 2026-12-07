@@ -8,9 +8,17 @@ use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
 use crate::runtime::Env;
-use crate::tooling::{Args, Ev, Kind, Pos, runtime_for_configured, script_point};
+use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::{WindowHandle, WindowSpec};
+
+// This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
+// rather than `headless/windows/`; name the file so it is found beside this one.
+#[path = "windows/target.rs"]
+mod target;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "windows/target_tests.rs"]
+mod target_tests;
 
 use super::HeadlessWake;
 use super::app::{HeadlessApp, TypedHeadlessApp};
@@ -60,6 +68,7 @@ pub(crate) struct HostedWindow {
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
+    pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
@@ -102,7 +111,7 @@ impl HostedWindow {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
+    ) -> Result<Self, crate::tooling::StartError> {
         Self::from_app(
             spec.key,
             spec.app,
@@ -131,8 +140,8 @@ impl HostedWindow {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
-        let own = app.resolve_args(inherited_headless_args(args, selected, apply_scene));
+    ) -> Result<Self, crate::tooling::StartError> {
+        let own = app.try_resolve_args(inherited_headless_args(args, selected, apply_scene))?;
         let size = if selected {
             own.size.or_else(|| options.physical_size.map(|(w, h)| (w as f32 / scale, h as f32 / scale))).unwrap_or(app.spec.size)
         } else {
@@ -141,8 +150,9 @@ impl HostedWindow {
         let transparent = options.transparent;
         let on_top = options.always_on_top;
         app.window_options = options.clone();
-        let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
+        let (chrome, titlebar, fit_height, resize_anchor, color_scheme) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor, app.color_scheme);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
+        let initial_gpu = app.gpu.take().map(Arc::new);
         let comp = app.compositor.take();
         let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
@@ -152,10 +162,14 @@ impl HostedWindow {
         let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
+        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
-            let (spec, state, shared, mut runtime) = app.into_parts(own.scene.as_deref());
+            let (spec, state, shared, mut runtime) = app
+                .try_into_parts(own.scene.as_deref())
+                .map_err(crate::tooling::StartError::Headless)?;
             runtime.respect_user_font_smoothing = false;
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
@@ -164,19 +178,31 @@ impl HostedWindow {
             let rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
             (spec, rt, shared, shortcuts, menus)
         };
+        rt.core_mut().set_window_key(Some(&key));
         if let Some(attach) = attach_playground {
-            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
+            attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false)
+                .map_err(crate::tooling::StartError::Headless)?;
         }
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
         let min_size = spec.min_size;
+        let rt = match shared_state {
+            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+                rt,
+                ss,
+                wake.waker(),
+                shared_defaults.clone(),
+            ),
+            None => crate::runtime::HostRuntime::Owned(rt),
+        };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
-            rt, shared, comp, on_close_request, on_quit_request, on_close, on_quit,
+            rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
             on_reopen, on_power, on_open_url, on_open_files, settle_ready,
         });
         typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
         typed.rt_mut().transparent = transparent;
         typed.rt_mut().host.set_fit_height(fit_height);
+        typed.rt_mut().host.set_color_scheme(color_scheme);
         typed.rt_mut().host.set_resize_anchor(resize_anchor);
         if let Some(bars) = own.scroll_bars.or(args.scroll_bars) {
             typed.rt_mut().set_system_scroll_bars(bars);
@@ -196,7 +222,7 @@ impl HostedWindow {
         shared_core.set_visible(visible);
         let resize_from = typed.rt().window_viewport();
         let life = if visible { Life::Shown { sight: Sight::Seen } } else { Life::Unopened };
-        HostedWindow {
+        Ok(HostedWindow {
             key,
             app: typed,
             handle,
@@ -209,6 +235,7 @@ impl HostedWindow {
             app_options: options,
             keep_running,
             on_top,
+            initial_gpu,
             on_ready,
             on_frame_encoded,
             observability,
@@ -223,7 +250,7 @@ impl HostedWindow {
             opened_on_frame: None,
             last_down: (0.0, 0.0),
             drag_target: None,
-        }
+        })
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
@@ -253,6 +280,7 @@ impl HostedWindow {
         self.app.rt_mut().keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
+        self.app.cancel_shares();
         self.app.rt_mut().cancel_pointer();
         self.publish_visible();
     }
@@ -275,6 +303,7 @@ impl HostedWindow {
         if !self.keep_running {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
+            self.app.cancel_shares();
             self.life.finish();
         }
     }
@@ -337,13 +366,23 @@ impl HostedWindow {
                 WakeEvent::Window(_, req) => self.request(req, &mut changes),
                 WakeEvent::Place(_, place) => {
                     if is_capture {
-                        changes.place = Some(place);
+                        changes.place = Some(*place);
                     } else {
                         self.apply_place(desktop, &place, t);
                     }
                 }
                 WakeEvent::Position(_, p) => { self.app.rt_mut().set_window_origin(desktop.to_points(p)); }
                 WakeEvent::LogicalPosition(_, (x, y)) => { self.app.rt_mut().set_window_origin((x as f32, y as f32)); }
+                WakeEvent::OuterFrame(_, (x, y), size) => {
+                    self.frame_anim = None;
+                    let (w, h) = crate::window::frame::clamp_size(size, self.limits.0, self.limits.1);
+                    let rt = self.app.rt_mut();
+                    rt.host.window_frame = None;
+                    let scale = rt.window_scale();
+                    rt.set_window_origin((x as f32, y as f32));
+                    rt.set_viewport((w, h), scale);
+                }
+                WakeEvent::Zoom(_) => {}
                 WakeEvent::Focus(_) if self.life.shown() => {
                     changes.front = true;
                     changes.keys = true;
@@ -377,6 +416,7 @@ impl HostedWindow {
                 } else {
                     self.app.cancel_popups();
                     self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
+                    self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
                 }
                 if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() {
                     break;
@@ -394,6 +434,7 @@ impl HostedWindow {
     pub(super) fn pending(&self) -> bool {
         self.shared_core.asks_window()
             || self.app.has_updates()
+            || self.app.has_pending_shared_windows()
             || self.app.rt().shell_request.is_some()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
@@ -457,7 +498,7 @@ impl WindowPool {
         scale: f32,
         dark: bool,
         wake: HeadlessWake,
-    ) -> Self {
+    ) -> Result<Self, crate::tooling::StartError> {
         for w in &mut windows {
             w.start_on_desktop(desktop);
         }
@@ -470,7 +511,7 @@ impl WindowPool {
         let mut z: Vec<usize> = (0..windows.len()).collect();
         z.sort_by_key(|&i| windows[i].on_top);
         let active = capture
-            .filter(|&i| windows[i].can_key())
+            .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
         let mut pool = WindowPool {
             windows,
@@ -484,13 +525,25 @@ impl WindowPool {
             wake,
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
-        pool.drain_opened(args, desktop, None, true);
-        // When `--window KEY` matched a window opened during startup, ensure it starts active.
-        if let Some(cap) = pool.capture && pool.windows[cap].can_key() {
-            pool.bring_to_front(cap);
+        pool.drain_opened(args, desktop, None, true)?;
+        // When `--window KEY` matched a window (initial or opened during startup), ensure it
+        // starts active even if registered hidden or click-through.
+        if let Some(cap) = pool.capture && pool.can_script_window(cap) {
+            if pool.windows[cap].visible() {
+                pool.bring_to_front(cap);
+            }
             pool.active = Some(cap);
         }
-        pool
+        Ok(pool)
+    }
+
+    pub(super) fn take_initial_gpu(&mut self) -> Option<Arc<crate::render::Gpu>> {
+        if let Some(cap) = self.capture
+            && let Some(gpu) = self.windows[cap].initial_gpu.take()
+        {
+            return Some(gpu);
+        }
+        self.windows.iter_mut().find_map(|w| w.initial_gpu.take())
     }
 
     pub(super) fn bring_to_front(&mut self, i: usize) {
@@ -520,13 +573,13 @@ impl WindowPool {
     }
 
     pub(super) fn settle_active(&mut self) {
-        if self.pointer_captured.is_some_and(|i| !self.windows[i].visible()) {
+        if self.pointer_captured.is_some_and(|i| !self.can_script_window(i)) {
             self.pointer_captured = None;
         }
-        if self.active.is_some_and(|i| self.windows[i].can_key()) {
+        if self.active.is_some_and(|i| self.can_script_window(i)) {
             return;
         }
-        let next = self.topmost_visible();
+        let next = self.topmost_visible().or_else(|| self.capture.filter(|&i| self.can_script_window(i)));
         if next != self.active {
             self.focus(next);
         }
@@ -534,16 +587,29 @@ impl WindowPool {
 
     /// Drains any windows queued by `rune::open_window`. Returns true when at least one new
     /// window was hosted.
+    fn has_pending_opens(&self) -> bool {
+        crate::windows::has_opened()
+            || self.windows.iter().any(|w| !w.finished() && w.app.has_pending_shared_windows())
+    }
+
     pub(super) fn drain_opened(
         &mut self,
         args: &Args,
         desktop: &VirtualDesktop,
         current_frame: Option<usize>,
         startup: bool,
-    ) -> bool {
+    ) -> Result<bool, crate::tooling::StartError> {
         let mut added = false;
-        while crate::windows::has_opened() {
-            let specs = crate::windows::flatten(crate::windows::take_opened());
+        let mut opened_target = None;
+        let mut last_focusable = None;
+        while self.has_pending_opens() {
+            let mut raw = crate::windows::take_opened();
+            for w in &mut self.windows {
+                if !w.finished() && w.app.has_pending_shared_windows() {
+                    raw.extend(w.app.take_pending_shared_windows());
+                }
+            }
+            let specs = crate::windows::flatten(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -555,7 +621,7 @@ impl WindowPool {
                     continue;
                 }
                 let is_target = self.target_key.as_deref() == Some(spec.key());
-                let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone());
+                let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();
@@ -567,13 +633,12 @@ impl WindowPool {
                 self.z.sort_by_key(|&j| windows[j].on_top);
                 if is_target {
                     self.capture = Some(idx);
+                    opened_target = Some(idx);
                 }
                 if visible {
                     self.bring_to_front(idx);
                     if !startup && can_key {
-                        self.focus(Some(idx));
-                    } else if startup && is_target && can_key {
-                        self.active = Some(idx);
+                        last_focusable = Some(idx);
                     }
                 }
                 if current_frame.is_some() {
@@ -583,7 +648,19 @@ impl WindowPool {
                 added = true;
             }
         }
-        added
+        if let Some(target) = opened_target.filter(|&i| !self.windows[i].finished()) {
+            if self.windows[target].visible() {
+                self.bring_to_front(target);
+            }
+            if startup {
+                self.active = Some(target);
+            } else {
+                self.focus(Some(target));
+            }
+        } else if let Some(idx) = last_focusable.filter(|&i| self.windows[i].can_key()) {
+            self.focus(Some(idx));
+        }
+        Ok(added)
     }
 
     pub(super) fn drain_all(
@@ -592,14 +669,18 @@ impl WindowPool {
         desktop: &VirtualDesktop,
         t: f64,
         current_frame: Option<usize>,
-    ) -> Option<crate::windows::PlaceRequest> {
+    ) -> Result<Option<crate::windows::PlaceRequest>, crate::tooling::StartError> {
         let mut capture_place = None;
         for _ in 0..PASSES {
-            self.drain_opened(args, desktop, current_frame, false);
+            self.drain_opened(args, desktop, current_frame, false)?;
             let mut i = 0;
             while i < self.windows.len() {
                 let is_capture = self.capture == Some(i);
+                let was_visible = self.windows[i].visible();
                 let changes = self.windows[i].drain_requests(desktop, t, is_capture);
+                if was_visible && !self.windows[i].visible() && self.pointer_captured == Some(i) {
+                    self.pointer_captured = None;
+                }
                 if is_capture && let Some(p) = changes.place {
                     capture_place = Some(p);
                 }
@@ -612,97 +693,11 @@ impl WindowPool {
                 i += 1;
             }
             self.settle_active();
-            if !crate::windows::has_opened() && !self.windows.iter().any(HostedWindow::pending) {
+            if !self.has_pending_opens() && !self.windows.iter().any(HostedWindow::pending) {
                 break;
             }
         }
-        capture_place
-    }
-
-    /// Switches the active script window to the live window keyed `key`.
-    pub(super) fn select_window(&mut self, key: &str) -> Result<usize, String> {
-        let idx = self
-            .windows
-            .iter()
-            .rposition(|w| !w.finished() && w.key == key)
-            .ok_or_else(|| format!("script: no open window with key {key:?}"))?;
-        if self.windows[idx].visible() {
-            self.bring_to_front(idx);
-        }
-        self.focus(Some(idx));
-        Ok(idx)
-    }
-
-    /// Order to probe windows when resolving a keyed element or global shortcut/menu: active
-    /// window first, then remaining windows front to back.
-    pub(super) fn probe_order(&self) -> Vec<usize> {
-        let mut order = Vec::with_capacity(self.windows.len());
-        if let Some(a) = self.active {
-            order.push(a);
-        }
-        for &i in self.z.iter().rev() {
-            if Some(i) != self.active {
-                order.push(i);
-            }
-        }
-        order
-    }
-
-    pub(super) fn default_target(&self) -> usize {
-        self.active.or(self.capture).unwrap_or(0)
-    }
-
-    /// Resolves which window and view point a script event targets.
-    pub(super) fn resolve_script_target(&mut self, e: &Ev) -> Result<(usize, (f32, f32)), String> {
-        if e.kind.is_down() {
-            self.pointer_captured = None;
-        }
-        let target_idx = match &e.pos {
-            Pos::Key(key) => {
-                self.probe_order()
-                    .into_iter()
-                    .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
-                    .unwrap_or_else(|| self.default_target())
-            }
-            Pos::Toward(key, _) => {
-                if let Some(cap) = self.pointer_captured && self.windows[cap].drag_target.is_some() {
-                    cap
-                } else {
-                    self.probe_order()
-                        .into_iter()
-                        .find(|&i| self.windows[i].visible() && self.windows[i].app.rt().find_shown(key).is_ok())
-                        .unwrap_or_else(|| self.default_target())
-                }
-            }
-            _ if matches!(e.kind, Kind::Move) || e.kind.is_up() => {
-                self.pointer_captured.unwrap_or_else(|| self.default_target())
-            }
-            _ => self.default_target(),
-        };
-        if e.kind.is_down() && self.active != Some(target_idx) && self.windows[target_idx].can_key() {
-            self.bring_to_front(target_idx);
-            self.focus(Some(target_idx));
-        }
-        let win = &mut self.windows[target_idx];
-        if e.kind.is_down() {
-            win.drag_target = None;
-        }
-        let pt = script_point(win.app.rt(), e, win.last_down, &mut win.drag_target)?;
-        if e.kind.is_down() {
-            win.last_down = pt;
-            self.pointer_captured = Some(target_idx);
-        }
-        if e.kind.is_up() {
-            win.drag_target = None;
-            self.pointer_captured = None;
-        }
-        Ok((target_idx, pt))
-    }
-
-    pub(super) fn any_has_key(&self, key: &str) -> bool {
-        self.probe_order()
-            .into_iter()
-            .any(|i| self.windows[i].visible() && self.windows[i].app.rt().find(key).is_some())
+        Ok(capture_place)
     }
 
     pub(super) fn compositor_features(&self) -> wgpu::Features {
@@ -738,26 +733,29 @@ pub(super) fn await_key_in_pool(
     k: usize,
     key: &str,
     wait_s: f64,
-) -> Result<bool, String> {
+) -> Result<bool, crate::tooling::StartError> {
     if pool.any_has_key(key) {
         return Ok(false);
     }
-    let deadline = crate::tooling::script::wait_until(crate::time::now(), wait_s)?;
+    let deadline = crate::tooling::script::wait_until(crate::time::now(), wait_s)
+        .map_err(|msg| crate::tooling::StartError::Headless(format!("script: {msg}")))?;
     loop {
-        pool.drain_all(args, desktop, real_t, Some(k));
+        pool.drain_all(args, desktop, real_t, Some(k))?;
         for w in &mut pool.windows {
             if !w.finished() {
                 w.app.frame(0.0);
                 w.app.open_popup_headless();
             }
         }
-        pool.drain_opened(args, desktop, Some(k), false);
+        pool.drain_opened(args, desktop, Some(k), false)?;
         if pool.any_has_key(key) {
             return Ok(true);
         }
         let remaining = deadline.saturating_duration_since(crate::time::now());
         if remaining.is_zero() {
-            return Err(format!("no element with key {key:?} after {wait_s} s"));
+            return Err(crate::tooling::StartError::Headless(format!(
+                "script: no element with key {key:?} after {wait_s} s"
+            )));
         }
         wake.wait_timeout(remaining.min(super::AWAIT_KEY_POLL_STEP));
     }

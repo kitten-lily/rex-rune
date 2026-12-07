@@ -2,8 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use rex_rune::{
     connection::{
-        Command, Connection, HostCommand, HostConnection, HostModel, HumanClose,
-        UNDO_CLOSE_REQUIRES_API,
+        Command, Connection, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection, HostModel,
+        HumanClose, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_REQUIRES_API,
+        UNDO_CLOSE_SECS_MIN_API_REVISION,
     },
     layout::shell_layout,
 };
@@ -127,6 +128,11 @@ fn main() -> Result<()> {
         host.model.lock().unwrap().protocol.api_revision == Some(revision),
         "unexpected negotiated revision"
     );
+    if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+        println!("API {revision}: human closes send undoable_for_secs {DEFAULT_UNDO_CLOSE_SECS}");
+    } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
+        println!("API {revision}: human closes send undoable");
+    }
     if revision < 20 {
         undo(&host)?;
         wait(&host, "old revision refusal", |m| {

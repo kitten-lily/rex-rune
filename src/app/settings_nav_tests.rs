@@ -276,6 +276,58 @@ fn typing_padding_lists_the_row_and_enter_marks_it() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
+/// A stepper in the row a search landed on keeps the keyboard when the row's mark goes
+/// (#259): the mark leaves its slot behind, so the stepper's element path never changes and
+/// Space steps it before and after the mark's 2.4 seconds are up.
+#[test]
+fn a_stepper_in_a_found_row_keeps_focus_when_the_mark_goes() {
+    let mut rt = settings(1, (1440., 1000.));
+    click(&mut rt, "settings-search");
+    type_text(&mut rt, "horizontal padding");
+    assert_eq!(hits(&rt)[0].0, "Horizontal padding");
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(has(&rt, "settings-found"));
+    rt.update(|_, tx| tx.focus("pane-padding-larger", true));
+    settle(&mut rt);
+    let stepper = focused(&rt).expect("the stepper has the keyboard");
+    assert!(stepper.ends_with("pane-padding-larger"), "{stepper}");
+    let start = rt.state.settings.padding().0;
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.settings.padding().0, start + 1.);
+
+    // The mark's time is up while the stepper is in use.
+    rt.update(|s, tx| {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(s.poll_settings(later, tx));
+    });
+    settle(&mut rt);
+    assert!(!has(&rt, "settings-found"), "the mark is gone");
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(stepper.as_str()),
+        "the stepper keeps the keyboard at the same path"
+    );
+    let helper = "Space to the left and right of the terminal.";
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some(helper))
+            .unwrap()
+            .text_color,
+        Some(crate::app::theme::rgb(crate::app::theme::muted())),
+        "the helper is back in its muted ink"
+    );
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.settings.padding().0, start + 2.);
+    // Later polls keep the slot and ask for nothing more.
+    rt.update(|s, tx| {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(!s.poll_settings(later, tx));
+    });
+    assert_eq!(focused(&rt).as_deref(), Some(stepper.as_str()));
+}
+
 #[test]
 fn search_reads_the_rows_the_pages_are_built_from() {
     let mut rt = settings(2, (1440., 1000.));

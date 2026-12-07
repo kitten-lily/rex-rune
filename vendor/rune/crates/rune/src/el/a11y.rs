@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use crate::El;
 
 mod actions;
+mod describe;
 mod table;
 
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's
@@ -244,6 +245,8 @@ pub(crate) struct A11yMore {
     pub owns: Option<String>,
     /// Starting ordinal of an ordered `"list"` element (HTML `<ol start="…">`).
     pub list_start: Option<u64>,
+    /// Test selector identifier (`El::test_id`).
+    pub test_id: Option<String>,
 }
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and
@@ -433,8 +436,10 @@ impl El {
         self
     }
     /// A slider's or progress bar's number, between `min` and `max` (ARIA `aria-valuenow`,
-    /// `aria-valuemin` and `aria-valuemax`). Assistive technology sets it through
-    /// [`El::on_set_value`] and increments or decrements it through [`El::on_step`].
+    /// `aria-valuemin` and `aria-valuemax`). A non-finite `value` (such as `f64::NAN`) omits the
+    /// numeric value while keeping `min`, `max`, `step`, and [`El::a11y_value`] for mixed or
+    /// indeterminate ranges. Assistive technology sets it through [`El::on_set_value`] and
+    /// increments or decrements it through [`El::on_step`].
     pub fn range_value(mut self, value: f64, min: f64, max: f64) -> Self {
         let step = self.cold.a11y.more.as_ref().and_then(|m| m.range).and_then(|r| r.step);
         self.cold_mut().a11y.more().range = Some(Range { value, min, max, step });
@@ -682,7 +687,8 @@ impl El {
     /// This element's place in its set, 1-based, and the set's size (ARIA `aria-posinset` and
     /// `aria-setsize`): a row of a list that builds only some of its rows says where it is.
     /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
-    /// such as headings do not.
+    /// such as headings do not. On `virtual_rows` lists with non-item rows or unknown totals,
+    /// prefer [`El::virtual_row_set_pos`] on the container so `memo` rows stay cached on prepend.
     pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
         self.cold_mut().a11y.more().set = Some((position, size));
         self
@@ -702,6 +708,27 @@ impl El {
     /// ```
     pub fn list_start(mut self, start: u64) -> Self {
         self.cold_mut().a11y.more().list_start = Some(start);
+        self
+    }
+    /// Test selector identifier for automated tests: emitted on web accessibility mirror nodes,
+    /// `--html` exports, and active focused text-input proxies under
+    /// [`App::test_id_attribute`](crate::App::test_id_attribute) (default `"data-testid"`), and
+    /// reported on [`ElementInfo::test_id`](crate::ElementInfo::test_id) and `--tree` JSON
+    /// (`"testId"`).
+    ///
+    /// Duplicates are allowed (for repeated list rows or menu items). Unmirrored containers
+    /// carrying a test id emit a plain `<div>` with no ARIA role in the web mirror, and text
+    /// elements with a test id do not merge into neighbouring text runs. Passing an empty string
+    /// clears any previous test id without allocating.
+    pub fn test_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        if id.is_empty() {
+            if let Some(more) = self.cold.a11y.more.as_ref() && more.test_id.is_some() {
+                self.cold_mut().a11y.more().test_id = None;
+            }
+            return self;
+        }
+        self.cold_mut().a11y.more().test_id = Some(id);
         self
     }
 }

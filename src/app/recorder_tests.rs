@@ -1101,6 +1101,65 @@ fn physical(
 }
 
 #[test]
+fn the_recorder_takes_no_lock_or_layout_switch_key() {
+    use rune::PhysicalKeyCode as Code;
+    let (mut ws, _host) = tabbed_workspace("split");
+    // Lock keys reach a terminal from the bare main view, never from under the recorder.
+    let (sender, sent) = flume::unbounded();
+    for block in ["block:a", "block:b", "block:c"] {
+        live_terminal(&mut ws, block, &sender);
+    }
+    let mut rt = open(ws);
+    reach(&mut rt, "shortcut-key:pane.split:right:0");
+    let waiting = status(&rt);
+    for (code, key) in [
+        (Code::CapsLock, Key::CapsLock),
+        (Code::Escape, Key::CapsLock),
+        (Code::NumLock, Key::NumLock),
+        (Code::ShiftLeft, Key::GroupNext),
+        (Code::AltRight, Key::ModeChange),
+    ] {
+        let event = KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        physical(&mut rt, code, event.clone(), true, false);
+        physical(&mut rt, code, event.clone(), true, true);
+        physical(&mut rt, code, event, false, false);
+        assert!(typed(&rt).is_empty(), "{code:?}");
+        // No refusal either: the recorder still says what it said before the key.
+        assert_eq!(status(&rt), waiting, "{code:?}");
+        assert!(rt.state.recording().is_some(), "{code:?}");
+        assert!(sent_keys(&sent).is_empty(), "{code:?}");
+        assert!(rt.state.forwarded.is_empty(), "{code:?}");
+    }
+}
+
+#[test]
+fn the_recorder_records_no_key_held_with_hyper_or_a_separate_meta() {
+    use rune::PhysicalKeyCode as Code;
+    let none = rune::KeyModifierState::default();
+    let (ws, _host) = tabbed_workspace("split");
+    let mut rt = open(ws);
+    reach(&mut rt, "shortcut-key:pane.split:right:0");
+    let f5 = KeyEvent {
+        key: Key::Function(5),
+        mods: Mods::default(),
+    };
+    // A function key may start a shortcut, but Hyper+F5 is not F5.
+    for held in [none.with_hyper(true), none.with_xkb_meta(true)] {
+        rt.set_key_modifier_state(held);
+        physical(&mut rt, Code::F5, f5.clone(), true, false);
+        physical(&mut rt, Code::F5, f5.clone(), false, false);
+        assert!(typed(&rt).is_empty(), "{held:?}");
+    }
+    rt.set_key_modifier_state(none);
+    physical(&mut rt, Code::F5, f5.clone(), true, false);
+    physical(&mut rt, Code::F5, f5, false, false);
+    assert_eq!(typed(&rt), ["f5"]);
+}
+
+#[test]
 fn recorder_presses_repeats_releases_and_ime_never_leak_then_the_new_key_targets_current_pane() {
     use rune::PhysicalKeyCode as Code;
     let (mut ws, host) = tabbed_workspace("split");

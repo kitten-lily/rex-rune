@@ -24,7 +24,6 @@ impl Rig {
         term.vt_write(text.as_bytes());
         let mut renderer = Renderer::new().unwrap();
         let mut frame = renderer.frame(&term).unwrap();
-        frame.alt_screen = false;
         frame.viewport_active = true;
         Self {
             term,
@@ -51,8 +50,6 @@ impl Rig {
     fn server(&mut self, text: &str) {
         self.term.vt_write(text.as_bytes());
         let mut next = self.renderer.frame(&self.term).unwrap();
-        next.alt_screen =
-            self.term.active_screen().unwrap() == ghostty_vt::screen::Screen::Alternate;
         next.viewport_active = self.term.is_viewport_active().unwrap();
         next.acked_input = self.acked;
         next.output_position = self.frame.output_position + text.len() as u64;
@@ -369,6 +366,26 @@ fn key_classification_accepts_printable_ascii_and_plain_backspace_only() {
     );
     assert_eq!(
         classify_key(&key("escape", "", "", "", "press")),
+        InputAction::Reset
+    );
+}
+
+#[test]
+fn lock_keys_leave_predictions_alone() {
+    for name in ["caps_lock", "num_lock"] {
+        for mods in ["", "shift", "ctrl", "alt"] {
+            for action in ["press", "repeat", "release"] {
+                assert_eq!(
+                    classify_key(&key(name, "", mods, "", action)),
+                    InputAction::Ignore,
+                    "{name} {mods} {action}"
+                );
+            }
+        }
+    }
+    // Scroll Lock was a key before and still is.
+    assert_eq!(
+        classify_key(&key("scroll_lock", "", "", "", "press")),
         InputAction::Reset
     );
 }

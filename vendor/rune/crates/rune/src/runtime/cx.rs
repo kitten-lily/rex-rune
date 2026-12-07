@@ -28,6 +28,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) help: Option<super::HelpLook>,
     /// [`Cx::press_cursor`].
     pub(crate) press_cursor: Option<crate::el::Cursor>,
+    /// [`Cx::disabled_cursor`].
+    pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
     /// [`Cx::press_on_return`].
@@ -38,6 +40,10 @@ pub(crate) struct ViewDefaults {
     pub(crate) focus_into_popovers: bool,
     /// [`Cx::option_tab`].
     pub(crate) option_tab: bool,
+    /// [`Cx::no_focus_rescue`].
+    pub(crate) no_focus_rescue: bool,
+    /// [`Cx::keyboard_focus_only`].
+    pub(crate) keyboard_focus_only: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -56,6 +62,10 @@ thread_local! {
 pub fn commit_generation() -> u64 {
     COMMITS.get()
 }
+
+/// Bitmask recorded by `CxCore::app_drag_read`: bit 0 = drag active state, bit 1 = pointer.
+pub(in crate::runtime) const APP_DRAG_READ_STATE: u8 = 1;
+pub(in crate::runtime) const APP_DRAG_READ_POINTER: u8 = 2;
 
 /// Primary pointer capability and hover mode (`Cx::hover_none`, `Cx::touch_controls`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,10 +94,12 @@ impl PrimaryPointer {
 #[derive(Clone)]
 pub(crate) struct CxCore {
     pub(super) env: Env,
+    pub(super) window_key: Option<Rc<str>>,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
@@ -120,6 +132,8 @@ pub(crate) struct CxCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) primary_pointer: PrimaryPointer,
     pub(super) primary_pointer_read: std::cell::Cell<bool>,
+    pub(super) app_drag_pointer: Option<[f32; 2]>,
+    pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
     pub(super) layout: layout_read::LayoutRects,
@@ -145,6 +159,7 @@ impl CxCore {
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
+        self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);
@@ -166,6 +181,7 @@ impl CxCore {
     }
 
     pub(crate) fn clear_chrome(&mut self) {
+        self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
         self.titlebar_inset = 0.0;
         self.chrome = crate::ChromeInsets::default();
@@ -176,6 +192,7 @@ impl CxCore {
         self.renderer_kind = crate::RendererKind::Gpu;
     }
 
+    pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn env(&self) -> Env { self.env }
     pub(crate) fn system_dark(&self) -> bool { self.env.system_dark }
     pub(crate) fn titlebar_inset(&self) -> f32 { self.titlebar_inset }
@@ -183,6 +200,7 @@ impl CxCore {
     pub(crate) fn full_screen_top_inset(&self) -> f32 { self.chrome.top }
     pub(crate) fn is_maximized(&self) -> bool { self.maximized }
     pub(crate) fn is_full_screen(&self) -> bool { self.full_screen }
+    pub(crate) fn keep_awake(&self) -> bool { self.keep_awake }
     pub(crate) fn window_backdrop(&self) -> crate::WindowBackdrop { self.window_backdrop }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)
@@ -195,12 +213,15 @@ impl CxCore {
     }
     pub(crate) fn help_look(&mut self, look: crate::HelpLook) { self.defaults.help = Some(look); }
     pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
+    pub(crate) fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.disabled_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
     pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
     pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
     pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
+    pub(crate) fn no_focus_rescue(&mut self) { self.defaults.no_focus_rescue = true; }
+    pub(crate) fn keyboard_focus_only(&mut self) { self.defaults.keyboard_focus_only = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -353,6 +374,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.core.press_cursor(cursor); }
+    /// The cursor a disabled control shows when it sets no [`El::cursor`](crate::El::cursor) of
+    /// its own—for example `Cursor::NotAllowed`. Applies to any live, visible control (a control
+    /// role such as `button`, `link`, `tab`, `checkbox`, `switch`, `radio`, `combobox`,
+    /// `option`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `slider`, `spinbutton`,
+    /// `textbox`, `searchbox`, `treeitem`, or `gridcell`, an element with a press or drag
+    /// handler, or a text field) marked [`El::disabled`](crate::El::disabled) or
+    /// [`El::aria_disabled`](crate::El::aria_disabled), directly or through a disabled ancestor.
+    /// Containers such as `group`, `list`, and `radiogroup` are not controls, so gaps between
+    /// their children keep the cursor of what they sit in.
+    ///
+    /// A disabled control becomes a hit target for the cursor only: presses, focus, and hover
+    /// behave as before. An element's own `El::cursor` wins, and
+    /// [`El::no_disabled_cursor`](crate::El::no_disabled_cursor) opts a control out so the
+    /// enclosing cursor (including [`Self::press_cursor`]) shows through. Off by default. Set it
+    /// on every run of the view.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.disabled_cursor(Cursor::NotAllowed);
+    ///     col().size(120.0, 40.0).child(el().role("button").size(120.0, 40.0).disabled(true))
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::NotAllowed);
+    /// ```
+    #[inline(always)]
+    pub fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.core.disabled_cursor(cursor); }
     /// Every control that can take focus draws its keyboard focus ring (and its focus fill) as
     /// if the keyboard had focused it, whether or not it has focus: a developer tool for checking
     /// focus styles at a glance, as forcing `:focus` and `:focus-visible` on every focusable
@@ -419,6 +469,78 @@ impl<S> Cx<S> {
     /// window switcher either way. Set it on every run of the view.
     #[inline(always)]
     pub fn option_tab(&mut self) { self.core.option_tab(); }
+    /// End keyboard focus when the element holding it leaves the tree or can no longer hold focus
+    /// (removed, disabled, hidden or inert), instead of rescuing focus onto a surviving neighbour.
+    /// Useful for canvas- or viewport-centred windows whose unfocused `on_key` owns the keyboard
+    /// while no control has focus. Also suppresses the hand-off from a text field blurred by
+    /// Escape when that field later leaves.
+    ///
+    /// Closing a modal still returns focus to what held it before the modal opened, explicit
+    /// [`El::focus_return`](crate::El::focus_return) still returns focus to its live trigger, and
+    /// Tab, [`Tx::focus`](crate::Tx::focus) and pointer clicks behave as before. Off by default.
+    /// Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// struct App { panel: bool }
+    /// fn button(key: &str) -> El {
+    ///     el().key(key).size(80.0, 30.0).role("button").focusable(true)
+    /// }
+    /// fn view(s: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.no_focus_rescue();
+    ///     col().children(s.panel.then(|| button("apply"))).child(button("status"))
+    /// }
+    /// let mut rt = Runtime::new(App { panel: true }, view, (120.0, 80.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.focus("apply", true));
+    /// rt.frame(0.0);
+    /// rt.update(|s, tx| { tx.instant(); s.panel = false; });
+    /// rt.frame(0.0);
+    /// assert!(!rt.has_focus());
+    /// ```
+    #[inline(always)]
+    pub fn no_focus_rescue(&mut self) { self.core.no_focus_rescue(); }
+    /// Keep pointer presses from focusing controls across this window, treating every non-textbox
+    /// control as [`El::keyboard_focus_only`](crate::El::keyboard_focus_only) (including internal
+    /// focusable parts of composite controls, `El::on_key` ancestors, focusable scroll regions,
+    /// caret-browsing hosts, and right-clicks under [`Self::web_focus`]). Useful for canvas- or
+    /// viewport-centred windows whose unfocused `on_key` owns the keyboard while no control has
+    /// focus.
+    ///
+    /// Text fields still take focus on click, and individual controls can opt back into
+    /// click-focus with [`El::focus_on_press`](crate::El::focus_on_press). For focus, clicking any
+    /// other control acts like clicking plain content (blurring a focused field unless
+    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press) is set). Tab, modal
+    /// initial focus, [`Tx::focus`](crate::Tx::focus) and assistive technology still reach every
+    /// control. Off by default. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { runs: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.keyboard_focus_only();
+    ///     col().size(120.0, 60.0)
+    ///         .child(el().key("run").role("button").size(80.0, 24.0).focusable(true)
+    ///             .on_press(|s: &mut App| s.runs += 1))
+    ///         .child(el().key("list").role("list").size(80.0, 24.0).focusable(true)
+    ///             .focus_on_press())
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 60.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let (x, y) = rt.find("run").unwrap();
+    /// rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    /// assert_eq!(rt.state.runs, 1);
+    /// assert!(!rt.has_focus());
+    /// let (lx, ly) = rt.find("list").unwrap();
+    /// rt.pointer_down(lx, ly); rt.pointer_up(lx, ly); rt.frame(0.0);
+    /// let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    /// assert_eq!(focused.as_deref(), Some("list"));
+    /// ```
+    #[inline(always)]
+    pub fn keyboard_focus_only(&mut self) { self.core.keyboard_focus_only(); }
     /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
     /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
     /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds
@@ -535,8 +657,9 @@ impl<S> Cx<S> {
     /// `GetUserPreferredUILanguages` fallback and live `WM_SETTINGCHANGE` `"Intl"` updates on
     /// Windows, `NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web, and
     /// POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere), performing no work before the
-    /// first frame. Tests and hosts can override
-    /// the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
+    /// first frame. To read the OS list before a `Cx` or window exists (or on a background
+    /// thread), call [`rune::system_languages`](crate::system_languages). Tests and hosts can
+    /// override the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
     ///
     /// ```
     /// use std::cell::RefCell;
@@ -585,6 +708,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn locale(&self) -> Option<&str> { self.core.locale() }
     /// The user's "Show scroll bars" preference (System Settings › Appearance on macOS;
+    /// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows;
     /// [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling) elsewhere and headless).
     /// The view and its memos re-run when it changes.
     #[inline(always)]
@@ -617,6 +741,28 @@ impl<S> Cx<S> {
     /// [`Self::window_size`] too.
     #[inline(always)]
     pub fn zoom(&mut self, k: f32) { self.core.zoom(k); }
+    /// Whether an in-app payload drag session is currently active in this process.
+    ///
+    /// A view that reads this re-runs when a drag starts or ends without rebuilding on every
+    /// pointer move.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE);
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including
+    /// [`ActiveAppDragInfo::pointer`](crate::ActiveAppDragInfo::pointer) in this window's logical
+    /// points).
+    ///
+    /// A view that reads this re-runs when a drag starts, ends, or moves in this window so apps
+    /// can react to drag state or render custom overlays alongside Rune's built-in drag preview.
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        self.core.app_drag_read.set(self.core.app_drag_read.get() | APP_DRAG_READ_STATE | APP_DRAG_READ_POINTER);
+        crate::app_drag::active_info_at(self.core.app_drag_pointer)
+    }
+
     /// The focused text field's caret line in window points `[x, y, w, h]`, as last drawn (after
     /// scrolling, at the cursor inside an IME composition), when that field is keyed `key` or sits
     /// inside an element keyed `key`. A view that reads it re-runs when the caret moves, so a

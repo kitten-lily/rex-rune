@@ -1,5 +1,5 @@
 //! Settings → Terminal and what its cursor, keyboard and selection settings do in a pane.
-use super::pane_verb_tests::{Camera, framed_terminal, rect};
+use super::pane_verb_tests::{Camera, app_fonts, framed_terminal, rect};
 use super::*;
 use crate::app::{panel::SettingsSection, select_copy::memory, term};
 use rex_rune::{
@@ -495,6 +495,53 @@ fn fractional_cell_widths_preserve_the_pointer_half_for_selection() {
 }
 
 #[test]
+fn a_smooth_drag_never_walks_its_selection_edge_backwards() {
+    let mut pane = Pane::new(b"alpha beta gamma delta", |_| {});
+    let cell = pane.rt.state.metrics().cell;
+
+    // How many cells the pane paints its selection over on the first row.
+    let painted = |rt: &Runtime<Workspace>| -> Option<f32> {
+        let grid = rect(rt, "grid:block:a");
+        let fill = crate::app::theme::rgb(term::TermColors::default().selection_bg);
+        rt.elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting && e.fill == fill && ((e.rect[1] - grid[1]) / cell.1).round() == 0.
+            })
+            .map(|e| (e.rect[2] / cell.0).round())
+    };
+
+    // A press at the left edge, then one cell at a time to the right, as a hand moves. Each
+    // frame that paints must paint at least as much as the frame before: the cell under the
+    // pointer may not flick back and forth between the pane's guess and the terminal's answer.
+    let (x0, y0) = pane.at(0.1);
+    pane.rt.pointer_down(x0, y0);
+    pane.rt.frame(1. / 60.);
+    let mut painted_widths = Vec::new();
+    for col in 1..12 {
+        let (x, y) = pane.at(col as f32 + 0.5);
+        pane.rt.pointer_move(x, y);
+        pane.rt.frame(1. / 60.);
+        painted_widths.extend(painted(&pane.rt));
+        // The worker applies what it was sent and publishes its frame.
+        pane.worker();
+        painted_widths.extend(painted(&pane.rt));
+    }
+    pane.rt.pointer_up(pane.at(11.9).0, pane.at(11.9).1);
+    pane.rt.frame(1. / 60.);
+
+    assert!(
+        painted_widths.windows(2).all(|w| w[1] >= w[0]),
+        "a rightward drag shrank its selection: {painted_widths:?}"
+    );
+    assert_eq!(
+        painted_widths.last().copied(),
+        Some(11.),
+        "the drag selects every cell it crossed: {painted_widths:?}"
+    );
+}
+
+#[test]
 fn a_selection_changed_before_its_text_arrives_is_not_copied() {
     let mut pane = Pane::new(b"alpha beta gamma", |ws| {
         ws.settings.terminal.copy_on_selection = true;
@@ -641,8 +688,7 @@ fn a_character_option_composes_reaches_the_program_without_alt() {
     for block in ["block:b", "block:c"] {
         live_terminal(&mut ws, block, &sender);
     }
-    let mut rt = runtime(ws);
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime(ws);
     let mods = |shift, ctrl, alt| Mods {
         shift,
         ctrl,
@@ -998,8 +1044,7 @@ fn one_option_key_alone_sends_alt_and_the_other_composes() {
         );
         ws.local_keymap = crate::app::actions::resolve(&ws.settings.shortcut_file.overrides);
         ws.keymap_generation += 1;
-        let mut rt = runtime(ws);
-        rt.poll = Some(crate::app::poll);
+        let mut rt = polled_runtime(ws);
         rt.frame(1. / 60.);
         rt
     };
@@ -1337,12 +1382,6 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
     }
 }
 
-/// The app's Plex Mono stack for the camera, instead of the headless system mono slot.
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
-}
-
 /// A window at 2×, in the app's fonts while the camera is on.
 fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
     let size = if std::env::var_os("REX_M25_MINIMUM").is_some() {
@@ -1350,12 +1389,7 @@ fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
     } else {
         (1024., 700.)
     };
-    let env = Env::new(true, 2.);
-    let mut rt = if camera {
-        Runtime::with_text(ws, view, size, env, app_fonts())
-    } else {
-        crate::app::fonts::test_runtime(ws, view, size, env)
-    };
+    let mut rt = super::pane_verb_tests::studio(ws, size, Env::new(true, 2.), camera);
     settle(&mut rt);
     rt
 }

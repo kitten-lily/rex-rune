@@ -615,6 +615,10 @@ pub struct Tailscale {
     /// own, while built-in Tailscale is off, and by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_url: Option<String>,
+    /// True if commands and apps on the server's machine may connect to tailnet devices through the
+    /// device. Left out when that's off, while built-in Tailscale is off, and by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
 }
 
 /// The configuration file the server loaded most recently. Always present, even when there is no
@@ -902,6 +906,11 @@ pub struct TailscaleEnable {
     /// or Tailscale's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_url: Option<String>,
+    /// True lets commands and apps on the server's machine connect to tailnet devices through the
+    /// device, so the machine needs no Tailscale app. Off unless asked for. Applies on every call,
+    /// even when the device is already on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
 }
 
 impl TailscaleEnable {
@@ -913,6 +922,7 @@ impl TailscaleEnable {
             auth_key: Default::default(),
             advertise_tags: Default::default(),
             control_url: Default::default(),
+            outbound: Default::default(),
         }
     }
 
@@ -942,6 +952,14 @@ impl TailscaleEnable {
     /// or Tailscale's own.
     pub fn control_url(mut self, value: impl Into<String>) -> Self {
         self.control_url = Some(value.into());
+        self
+    }
+
+    /// True lets commands and apps on the server's machine connect to tailnet devices through the
+    /// device, so the machine needs no Tailscale app. Off unless asked for. Applies on every call,
+    /// even when the device is already on.
+    pub fn outbound(mut self, value: bool) -> Self {
+        self.outbound = Some(value);
         self
     }
 }

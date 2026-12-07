@@ -29,6 +29,77 @@ use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::window::Missed;
 
+/// Probes Android `ANativeWindow` surface creation and GPU acquisition one single-backend
+/// `wgpu::Instance` at a time in `backends` order (Vulkan, then GL).
+///
+/// Rejects non-single-backend masks (`Backends::all()`, `VULKAN | GL`, `empty()`) without creating
+/// a surface, and rejects adapter/surface backend mismatches or unsupported surfaces. Any failed
+/// GPU is dropped before its surface, and that surface (plus its instance handle) is dropped
+/// before probing the next backend so `ANativeWindow` is disconnected before EGL runs.
+pub(crate) fn select_android_gpu_and_surface<I, S, G>(
+    backends: &[wgpu::Backends],
+    mut get_instance: impl FnMut(wgpu::Backends) -> I,
+    mut make_surface: impl FnMut(&I, wgpu::Backends) -> Result<S, String>,
+    mut make_gpu: impl FnMut(&I, &S, wgpu::Backends) -> Result<(G, wgpu::Backend, bool), String>,
+) -> Result<(G, S), String> {
+    let mut errors = Vec::new();
+    for &backend in backends {
+        if backend.bits().count_ones() != 1 {
+            errors.push(format!("{backend:?}: expected a single backend mask"));
+            continue;
+        }
+        let instance = get_instance(backend);
+        let surface = match make_surface(&instance, backend) {
+            Ok(surface) => surface,
+            Err(error) => {
+                drop(instance);
+                errors.push(format!("{backend:?}: {error}"));
+                continue;
+            }
+        };
+        match make_gpu(&instance, &surface, backend) {
+            Ok((gpu, actual_backend, supported)) => {
+                if !crate::gpu::backend::single_backend_matches(actual_backend, backend) {
+                    drop(gpu);
+                    drop(surface);
+                    drop(instance);
+                    errors.push(format!(
+                        "{backend:?}: adapter backend {actual_backend:?} does not match surface backend {backend:?}"
+                    ));
+                    continue;
+                }
+                if !supported {
+                    drop(gpu);
+                    drop(surface);
+                    drop(instance);
+                    errors.push(format!(
+                        "{backend:?}: adapter backend {actual_backend:?} does not support ANativeWindow surface"
+                    ));
+                    continue;
+                }
+                #[cfg(target_os = "android")]
+                if !errors.is_empty() {
+                    eprintln!(
+                        "rune: android GPU surface using {backend:?} after prior backend failure ({})",
+                        errors.join("; "),
+                    );
+                }
+                return Ok((gpu, surface));
+            }
+            Err(error) => {
+                drop(surface);
+                drop(instance);
+                errors.push(format!("{backend:?}: {error}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Err("no Android GPU backends configured".to_owned())
+    } else {
+        Err(format!("no usable Android GPU surface backend ({})", errors.join("; ")))
+    }
+}
+
 /// Single swapchain acquisition outcome translated from `wgpu::CurrentSurfaceTexture`.
 pub(super) enum AcquireOutcome<T> {
     Ready(T),
@@ -385,7 +456,7 @@ impl AndroidSurface {
         rt: &mut Runtime<S>,
     ) -> EmbedFrame {
         let mut draw = PageDraw { surface: self, renderer, clock, compositor, rt };
-        embed_frame::run_embed_frame(&mut draw).into()
+        embed_frame::run_embed_frame_at(&mut draw, None).into()
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
@@ -419,7 +490,7 @@ impl AndroidSurface {
         let Some(attached) = &mut self.surface else {
             return false;
         };
-        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt);
+        let ok = crate::window::reblend_core(&attached.surface, &self.gpu, &mut attached.config, renderer, &mut self.alpha, rt, None);
         if ok {
             self.surface_srgb_blend = rt.srgb_blend();
         }
@@ -480,11 +551,12 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedPageFrame {
         self.surface.prepare_draw(self.renderer, self.rt.core_mut(), drawable)
     }
-    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) }
+    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
     fn render(&mut self, prepared: &mut PreparedPageFrame, dt: f64, update_ms: f64) -> bool {
         let render_target = self.surface.alpha.as_ref().map_or(&prepared.target, |a| &a.view);
         let comp_animating = if let Some(comp) = self.compositor {
+            self.rt.core_mut().frame.take_compositor_redraw();
             let mut f = Frame {
                 device: &self.surface.gpu.device,
                 queue: &self.surface.gpu.queue,
@@ -498,7 +570,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
                 ui: self.renderer,
             };
             comp.render(&mut f);
-            comp.animating()
+            comp.animating() || f.rt.core().frame.compositor_redraw_requested()
         } else {
             let clear = self.rt.core().clear_color();
             host_step::draw_ui(

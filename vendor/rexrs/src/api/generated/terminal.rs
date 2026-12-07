@@ -259,8 +259,8 @@ impl crate::api::BlockMethod for DownloadBegin {
 /// The result of [`Format`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct FormatResponse {
-    /// The screen and scrollback in the requested format. If id is set, this is only the first
-    /// part.
+    /// The screen and scrollback in the requested format, or only the area if the request set one.
+    /// If id is set, this is only the first part.
     pub content: String,
     /// Set only when more output remains. To read the rest, call blob_read with this id and with
     /// offset set to the length of content in bytes. A reply without id holds the whole output.
@@ -276,7 +276,72 @@ pub struct FormatResponse {
     pub eof: Option<bool>,
 }
 
-/// Get the screen and scrollback as plain text, HTML, or escape sequences.
+/// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+/// live screen. Both ends are included, and they may be given in either order. If from is left out,
+/// the area starts at the first cell of the scrollback. If to is left out, it ends at the last cell
+/// of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is only the live
+/// screen, and {"to": "cursor"} is everything up to the cursor. Older servers ignore area and
+/// return everything, so the reply may hold more than the area.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Area {
+    /// The first cell, either 'cursor' or a point such as {"tag": "active", "x": 0, "y": 0}. If
+    /// left out, the area starts at the first cell of the scrollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<serde_json::Value>,
+    /// The last cell, either 'cursor' or a point such as {"tag": "active", "x": 79, "y": 23}. If
+    /// left out, the area ends at the last cell of the live screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<serde_json::Value>,
+    /// If true, the area is the block of cells with from and to at opposite corners, such as one
+    /// column of a full-screen program. If false or left out, the area is every cell from from to
+    /// to, read like text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rectangle: Option<bool>,
+}
+
+impl Area {
+    /// Creates a `Area` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            from: Default::default(),
+            to: Default::default(),
+            rectangle: Default::default(),
+        }
+    }
+
+    /// The first cell, either 'cursor' or a point such as {"tag": "active", "x": 0, "y": 0}. If
+    /// left out, the area starts at the first cell of the scrollback.
+    pub fn from(mut self, value: serde_json::Value) -> Self {
+        self.from = Some(value);
+        self
+    }
+
+    /// The last cell, either 'cursor' or a point such as {"tag": "active", "x": 79, "y": 23}. If
+    /// left out, the area ends at the last cell of the live screen.
+    pub fn to(mut self, value: serde_json::Value) -> Self {
+        self.to = Some(value);
+        self
+    }
+
+    /// If true, the area is the block of cells with from and to at opposite corners, such as one
+    /// column of a full-screen program. If false or left out, the area is every cell from from to
+    /// to, read like text.
+    pub fn rectangle(mut self, value: bool) -> Self {
+        self.rectangle = Some(value);
+        self
+    }
+}
+
+/// Get the screen and scrollback as plain text, HTML, or escape sequences. To get only part of the
+/// terminal, set area. Its from and to are each 'cursor' or a point such as {"tag": "active", "x":
+/// 0, "y": 0}. The tag 'active' counts rows from the top of the live screen, 'screen' counts from
+/// the top of the scrollback, and 'history' covers only the scrollback. While a full-screen program
+/// runs, 'active' and 'screen' both mean the program's screen. Examples: {"area": {"from": {"tag":
+/// "active", "x": 0, "y": 0}}} returns only the live screen. {"area": {"to": "cursor"}, "trim":
+/// true, "unwrap": true} returns everything up to the cursor. {"area": {"from": {"tag": "active",
+/// "x": 0, "y": 0}, "to": {"tag": "active", "x": 39, "y": 23}, "rectangle": true}} returns the left
+/// 40 columns of the live screen.
 ///
 /// Wire method: `com.superlogical.terminal.format`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -286,6 +351,14 @@ pub struct Format {
     /// escape sequences that redraw the screen with its colors and styles. Defaults to 'text'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+    /// live screen. Both ends are included, and they may be given in either order. If from is left
+    /// out, the area starts at the first cell of the scrollback. If to is left out, it ends at the
+    /// last cell of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is
+    /// only the live screen, and {"to": "cursor"} is everything up to the cursor. Older servers
+    /// ignore area and return everything, so the reply may hold more than the area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Area>,
     /// Remove spaces from the end of each line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim: Option<bool>,
@@ -342,6 +415,7 @@ impl Format {
     pub fn new() -> Self {
         Self {
             format: Default::default(),
+            area: Default::default(),
             trim: Default::default(),
             unwrap: Default::default(),
             extra_charsets: Default::default(),
@@ -364,6 +438,17 @@ impl Format {
     /// escape sequences that redraw the screen with its colors and styles. Defaults to 'text'.
     pub fn format(mut self, value: impl Into<String>) -> Self {
         self.format = Some(value.into());
+        self
+    }
+
+    /// Return only this part of the terminal. If left out, the reply holds the whole scrollback and
+    /// live screen. Both ends are included, and they may be given in either order. If from is left
+    /// out, the area starts at the first cell of the scrollback. If to is left out, it ends at the
+    /// last cell of the live screen. For example, {"from": {"tag": "active", "x": 0, "y": 0}} is
+    /// only the live screen, and {"to": "cursor"} is everything up to the cursor. Older servers
+    /// ignore area and return everything, so the reply may hold more than the area.
+    pub fn area(mut self, value: Area) -> Self {
+        self.area = Some(value);
         self
     }
 
@@ -465,6 +550,91 @@ impl Format {
 impl crate::api::BlockMethod for Format {
     const NAME: &'static str = "com.superlogical.terminal.format";
     type Response = FormatResponse;
+}
+
+/// The result of [`Input`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct InputResponse {
+    /// The number of bytes queued once every part was encoded.
+    pub bytes_written: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Part {
+    /// Text to send exactly as given, as write sends its data. It may contain escape sequences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Text to send as a paste. If the program has turned on bracketed paste, the text is wrapped
+    /// in paste markers. Otherwise each newline becomes a carriage return. Control characters that
+    /// could act as commands are replaced with spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<String>,
+    /// A key to press and release, such as enter or ctrl+c, written as in a key binding. It is
+    /// encoded for the program's keyboard modes and does not trigger key bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl Part {
+    /// Creates a `Part` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            text: Default::default(),
+            paste: Default::default(),
+            key: Default::default(),
+        }
+    }
+
+    /// Text to send exactly as given, as write sends its data. It may contain escape sequences.
+    pub fn text(mut self, value: impl Into<String>) -> Self {
+        self.text = Some(value.into());
+        self
+    }
+
+    /// Text to send as a paste. If the program has turned on bracketed paste, the text is wrapped
+    /// in paste markers. Otherwise each newline becomes a carriage return. Control characters that
+    /// could act as commands are replaced with spaces.
+    pub fn paste(mut self, value: impl Into<String>) -> Self {
+        self.paste = Some(value.into());
+        self
+    }
+
+    /// A key to press and release, such as enter or ctrl+c, written as in a key binding. It is
+    /// encoded for the program's keyboard modes and does not trigger key bindings.
+    pub fn key(mut self, value: impl Into<String>) -> Self {
+        self.key = Some(value.into());
+        self
+    }
+}
+
+/// Send text, pastes, and key presses to the terminal in one write, so no other input can land
+/// between them. A paste followed by the enter key submits the text whether or not the program has
+/// turned on bracketed paste. If any part is of a kind this server does not know, the call fails
+/// and nothing is sent.
+///
+/// Wire method: `com.superlogical.terminal.input`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Input {
+    /// What to send, in order. Each part has exactly one of text, paste, or key. All parts are sent
+    /// in one write, so no other input can land between them.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub parts: Vec<Part>,
+}
+
+impl Input {
+    /// Creates a `Input` with its required fields.
+    pub fn new(parts: impl IntoIterator<Item = Part>) -> Self {
+        Self {
+            parts: parts.into_iter().collect(),
+        }
+    }
+}
+
+impl crate::api::BlockMethod for Input {
+    const NAME: &'static str = "com.superlogical.terminal.input";
+    type Response = InputResponse;
 }
 
 /// The result of [`InputMode`].

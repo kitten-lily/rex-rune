@@ -21,6 +21,19 @@ impl RuntimeCore {
         self.paint.srgb_blend()
     }
 
+    /// Sets whether this runtime uses a transparent alpha background (`false` by default).
+    pub fn set_transparent(&mut self, transparent: bool) {
+        if self.transparent != transparent {
+            self.transparent = transparent;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Whether this runtime uses a transparent alpha background (`false` by default).
+    pub fn transparent(&self) -> bool {
+        self.transparent
+    }
+
     /// Set the maximum number of native `El::system_material` views this runtime admits per frame
     /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as
     /// [`App::max_native_materials`](crate::App::max_native_materials) does for a window. Visible
@@ -219,6 +232,68 @@ pub(crate) fn premul(c: Color, opacity: f32, srgb: bool) -> [f32; 4] {
 /// endpoint yields 0.99999994: half white would round to RGB 127 but alpha 128, darkening
 /// even white over white. Preserve the authored endpoint before the two painters take their
 /// byte steps. This isn't a near-white threshold or a change to gradient interpolation.
+/// Scales premultiplied colour `c`'s RGB channels by `brightness` in sRGB space (clamped to
+/// `[0.0, a]`), leaving alpha intact, matching CSS `filter: brightness(brightness)`.
+#[inline]
+fn scale_premul_brightness(c: &mut [f32; 4], brightness: f32, srgb: bool) {
+    let a = c[3];
+    if a <= 1e-6 {
+        return;
+    }
+    if brightness <= 0.0 {
+        c[0] = 0.0;
+        c[1] = 0.0;
+        c[2] = 0.0;
+        return;
+    }
+    if srgb {
+        c[0] = (c[0] * brightness).clamp(0.0, a);
+        c[1] = (c[1] * brightness).clamp(0.0, a);
+        c[2] = (c[2] * brightness).clamp(0.0, a);
+    } else {
+        let inv_a = 1.0 / a;
+        for ch in &mut c[..3] {
+            let enc = (rune_motion::srgb_encode(*ch * inv_a) * brightness).clamp(0.0, 1.0);
+            *ch = rune_motion::srgb_decode(enc) * a;
+        }
+    }
+}
+
+/// Applies `El::brightness` to every colour-bearing instance in `instances` (fills, borders,
+/// gradients, shadows, text, monochrome icons, shapes, outlines and tinted images). Layer scopes,
+/// effect slots, backdrop blurs and untinted raster images are left untouched.
+pub(in crate::runtime) fn apply_instances_brightness(instances: &mut [Instance], brightness: f32, srgb: bool) {
+    use crate::render::Kind;
+    for inst in instances {
+        let Some(kind) = inst.kind() else { continue };
+        match kind {
+            Kind::Rect => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                scale_premul_brightness(&mut inst.border, brightness, srgb);
+            }
+            Kind::Gradient => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                scale_premul_brightness(&mut inst.border, brightness, srgb);
+                scale_premul_brightness(&mut inst.uv, brightness, srgb);
+            }
+            Kind::Dashed | Kind::Radial => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+                scale_premul_brightness(&mut inst.border, brightness, srgb);
+            }
+            Kind::Shadow | Kind::Inset | Kind::Segment | Kind::Triangle => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+            }
+            Kind::Glyph if inst.params[3] >= 0.0 => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+            }
+            Kind::Image if (((inst.params[2].max(0.0) + 0.5) as u32) & 2) != 0 => {
+                scale_premul_brightness(&mut inst.fill, brightness, srgb);
+            }
+            Kind::Glyph | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur => {}
+        }
+    }
+}
+
 pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> [f32; 4] {
     let mut rgba = premul(c, 1.0, srgb);
     if srgb && translucent {

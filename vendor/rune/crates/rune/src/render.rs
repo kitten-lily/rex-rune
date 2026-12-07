@@ -10,6 +10,7 @@ mod device;
 mod draw;
 mod dxbc;
 mod effect_warm;
+pub(crate) mod element_shader;
 mod fill;
 mod first_use;
 pub(crate) mod loss_latch;
@@ -54,6 +55,7 @@ mod windfoil_metallib;
 pub(crate) mod csd_corners;
 pub(crate) mod gpu_events;
 pub(crate) mod layer_blur;
+pub(crate) mod subtree_readback;
 pub(crate) mod surface_alpha;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod translucency;
@@ -69,6 +71,12 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod external_gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_p3_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_scaled_tests;
+#[cfg(test)]
 mod image_tests;
 #[cfg(test)]
 #[path = "render/native_surface_tests.rs"]
@@ -77,6 +85,8 @@ mod native_surface;
 mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
@@ -88,6 +98,9 @@ use pass::{ActivePass, Backdrop};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use damaged::KeptDraw;
 pub(crate) use damaged::MAX_RECTS;
+pub(crate) use damaged::supports_clear;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,9 +126,12 @@ pub(crate) use instance::shader_consts;
 pub(crate) use instance::turned_bounds;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
+pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use warmup::live_surface_gpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::surface_gpu;
 #[cfg(target_os = "linux")]
@@ -125,8 +141,11 @@ pub use backdrop_blur::MAX_BACKDROP_BLURS;
 pub use device::Gpu;
 pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
+pub use device::set_gpu_limits;
 pub use device::set_gpu_memory_policy;
+pub use device::set_gpu_power_preference;
 pub use effect_warm::PrewarmEffects;
+pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
 #[doc(hidden)]
 pub use fill::FillDrift;
@@ -162,6 +181,7 @@ pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
 pub use offscreen::Offscreen;
 pub use offscreen::write_png;
 pub use rune_core::Blend;
+pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
 pub use warmup::{prewarm_gpu_with, warm_gpu_with};
@@ -217,7 +237,7 @@ impl Default for LayerSpec {
     fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
 }
 
-/// WGSL for clipping like Rune does: `sd_rounded`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
+/// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
 /// a window device-pixel position, `clip` an instance's `clip` and `fade` (`vec4<u32>`) its packed
 /// soft edges and rounded-clip radius, so a compositor shader cuts its effect with the same
 /// rectangle, feathers and circular or continuous corners as the primitives around it. Prepend it
@@ -252,6 +272,10 @@ pub struct EffectSite<'a> {
     /// and is fading on its own; when `in_layer` is `true`, any enclosing layer's opacity is
     /// still applied by Rune when that layer composites.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`, `instance.border[2]`),
+    /// positive leaning the top edge right and `0.0` when upright. Pass directly to `sd_slanted`
+    /// in [`CLIP_WGSL`].
+    pub slant: f32,
     /// Format of the pass being recorded.
     pub format: wgpu::TextureFormat,
     /// Window device-pixel position of this pass's top-left pixel: zero in the frame target,
@@ -335,6 +359,7 @@ pub struct Renderer {
     shader: dxbc::Shaders,
     layout: wgpu::PipelineLayout,
     vertex_entry: &'static str,
+    uber_key: pipelines::cache::UberKey,
     /// Pipelines for other target formats a compositor draws into (`add_format`).
     extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     bind_group: wgpu::BindGroup,
@@ -473,6 +498,12 @@ impl Renderer {
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {
         self.fade_stops = stops;
+    }
+
+    /// Supplies this frame's custom `El::shader` draw records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_element_shaders(&mut self, shaders: &[ElementShaderDraw]) {
+        self.layers.pending_shaders.clear();
+        self.layers.pending_shaders.extend_from_slice(shaders);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {

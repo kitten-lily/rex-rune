@@ -1,10 +1,12 @@
 //! Live worker probe for scripts/api-compat-private.py.
-//! Exercises down-negotiation and creation keys against a private disposable server.
+//! Exercises down-negotiation, creation keys and the API 32-37 wire changes against a private
+//! disposable server.
 use anyhow::{Context, Result, bail, ensure};
 use rex_rune::{
     connection::{HostCommand, HostConnection, HostModel, wait_for_hosts},
     layout, transport,
 };
+use rexrs::api::{BlockMethod, terminal};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -143,6 +145,245 @@ async fn verify_creation(endpoint: &str, revision: u32) -> Result<()> {
     control
         .call_raw("session.destroy", json!({"session_id": session}))
         .await?;
+    control.close().await?;
+    Ok(())
+}
+
+/// A session with one terminal running `command`, attached on this connection.
+async fn command_session(
+    control: &mut transport::Client,
+    label: &str,
+    command: &[&str],
+) -> Result<(String, String)> {
+    let created = control
+        .call_raw(
+            "session.create",
+            json!({"label": label, "initial_windows": [{"layout": {"block": {
+                "flavor": "com.superlogical.terminal.shell",
+                "options": {"shell": "none", "command": command},
+            }}}]}),
+        )
+        .await?;
+    let session = created["session_id"]
+        .as_str()
+        .context("created session ID")?
+        .to_owned();
+    let block = created["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .context("created block ID")?
+        .to_owned();
+    control
+        .call_raw("session.attach", json!({"session_id": session}))
+        .await?;
+    Ok((session, block))
+}
+
+async fn undo_close(control: &mut transport::Client) -> Result<bool> {
+    match control.call_raw("client.undo_close", json!({})).await {
+        Ok(_) => Ok(true),
+        Err(rexrs::Error::Api(rexrs::ApiError::NotFound { .. })) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn format_text(
+    control: &mut transport::Client,
+    session: &str,
+    block: &str,
+    area: Option<terminal::Area>,
+) -> Result<String> {
+    let mut format = terminal::Format::new().trim(true);
+    if let Some(area) = area {
+        format = format.area(area);
+    }
+    Ok(control.call(format.on(session, block)).await?.content)
+}
+
+/// The block_closed payload for `block`, waiting for it if it has not arrived yet.
+async fn block_closed(control: &mut transport::Client, block: &str) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let event = tokio::time::timeout_at(deadline, control.next_event())
+            .await
+            .context("timed out waiting for block_closed")??;
+        if event.name == "block_closed" && event.payload["block_id"] == block {
+            return Ok(event.payload);
+        }
+    }
+}
+
+/// The API 32 through 37 wire changes, checked at each negotiated revision.
+async fn verify_api32_37(endpoint: &str, revision: u32) -> Result<()> {
+    let mut control =
+        transport::control_with_max_revision(endpoint, None, "private API 32-37 fixture", revision)
+            .await?;
+    ensure!(control.welcome().api_revision == revision);
+    // An older server (snapshot 2870 and before) does not know the newer methods at all.
+    let server_max = control.welcome().api_server_revision;
+
+    // 32: outbound is part of the Tailscale status, left out while built-in Tailscale is off.
+    let status = control.call(rexrs::api::server::Status::new()).await?;
+    ensure!(
+        status
+            .tailscale
+            .as_ref()
+            .is_none_or(|t| t.outbound.is_none()),
+        "API {revision}: outbound reported while Tailscale is off"
+    );
+
+    // 33: `undoable_for_secs` replaces `undoable`, which a revision 33 server ignores.
+    let (sid, block) = command_session(&mut control, "compat-undo", &["sleep", "60"]).await?;
+    let legacy = json!({"session_id": sid, "block_id": block, "undoable": true});
+    control.call_raw("block.close", legacy).await?;
+    let undone = undo_close(&mut control).await?;
+    ensure!(
+        undone == (20..33).contains(&revision),
+        "API {revision}: `undoable: true` undo was {undone}"
+    );
+    if revision >= 33 {
+        let (sid, block) = command_session(&mut control, "compat-ttl", &["sleep", "60"]).await?;
+        let short = json!({"session_id": sid, "block_id": block, "undoable_for_secs": 1});
+        control.call_raw("block.close", short).await?;
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        ensure!(
+            !undo_close(&mut control).await?,
+            "API {revision}: a one-second hold was still undoable"
+        );
+        let (sid, block) = command_session(&mut control, "compat-held", &["sleep", "60"]).await?;
+        let held = json!({"session_id": sid, "block_id": block, "undoable_for_secs": 60});
+        control.call_raw("block.close", held).await?;
+        ensure!(
+            undo_close(&mut control).await?,
+            "API {revision}: `undoable_for_secs: 60` could not be undone"
+        );
+    }
+
+    // 35: terminal input; 37: partial format.
+    let (sid, block) = command_session(
+        &mut control,
+        "compat-terminal",
+        &[
+            "sh",
+            "-c",
+            "printf 'one\\ntwo\\nthree\\n'; read line; echo got-$line; sleep 60",
+        ],
+    )
+    .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !format_text(&mut control, &sid, &block, None)
+        .await?
+        .contains("three")
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "API {revision}: no fixture output"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let input = terminal::Input::new([
+        terminal::Part::new().paste("API35"),
+        terminal::Part::new().key("enter"),
+    ]);
+    let wrote = control.call(input.on(&sid, &block)).await;
+    if revision >= 35 {
+        ensure!(
+            wrote?.bytes_written > 0,
+            "API {revision}: input wrote nothing"
+        );
+    } else {
+        let refused = match &wrote {
+            Err(rexrs::Error::Api(rexrs::ApiError::RevisionTooLow { .. })) => server_max >= 35,
+            Err(rexrs::Error::Api(rexrs::ApiError::MethodNotFound { .. })) => server_max < 35,
+            _ => false,
+        };
+        ensure!(
+            refused,
+            "API {revision} on a server up to {server_max}: unexpected input reply {wrote:?}"
+        );
+        let write = terminal::Write::new("API35\r");
+        control.call(write.on(&sid, &block)).await?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !format_text(&mut control, &sid, &block, None)
+        .await?
+        .contains("got-API35")
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "API {revision}: no terminal output"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let top_rows = terminal::Area::new()
+        .from(json!({"tag": "active", "x": 0, "y": 0}))
+        .to(json!({"tag": "active", "x": 0, "y": 1}));
+    let row = format_text(&mut control, &sid, &block, Some(top_rows)).await?;
+    // Servers before 37, and connections pinned below it, ignore the area.
+    let area_honored = revision >= 37 && server_max >= 37;
+    ensure!(
+        row.contains("one") && area_honored != row.contains("three"),
+        "API {revision} on a server up to {server_max}: format area returned {row:?}"
+    );
+
+    // 36: layer IDs on placed blocks, and why a block closed.
+    let blocks = control
+        .call(rexrs::api::session::ListBlocks::new(&sid))
+        .await?
+        .blocks;
+    let placed = blocks
+        .iter()
+        .find(|b| b.block_id.as_deref() == Some(block.as_str()))
+        .context("terminal block listed")?;
+    ensure!(
+        placed.layer_id.is_some() == (revision >= 36),
+        "API {revision}: layer_id {:?}",
+        placed.layer_id
+    );
+    let described = control
+        .call_raw(
+            "session.describe_block",
+            json!({"session_id": sid, "block_id": block}),
+        )
+        .await?;
+    ensure!(
+        described["block"]["layer_id"].is_string() == (revision >= 36),
+        "API {revision}: describe_block layer_id {}",
+        described["block"]["layer_id"]
+    );
+    control.drain_events().for_each(drop);
+    // The program waits for a line, sent only once this connection is attached.
+    let (exit_sid, exiting) =
+        command_session(&mut control, "compat-exit", &["sh", "-c", "read go"]).await?;
+    let release = terminal::Write::new("go\r");
+    control.call(release.on(&exit_sid, &exiting)).await?;
+    let closed = block_closed(&mut control, &exiting).await?;
+    if revision >= 36 {
+        ensure!(
+            closed["reason"] == "exit"
+                && closed["creator_name"] == "com.superlogical.terminal"
+                && closed["flavor"] == "com.superlogical.terminal.shell",
+            "API {revision}: block_closed {closed}"
+        );
+    } else {
+        ensure!(
+            ["reason", "creator_name", "flavor", "label"]
+                .iter()
+                .all(|member| closed.get(member).is_none()),
+            "API {revision}: block_closed leaked newer members {closed}"
+        );
+    }
+    let close = json!({"session_id": sid, "block_id": block});
+    control.call_raw("block.close", close).await?;
+    let closed = block_closed(&mut control, &block).await?;
+    let reason = closed.get("reason");
+    ensure!(
+        if revision >= 36 {
+            reason == Some(&json!("request"))
+        } else {
+            reason.is_none()
+        },
+        "API {revision}: requested close {closed}"
+    );
     control.close().await?;
     Ok(())
 }
@@ -438,7 +679,10 @@ fn main() -> Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(verify_creation(&endpoint, pinned_rev))?;
+            .block_on(async {
+                verify_creation(&endpoint, pinned_rev).await?;
+                verify_api32_37(&endpoint, pinned_rev).await
+            })?;
     }
     println!("{summary}");
     Ok(())

@@ -7,8 +7,8 @@ Vendored from `https://github.com/a10y/rexrs` at
 
 Local changes:
 
-- `codegen/help.json` and `version.json` capture Rex `0.1.0-snapshot.2870`,
-  commit `e48af6d4128c107af629ecf395bd41f43d8d3670`, API revision 31. Both
+- `codegen/help.json` and `version.json` capture Rex `1.0.2-preview.1`,
+  commit `e4ea8225448e191c2a6bbff3a17cef3fc124c5f0`, API revision 37. Both
   are verbatim outputs of `rex api list --json` and `server.version` on a
   disposable server. `python3 codegen/generate.py`
   regenerates the committed types and example tests. The API additions since
@@ -29,20 +29,35 @@ Local changes:
   schema documents `extra_argument` and `word_excepted` reasons. Revisions
   28 through 31 add Unix socket tunnels, session SSH-agent tunnels, local
   device pairing methods and optional status, and Program Resume `env`.
+  Revisions 32 through 37 add optional Tailscale `outbound` on
+  `server.tailscale.enable` and in the Tailscale status, replace the boolean
+  `undoable` on `block.close`, `session.close_window` and `session.destroy`
+  with `undoable_for_secs` (33; the server ignores `undoable` from then on),
+  add no control API members for paired-server dialing (34), add
+  `com.superlogical.terminal.input` (35), add `layer_id` to blocks from
+  `session.list_blocks` and `session.describe_block` and to `target.resolve`
+  and `target.complete` candidates (36), and add the optional `area` to
+  `com.superlogical.terminal.format` (37). Events stay untyped `Value`s, so
+  the API 36 `block_created` and `block_closed` members need no generated
+  type.
   Rex Rune's metadata reader does not use the generated Program Resume response type.
   Because `com.superlogical.terminal.ports` shares its process object shape
   with `com.superlogical.terminal.process`, `generate.py` names that shared
   struct `terminal::PortsResponseProcess` instead of `terminal::Ancestor`
-  (nothing in `rex-rune` references `Ancestor`). No upstream revision bump or
-  generator changes were needed. See `docs/server-api28.md`, `docs/server-api27.md`, `docs/server-api24.md`,
+  (nothing in `rex-rune` references `Ancestor`). One generator change: an
+  `anyOf` that allows a string as well as an object becomes `serde_json::Value`
+  instead of the object alone, so `terminal::Area`'s `from` and `to` can be
+  either `"cursor"` or a point (they were the only such members in the
+  catalog). See `docs/server-api37.md`, `docs/server-api28.md`, `docs/server-api27.md`, `docs/server-api24.md`,
   `docs/server-api21.md`, `docs/server-api13.md` and `docs/server-preview14.md` in the client
   repository for the comparisons.
 - `ClientBuilder::api_revisions(min..=max)` passes an explicit supported range
   to HELLO. The SDK default still advertises only its generated revision.
-  Rex Rune advertises 0-31, validates WELCOME and keeps per-feature revision
+  Rex Rune advertises 0-37, validates WELCOME and keeps per-feature revision
   gates (stop server on 4, bundled bootstrap tickets on 8, uploads on 11, SSH
   setup on 12, floating layers and downloads on 13, and creation
-  `idempotency_key` on 26 and later).
+  `idempotency_key` on 26 and later, `undoable` on 20 through 32 and
+  `undoable_for_secs` on 33 and later).
 - A focused negotiation test accompanies the builder change.
 - Hand-written `tests/listeners.rs` covers the optional listener metadata in
   status and bootstrap, including omitted/null lists and unknown enum-like strings.
@@ -51,7 +66,8 @@ Local changes:
   metadata.
 - Hand-written `tests/zoom.rs`, `tests/undo.rs`, `tests/focus_history.rs` and
   `tests/ports.rs` cover API 14-21 types: `tiled_zoomed_block_id`
-  absent/null/set on `session::Window`, optional `undoable` flags and
+  absent/null/set on `session::Window`, optional `undoable_for_secs` (API 33's
+  replacement for the `undoable` flags) and
   `client.undo_close` responses, minimal and full `focus_history.reverse`
   responses, and `com.superlogical.terminal.ports` responses with unknown
   `status` values and optional `pid`.
@@ -60,6 +76,11 @@ Local changes:
 - `tests/snapshot_2870.rs` covers optional pairing status, tunnel info for
   TCP, Unix sockets and session SSH agents, and the optional Program Resume
   `env` field.
+- `tests/api_37.rs` covers optional Tailscale `outbound`, `undoable_for_secs`
+  on the three close requests (and that a retired `undoable` is not read as a
+  hold), `terminal.input` parts and reply, `layer_id` on listed blocks and
+  target candidates, and `format.area` with a point, `"cursor"` and a
+  rectangle. `tests/undo.rs` uses `undoable_for_secs`.
 - The generator preserves `attach_session_ids` as `Option<Vec<String>>`:
   omitting it selects a default session, while an explicit `[]` attaches none.
   A serialization test covers this distinction.

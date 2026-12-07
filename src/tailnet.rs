@@ -477,15 +477,26 @@ mod tests {
         // A port nothing listens on. Linux refuses a connection to a socket that is bound
         // and not listening, so the port stays reserved there and no parallel test can take
         // it. macOS and the BSDs let such a connection time out and refuse only a closed
-        // port, so there it is released first.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let _reserved = cfg!(target_os = "linux").then_some(socket);
-        let Err(error) = probe_endpoint(&format!("http://127.0.0.1:{port}")).await else {
-            panic!("nothing listens on {port}");
-        };
-        assert!(super::refused(&error), "{error:#}");
+        // port, so there it is released first, and a parallel test or another process can
+        // take it before the probe: a port that is not refused there is tried again on a
+        // fresh one, a bounded number of times.
+        const ATTEMPTS: usize = 8;
+        let reserved = cfg!(target_os = "linux");
+        for attempt in 1..=ATTEMPTS {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let _reserved = reserved.then_some(socket);
+            let error = match probe_endpoint(&format!("http://127.0.0.1:{port}")).await {
+                Err(error) if super::refused(&error) => return,
+                Err(error) => format!("{error:#}"),
+                Ok(_) => format!("something answered on {port}"),
+            };
+            assert!(
+                !reserved && attempt < ATTEMPTS,
+                "a closed port is refused: {error}"
+            );
+        }
     }
 
     #[tokio::test]

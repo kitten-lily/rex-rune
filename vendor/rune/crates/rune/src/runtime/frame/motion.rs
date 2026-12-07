@@ -15,6 +15,8 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
+            || self.paint.shader_clocks_active()
+            || self.edit.caret_blink.is_pulsing()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -45,7 +47,7 @@ impl RuntimeCore {
 
     /// Wakes for a paced animated SVG icon without marking `cycles.mixed`, so icon-only wakes take
     /// the zero-paint-walk `loop_step` / `arm_loop` fast path.
-    fn wake_for_icon_anim(&mut self, at: f64) {
+    pub(in crate::runtime) fn wake_for_icon_anim(&mut self, at: f64) {
         if !self.frame.live.visible() || self.time_scale <= 0.0 { return; }
         let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
         self.motion.arm_loop_wake(wake, at);
@@ -95,8 +97,20 @@ impl RuntimeCore {
             self.prune_exited();
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
-        if self.motion.prune_landed_flights(&self.scene) {
+        let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
+        let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
+        gate_flipped |= prune_flipped;
+        if pruned {
             self.update_layer_paint_order();
+        }
+        if gate_flipped {
+            let took = self.take_live_wake();
+            if self.latch_live(took) {
+                sources |= AnimSource::LIVE;
+                animating = true;
+                waits = None;
+            }
+            self.scene.present();
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         animating |= source(self.step_growth(step as f32), AnimSource::GROWTH);
@@ -131,6 +145,7 @@ impl RuntimeCore {
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
+        self.motion.launches_mut().update_placeholder_clearance(&self.tree.node_index, &self.paint.drawn, self.t);
         animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
@@ -140,6 +155,7 @@ impl RuntimeCore {
             animating |= repaint_anim;
         }
         animating |= edge.queued;
+        animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
@@ -166,6 +182,8 @@ impl RuntimeCore {
         animating |= source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
+        animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
@@ -202,9 +220,11 @@ impl RuntimeCore {
     /// rows it's stuck over.
     #[inline]
     pub(in crate::runtime) fn update_layer_paint_order(&mut self) {
-        let Self { paint, tree, motion, scroll, scene, .. } = self;
+        let Self { paint, tree, commit, motion, scroll, scene, .. } = self;
+        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
+            key_index,
             &motion.flying,
             |id| motion.launches().launched(id),
             |i| {

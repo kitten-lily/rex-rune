@@ -4,12 +4,36 @@ use super::*;
 
 impl El {
     /// The pointer's shape while it is over this element or a descendant that sets none.
-    /// Applies while the pointer is over a hit target (a pressable, draggable, hoverable or
-    /// text element) inside this one.
+    /// Applies when the pointer is over a hit target (a pressable, draggable, hoverable or
+    /// text element) at, inside, or beneath this live, visible element—or over a live, visible
+    /// disabled control—without needing an extra pointer handler.
     pub fn cursor(mut self, cursor: Cursor) -> Self {
         self.handlers.cursor = Some(cursor);
         // The app's own cursor, which `El::selection_enabled(false)` leaves alone.
         if let Some(t) = &mut self.text && t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR) { t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false); }
+        self
+    }
+    /// Opt a disabled control (and its descendants) out of
+    /// [`Cx::disabled_cursor`](crate::Cx::disabled_cursor) and
+    /// [`Cx::press_cursor`](crate::Cx::press_cursor)'s disabled-control arrow stop, so the cursor
+    /// of what it sits in—including an enclosing row's `Cx::press_cursor`—shows through. An
+    /// explicit [`El::cursor`] set on the control itself still wins.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, el, row};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.press_cursor(Cursor::Pointer);
+    ///     cx.disabled_cursor(Cursor::NotAllowed);
+    ///     row().size(120.0, 40.0).on_press(|_: &mut ()| {})
+    ///         .child(el().role("checkbox").size(40.0, 40.0).disabled(true).no_disabled_cursor())
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::Pointer);
+    /// ```
+    pub fn no_disabled_cursor(mut self) -> Self {
+        self.handlers.no_disabled_cursor = true;
         self
     }
     /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
@@ -250,13 +274,13 @@ impl El {
 
     #[doc(hidden)]
     pub fn wrap_scroll_area(mut self, fallback_site: (&'static str, u32, u32)) -> (String, String, Self, Self) {
-        let key = self.key.clone().unwrap_or_else(|| {
+        let key = self.key.to_string_opt().unwrap_or_else(|| {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             fallback_site.hash(&mut h);
             let v = h.finish();
             let k = format!("scroll-{:08x}", (v ^ (v >> 32)) as u32);
-            self.key = Some(k.clone());
+            self.key.set_text(k.clone());
             k
         });
         let area = format!("{key}-scroll-area");

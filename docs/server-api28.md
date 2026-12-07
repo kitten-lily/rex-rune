@@ -3,7 +3,8 @@
 Rex snapshot 2870 advertises API **0 through 31**. Rex Rune 0.16.0 negotiated
 27 with it; the refreshed SDK lets Rex Rune negotiate 31, while still
 negotiating 27 with snapshot 2714. [API 27](server-api27.md) covers the
-previous snapshot and the creation-key gate.
+previous snapshot and the creation-key gate, and [API 32-37](server-api37.md)
+the current range.
 
 ## Server builds
 

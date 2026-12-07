@@ -372,7 +372,7 @@ impl Renderer {
         self.prepare_with_precision(device, queue, atlas, instances, viewport, bytes);
     }
 
-    fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
+    pub(super) fn prepare_with_precision(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &mut Atlas,
         instances: &[Instance], viewport: (u32, u32), byte_source: bool) {
         if self.springs.is_some() { assert_eq!(instances.len(), self.spring_instances); }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
@@ -392,6 +392,7 @@ impl Renderer {
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
                 || self.atlas_pages.len() != atlas.pages.len()
+                || self.atlas_pages.iter().enumerate().any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
                 || atlas.outlines.has_records());
         let mut glyph_atlas_stage = if atlas_work {
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::GlyphAtlas)
@@ -401,25 +402,25 @@ impl Renderer {
         // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
         if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
-            self.atlas = Self::atlas_texture(device, true, self.atlas.height());
-            for page in &mut self.atlas_pages { page.0 = Self::atlas_texture(device, true, ATLAS_SIZE); }
+            let h0 = atlas.page_rows(0).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            self.atlas = Self::atlas_texture(device, true, self.atlas.height().max(h0));
+            for (i, page) in self.atlas_pages.iter_mut().enumerate() {
+                let hi = atlas.page_rows(i + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+                page.0 = Self::atlas_texture(device, true, page.0.height().max(hi));
+            }
             self.rebind_all(device);
             atlas.invalidate();
         }
-        // The first page's texture grows with what its shelves hold (or explicit dirty rows); a
-        // new one starts empty, so every placed row goes up again and every GPU-filled mask is
-        // filled again (rows_uploaded). Only this page's texture changed: pages 1..N keep theirs
-        // and everything they uploaded.
-        let dirty_rows = atlas.dirty;
-        let rows = atlas.page_rows(0).max(dirty_rows.map_or(0, |(_, y1)| y1));
+        // The first page's texture grows with what its shelves hold and its pending explicit rows;
+        // a new one starts empty, so every placed row goes up again with those rows and every
+        // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
+        // 1..N keep theirs and everything they uploaded.
+        let rows = atlas.page_rows(0);
         if rows > self.atlas.height() {
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             self.atlas = Self::atlas_texture(device, self.uber.outlines().is_some(), height);
             self.rebind_all(device);
             atlas.resend_page(0);
-            if let Some((a, b)) = dirty_rows {
-                atlas.dirty = Some(atlas.dirty.map_or((a, b), |(c, d)| (a.min(c), b.max(d))));
-            }
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
@@ -431,11 +432,18 @@ impl Renderer {
         self.atlas_pages.truncate(atlas.pages.len());
         let filled = self.uber.outlines().is_some();
         for index in 0..atlas.pages.len() {
+            let needed = atlas.page_rows(index + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             if index >= self.atlas_pages.len() {
-                let texture = Self::atlas_texture(device, filled, ATLAS_SIZE);
+                let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages.push((texture, bind));
                 atlas_changed = true;
+            } else if needed > self.atlas_pages[index].0.height() {
+                let texture = Self::atlas_texture(device, filled, needed);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                self.atlas_pages[index] = (texture, bind);
+                atlas_changed = true;
+                atlas.resend_page(index + 1);
             }
             if let Some(rect) = atlas.take_dirty_rect(index + 1) {
                 atlas.rows_uploaded(index + 1, (rect.1, rect.3));
@@ -472,6 +480,7 @@ impl Renderer {
         // A loop-only frame that draws no layer leaves them as the last frame drew them.
         let layers_kept = self.uploads.patched && self.cycle_leaves_layers();
         if !layers_kept { self.prepare_layers(device, queue, if has_layers { instances } else { &[] }, viewport); }
+        else { self.layers.tick_retained_age(); }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.backdrop_used = self.effects.iter().any(|(_, i)| i.params[0] != 0.0 || i.kind() == Some(Kind::BackdropBlur));
         if self.backdrop_used {
@@ -758,5 +767,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod atlas_tests;
+#[cfg(test)]
+mod pixels_tests;
 #[cfg(test)]
 mod tests;

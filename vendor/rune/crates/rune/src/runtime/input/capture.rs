@@ -89,6 +89,8 @@ pub(crate) struct Held {
     pub(crate) drag_handler: Option<crate::el::DragFn>,
     /// Ancestor `El::claims_drag_axis` decision state for this press.
     pub(crate) claim: super::pointer::claim::DragClaim,
+    /// Whether the mouse press that started this gesture activated the window (`None` for touch).
+    pub(crate) activation: Option<crate::PressActivation>,
 }
 
 impl std::fmt::Debug for Held {
@@ -108,6 +110,7 @@ impl std::fmt::Debug for Held {
             .field("touch", &self.touch)
             .field("drag_handler", &self.drag_handler.is_some())
             .field("claim", &self.claim)
+            .field("activation", &self.activation)
             .finish()
     }
 }
@@ -115,7 +118,7 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default() }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), activation: None }
     }
 
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
@@ -128,6 +131,9 @@ impl Held {
 
     /// Started an `on_drag` gesture on `drag_handler`.
     pub(crate) fn drag_handler(self, drag_handler: Option<crate::el::DragFn>) -> Self { Self { drag_handler, ..self } }
+
+    /// Records whether the mouse press that started this gesture activated the window.
+    pub(crate) fn activation(self, activation: Option<crate::PressActivation>) -> Self { Self { activation, ..self } }
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +216,7 @@ pub(crate) enum SecondaryLink {
 pub(crate) enum Secondary {
     #[default]
     Up,
-    Held { path: String, link: Option<SecondaryLink>, left: bool },
+    Held { path: String, link: Option<SecondaryLink>, left: bool, activation: Option<crate::PressActivation> },
     /// An outside secondary press dismissed (or was swallowed by) an active modal; release does
     /// nothing, and on web `secondary_claim()` returns `"app"` so the browser's own context menu
     /// stays closed.
@@ -218,7 +224,7 @@ pub(crate) enum Secondary {
     /// An outside secondary press dismissed a `click_outside` modal (a Windows menu by default,
     /// or any modal with `El::modal_secondary_repost(true)`) and will repost to what lies under
     /// it once the dismissal commits and rebuilds hit-testing.
-    DismissRepost { modal: String, outer: Option<String>, down: (f32, f32), left: bool },
+    DismissRepost { modal: String, outer: Option<String>, down: (f32, f32), left: bool, activation: Option<crate::PressActivation> },
 }
 
 /// The middle or secondary button held where the primary isn't: the element it shows pressed
@@ -300,7 +306,8 @@ impl GestureOwners {
 pub(in crate::runtime) struct HoverBasis {
     pub(in crate::runtime) commits: u64,
     pub(in crate::runtime) commit_gen: u64,
-    pub(in crate::runtime) build_gen: u64,
+    pub(in crate::runtime) nodes_gen: u64,
+    pub(in crate::runtime) hit_geom_gen: u64,
     pub(in crate::runtime) built: bool,
     pub(in crate::runtime) pos: Option<(u32, u32)>,
     pub(in crate::runtime) pressing: bool,
@@ -313,12 +320,16 @@ pub(in crate::runtime) struct HoverBasis {
 
 pub(in crate::runtime) type LastBuiltHover = (Option<(u32, u32)>, std::rc::Rc<crate::el::HoverSnapshot>);
 
-/// Cached [`crate::el::HoverSnapshot`] plus the last snapshot computed on built frame geometry.
+/// Cached [`crate::el::HoverSnapshot`] plus the last snapshot computed on built frame geometry and
+/// reusable paint-rank scratch for `collect_keyed_descendants`.
 #[derive(Default)]
 pub(in crate::runtime) struct HoverCache {
     pub(in crate::runtime) basis: Option<HoverBasis>,
     pub(in crate::runtime) snapshot: Option<std::rc::Rc<crate::el::HoverSnapshot>>,
     pub(in crate::runtime) last_built: Option<LastBuiltHover>,
+    pub(in crate::runtime) rank_scratch: Vec<u32>,
+    #[cfg(test)]
+    pub(in crate::runtime) recomputes: usize,
 }
 
 /// Snapshot of inputs read by `RuntimeCore::update_interaction`, used to skip redundant pre-build
@@ -393,6 +404,8 @@ pub(in crate::runtime) struct PointerState {
     /// The held press's drag repeat (`Tx::drag_repeat_after`).
     pub(super) press_repeat: crate::runtime::press_repeat::PressRepeat,
     drag_data: f32,
+    drag_data_xy: [f32; 2],
+    drag_data_rect: [f32; 4],
     /// The middle button's autoscroll (`runtime/input/autoscroll.rs`).
     pub(super) autoscroll: crate::runtime::autoscroll::Autoscroll,
     /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
@@ -401,6 +414,8 @@ pub(in crate::runtime) struct PointerState {
     pub(super) help: crate::runtime::help::HelpState,
     /// Files dragged over the window from another app (`drop_dispatch`).
     pub(super) file_drag: crate::runtime::drop_dispatch::FileDrag,
+    /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`).
+    pub(in crate::runtime) app_drag: crate::runtime::app_drag::AppDragState,
     pub(in crate::runtime) drag_out_request: Option<crate::drag_out::DragOutStart>,
     /// How OS drags ended, filled by the host's session callbacks between frames.
     pub(in crate::runtime) drag_ends: crate::drag_out::DragEnds,
@@ -435,6 +450,8 @@ impl PointerState {
             press_clicks: Default::default(),
             press_repeat: Default::default(),
             drag_data: 0.0,
+            drag_data_xy: [0.0; 2],
+            drag_data_rect: [0.0; 4],
             autoscroll: Default::default(),
             touch: Default::default(),
             hovered: None,
@@ -448,6 +465,7 @@ impl PointerState {
             hover_hold: Default::default(),
             help: Default::default(),
             file_drag: Default::default(),
+            app_drag: crate::runtime::app_drag::AppDragState::new(),
             os_drag: true,
             buttons_down: 0,
             drag_out_request: None,
@@ -466,7 +484,14 @@ impl PointerState {
     /// Drops any cached hover snapshot (called when the pointer leaves or a modal cancels hover).
     #[inline]
     pub(in crate::runtime) fn clear_hover_cache(&self) {
-        *self.hover_cache.borrow_mut() = HoverCache::default();
+        let mut cache = self.hover_cache.borrow_mut();
+        cache.basis = None;
+        cache.snapshot = None;
+        cache.last_built = None;
+        cache.rank_scratch.clear();
+        if cache.rank_scratch.capacity() > 4096 {
+            cache.rank_scratch.shrink_to(256);
+        }
     }
 
     #[inline]
@@ -535,7 +560,7 @@ impl PointerState {
     /// waits for the release.
     #[inline]
     pub(in crate::runtime) fn captured(&self) -> bool {
-        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some()
+        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active()
     }
 
     #[inline]
@@ -604,6 +629,18 @@ impl PointerState {
     pub(super) fn set_drag_data(&mut self, data: f32) { self.drag_data = data; }
 
     #[inline]
+    pub(super) fn drag_data_xy(&self) -> [f32; 2] { self.drag_data_xy }
+
+    #[inline]
+    pub(super) fn set_drag_data_xy(&mut self, data: [f32; 2]) { self.drag_data_xy = data; }
+
+    #[inline]
+    pub(super) fn drag_data_rect(&self) -> [f32; 4] { self.drag_data_rect }
+
+    #[inline]
+    pub(super) fn set_drag_data_rect(&mut self, data: [f32; 4]) { self.drag_data_rect = data; }
+
+    #[inline]
     pub(super) fn tint_path(&self) -> Option<&str> { self.tint.path() }
 
     #[inline]
@@ -653,6 +690,11 @@ impl PointerState {
         self.drag_gone.iter().position(|g| g.0 == path).map(|i| self.drag_gone.remove(i).1)
     }
 
+    #[inline]
+    pub(super) fn peek_drag_gone(&self, path: &str) -> Option<crate::el::DragFn> {
+        self.drag_gone.iter().find(|g| g.0 == path).map(|g| g.1.clone())
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     #[inline]
     pub(super) fn clear_drag_gone(&mut self) {
@@ -664,6 +706,7 @@ impl PointerState {
         let Some(held) = self.press.held_mut() else { return };
         let old = std::mem::replace(&mut held.path, next.to_owned());
         self.press_repeat.rebind(&old, next);
+        self.app_drag.rebind_path(&old, next);
         self.hover_dirty = true;
     }
 
@@ -687,6 +730,7 @@ impl PointerState {
     /// swaps views.
     pub(in crate::runtime) fn clear_for_stage(&mut self) {
         self.press = Press::default();
+        self.end_press_repeat();
         self.secondary = Secondary::Up;
         self.clear_buttons_down();
         self.hovered = None;
@@ -695,6 +739,7 @@ impl PointerState {
         self.hover_within.clear();
         self.hover_delays.clear();
         self.forget_drop_targets();
+        self.app_drag.clear_for_stage();
         self.press_clicks.clear();
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();

@@ -77,9 +77,10 @@ pub trait Compositor<S: 'static>: 'static {
     /// link running. False lets it go idle (no frames at rest) and rest: a due `wake_after`
     /// runs `poll` alone and draws only when that poll changed something.
     ///
-    /// For exactly one more frame (a render that ran out of room and draws again), return true
-    /// after that render and false after the next: the link draws that frame, then coasts and
-    /// stops as after any motion. For a frame once GPU work finishes (a readback), don't keep this
+    /// For exactly one more frame (a render that ran out of room and draws again), call
+    /// [`Frame::request_redraw`] inside [`Compositor::render`] instead of flipping this flag:
+    /// the host draws one follow-up frame and returns to idle automatically. For a frame once GPU
+    /// work finishes (a readback), don't keep this
     /// true while waiting: wait on a worker with a [`GpuHandle`] (`Queue::on_submitted_work_done`
     /// and `Device::poll`), then wake the window once with the app's `Waker` (`AppSpec::setup`)
     /// or `AppHandle::wake`, so it stays idle meanwhile.
@@ -115,8 +116,9 @@ pub trait Compositor<S: 'static>: 'static {
     /// `Renderer::draw_with` redraws only what changed, calling the hook for slots that reach it
     /// (and for slots inside an isolated layer it redraws, with the layer). A frame with effect
     /// slots that doesn't call it draws whole, as does one with a slot that asks for a backdrop
-    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's. Windows
-    /// only; overlays and the web draw whole frames.
+    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's; frames with a
+    /// backdrop slot still draw whole, but may present only the dirty rectangles when every
+    /// backdrop slot lies inside one. Windows only; overlays and the web draw whole frames.
     fn partial_frames(&self) -> bool {
         false
     }
@@ -492,15 +494,32 @@ impl<S: 'static> Frame<'_, S> {
     /// [`Compositor::partial_frames`], `Renderer::draw_with` then redraws only the regions that
     /// changed, and calls the hook only for slots that reach one. Call it before drawing, on
     /// frames where nothing a slot shows changed (a slot that moved or resized is redrawn where it
-    /// was and is: its instance changed). Without `partial_frames` it does nothing.
+    /// was and is: its instance changed). Frames with a backdrop slot (`El::effect_backdrop`)
+    /// still draw whole, but may present only the dirty rectangles when every backdrop slot lies
+    /// inside one. Without `partial_frames` it does nothing.
     pub fn effects_unchanged(&mut self) {
         self.ui.effects_unchanged();
+    }
+
+    /// Schedules one follow-up frame without keeping [`Compositor::animating`] true.
+    ///
+    /// Use this inside [`Compositor::render`] when the compositor needs exactly one more
+    /// frame (for example, to finish a chunk of work or show a newly prepared resource) and
+    /// wants the window to return to idle automatically after that frame instead of tracking
+    /// a one-shot flag in [`Compositor::animating`].
+    ///
+    /// For work finishing later on a background thread, keep [`Compositor::animating`] false
+    /// and wake the window once with [`Waker`](crate::Waker) or
+    /// [`AppHandle::wake`](crate::AppHandle::wake).
+    pub fn request_redraw(&mut self) {
+        self.rt.core_mut().frame.request_compositor_redraw();
     }
 
     /// The default frame: every instance into the target, cleared to the window colour.
     pub fn draw_ui(&mut self) {
         let clear = self.rt.clear_color();
         self.ui.set_fade_stops(self.rt.fade_stops());
+        self.ui.set_element_shaders(self.rt.element_shaders());
         self.ui.prepare_ui(self.device, self.queue, &mut self.rt.text.atlas, &self.rt.instances, self.size);
         self.ui.draw(self.encoder, self.target, clear);
     }
@@ -560,6 +579,10 @@ pub struct EffectSlot<'a> {
     /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
     /// was set on a self-fading slot.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`,
+    /// `instance.border[2]`, matches `EffectSite::slant`), positive leaning the top edge right
+    /// and `0.0` when upright. Pass directly to `sd_slanted` in [`CLIP_WGSL`](crate::render::CLIP_WGSL).
+    pub slant: f32,
     /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
     pub bleed: f32,
     /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
@@ -584,6 +607,7 @@ impl<S: 'static> Runtime<S> {
                 rect: instance.rect,
                 scale: instance.params[3],
                 opacity: instance.fill[3],
+                slant: instance.border[2],
                 bleed: instance.params[2],
                 backdrop: instance.params[0] != 0.0,
             })

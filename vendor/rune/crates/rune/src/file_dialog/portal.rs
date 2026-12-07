@@ -158,7 +158,7 @@ mod tests {
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {
         let options = FileDialogOptions { title: "Import".into(), directory: Some("/home/a/Downloads".into()),
-            file_name: Some("export.csv".into()), filters: vec![] }.filter("Exports", &["csv"]);
+            file_name: Some("export.csv".into()), ..Default::default() }.filter("Exports", &["csv"]);
         let open = request_options(FileDialogKind::Open, false, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Value::from("t1")));
         assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));
@@ -172,6 +172,9 @@ mod tests {
         assert_eq!(open_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
         assert!(!open_many.contains_key("current_name"));
         assert!(!open_many.contains_key("directory"));
+        let allow_dirs = options.clone().allow_directories(true);
+        let open_allow_dirs = request_options(FileDialogKind::Open, true, &allow_dirs, "t6");
+        assert!(!open_allow_dirs.contains_key("directory"));
         let folder = request_options(FileDialogKind::Folder, true, &options, "t4");
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));

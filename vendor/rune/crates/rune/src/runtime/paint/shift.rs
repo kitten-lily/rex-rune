@@ -7,6 +7,7 @@ use std::hash::Hasher;
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 use super::*;
+use crate::runtime::rect::{inset_edge, union};
 
 pub(super) const ANY_SEEN: u8 = 1 << 0;
 pub(super) const SHIFT_VIS: u8 = 1 << 1;
@@ -88,7 +89,7 @@ pub(super) struct ShiftPlan {
 
 #[inline(always)]
 pub(super) fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    union(a, b)
 }
 
 #[inline(always)]
@@ -144,14 +145,15 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && let (Some(spec), Some(laid)) = (&n.text, &n.text_layout)
     {
         let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
-        let pad = 2.0 * em * s + 2.0;
+        let pad = 2.0 * em * s + 2.0 + spec.effect_bleed_pt() * s;
         let flow = laid.view();
         let full_w = flow.full_width();
         let full_h = text_height(spec, flow, s);
+        let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, info.r, 1.0, s);
         let tb = [
-            info.r[0].min(info.r[2] - full_w) - pad,
+            er[0].min(info.r[2] - full_w) - pad,
             info.r[1].min(info.r[3] - full_h) - pad,
-            info.r[2].max(info.r[0] + full_w) + pad,
+            er[2].max(info.r[0] + full_w) + pad,
             info.r[3].max(info.r[1] + full_h) + pad,
         ];
         bounds = union_bounds(bounds, tb);
@@ -186,7 +188,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
 pub(super) fn reach(q: &Instance) -> [f32; 4] {
     let pad = if q.params[1] == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
-    let padded = [q.rect[0] - pad, q.rect[1] - pad, q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad];
+    let padded = inset_edge([q.rect[0], q.rect[1], q.rect[0] + q.rect[2], q.rect[1] + q.rect[3]], [-pad; 4]);
     q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
 
@@ -299,6 +301,7 @@ pub(super) fn plan(
     let mode = if (sr.flags & ANY_SEEN) == 0 {
         if (sr.flags & SHIFT_OFF) == 0
             || r.inst[0] != r.inst[1]
+            || r.images[0] != r.images[1]
             || r.hits[0] != r.hits[1]
             || r.wheel[0] != r.wheel[1]
             || r.help[0] != r.help[1]
@@ -415,7 +418,48 @@ fn shift_instance(q: &mut Instance, plan: &ShiftPlan) {
 }
 
 #[inline(always)]
-fn shift_drawn(old: [f32; 4], plan: &ShiftPlan, s: f32, pow2: bool) -> [f32; 4] {
+fn shift_offset(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
+    if delta == 0.0 {
+        old
+    } else if !pow2 && grid(old, s) == old {
+        grid(old + delta, s)
+    } else {
+        old + delta
+    }
+}
+
+#[inline(always)]
+fn shift_drawn(
+    old: [f32; 4],
+    h: &Inh,
+    plan: &ShiftPlan,
+    s: f32,
+    pow2: bool,
+    unsnapped: Option<(rune_motion::Rect, f32)>,
+) -> [f32; 4] {
+    if h.snap_off() {
+        if let Some((exact, row_h)) = unsnapped {
+            let mut raw = exact.edges();
+            raw[0] += h.dx;
+            raw[2] += h.dx;
+            raw[1] += h.dy;
+            raw[3] += h.dy;
+            if row_h >= 0.0 {
+                raw[3] = raw[1] + row_h;
+            }
+            let r_exact = raw.map(|v| v * s);
+            let screen_r = [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])];
+            return [
+                screen_r[0] / s,
+                screen_r[1] / s,
+                (screen_r[2] - screen_r[0]) / s,
+                (screen_r[3] - screen_r[1]) / s,
+            ];
+        }
+        let nx = if plan.ddx == 0.0 { old[0] } else { old[0] + plan.ddx };
+        let ny = if plan.ddy == 0.0 { old[1] } else { old[1] + plan.ddy };
+        return [nx, ny, old[2], old[3]];
+    }
     let nx = if plan.ddx == 0.0 { old[0] } else if pow2 { old[0] + plan.ddx } else { grid(old[0] + plan.ddx, s) };
     let ny = if plan.ddy == 0.0 { old[1] } else if pow2 { old[1] + plan.ddy } else { grid(old[1] + plan.ddy, s) };
     [nx, ny, old[2], old[3]]
@@ -435,7 +479,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     k.open.pop();
     let r = k.prev[o];
     let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-    let at = [rt.instances.len(), rt.hit.hits.len(), rt.hit.overlay_hits.len(), k.pages.len()];
+    let at = [rt.instances.len(), rt.hit.hits.len(), rt.hit.overlay_hits.len(), k.pages.len(), k.images.len()];
     let at_wheel = rt.hit.wheel_hits.len();
     let (at_help, at_drop) = (rt.hit.help_hits.len(), rt.hit.drop_hits.len());
 
@@ -466,6 +510,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         for &(page, texels) in &k.prev_pages[pages] {
             rt.text.touch_quad(page, texels);
         }
+        k.images.extend_from_slice(&k.prev_images[range(r.images)]);
         *glyph_count += (r.glyphs[1] - r.glyphs[0]) as usize;
     }
 
@@ -479,14 +524,18 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
     for d in 0..len {
         let idx = i + d;
         let old_idx = o + d;
-        let new_drawn = shift_drawn(k.drawn[old_idx], &plan, s, pow2);
-        rt.paint.drawn[idx] = new_drawn;
-
         let mut h = k.inh[old_idx];
-        h.dx += plan.ddx;
-        h.dy += plan.ddy;
-        h.rigid[0] += plan.ddx;
-        h.rigid[1] += plan.ddy;
+        h.dx = shift_offset(h.dx, plan.ddx, s, pow2);
+        h.dy = shift_offset(h.dy, plan.ddy, s, pow2);
+        h.rigid[0] = shift_offset(h.rigid[0], plan.ddx, s, pow2);
+        h.rigid[1] = shift_offset(h.rigid[1], plan.ddy, s, pow2);
+        let unsnapped = if h.snap_off() {
+            rt.scene.exact_rect(rt.tree.nodes[idx].id).map(|rect| (rect, rt.paint.row_h[idx]))
+        } else {
+            None
+        };
+        let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
+        rt.paint.drawn[idx] = new_drawn;
         let old_cold = h.cold;
         if has_hover || plan.group_rect_moved {
             let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
@@ -566,7 +615,12 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         let idx = i + d;
         let p = k.prev[o + d];
         let mut ps = k.prev_shift[o + d];
-        ps.origin = [ps.origin[0] + plan.ddx, ps.origin[1] + plan.ddy, ps.origin[2] + plan.ddx, ps.origin[3] + plan.ddy];
+        ps.origin = [
+            shift_offset(ps.origin[0], plan.ddx, s, pow2),
+            shift_offset(ps.origin[1], plan.ddy, s, pow2),
+            shift_offset(ps.origin[2], plan.ddx, s, pow2),
+            shift_offset(ps.origin[3], plan.ddy, s, pow2),
+        ];
         ps.bounds = [ps.bounds[0] + plan.ddx_px, ps.bounds[1] + plan.ddy_px, ps.bounds[2] + plan.ddx_px, ps.bounds[3] + plan.ddy_px];
         ps.cull = [ps.cull[0] + plan.ddx_px, ps.cull[1] + plan.ddy_px, ps.cull[2] + plan.ddx_px, ps.cull[3] + plan.ddy_px];
         let new_inh = if d == 0 {
@@ -598,6 +652,7 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             help: shift_range(p.help, r.help[0], at_help),
             drop: shift_range(p.drop, r.drop[0], at_drop),
             pages: shift_range(p.pages, r.pages[0], at[3]),
+            images: shift_range(p.images, r.images[0], at[4]),
             glyphs: shift_range(p.glyphs, r.glyphs[0], glyphs as usize),
             ..p
         };
@@ -666,9 +721,27 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     if rt.track_marks && rt.marks.get(range(now.inst)) != k.marks.get(range(was.inst)) { differ.push("marks"); }
     let len = k.end[r] as usize - r;
     let drawn_differ = (0..len).any(|d| {
-        let a = rt.paint.drawn[r + d];
-        let b = shift_drawn(k.drawn[o + d], &plan, s, pow2);
-        if pow2 { a != b } else { a[0] != b[0] || a[1] != b[1] || (a[2] - b[2]).abs() > 1e-4 || (a[3] - b[3]).abs() > 1e-4 }
+        let idx = r + d;
+        let old_idx = o + d;
+        let a = rt.paint.drawn[idx];
+        let mut h = k.inh[old_idx];
+        let snap_off = h.snap_off();
+        let on_grid = pow2 || (grid(h.dx, s) == h.dx && grid(h.dy, s) == h.dy);
+        let unsnapped = if snap_off {
+            h.dx = shift_offset(h.dx, plan.ddx, s, pow2);
+            h.dy = shift_offset(h.dy, plan.ddy, s, pow2);
+            rt.scene.exact_rect(rt.tree.nodes[idx].id).map(|rect| (rect, rt.paint.row_h[idx]))
+        } else {
+            None
+        };
+        let b = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
+        if snap_off {
+            if on_grid { a != b } else { (0..4).any(|e| (a[e] - b[e]).abs() > 1e-4) }
+        } else if pow2 {
+            a != b
+        } else {
+            a[0] != b[0] || a[1] != b[1] || (a[2] - b[2]).abs() > 1e-4 || (a[3] - b[3]).abs() > 1e-4
+        }
     });
     if drawn_differ || rt.paint.drawn_scale[r..r + len] != k.drawn_scale[o..o + len] || rt.paint.seen[r..r + len] != k.seen[o..o + len] {
         differ.push("drawn rects");
@@ -685,6 +758,7 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
     if rt.hit.overlay_hits[range(now.overlay)] != k.overlay[range(was.overlay)] { differ.push("overlay hits"); }
     if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
     if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
+    if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
     if !differ.is_empty() {
         let path = rt.tree.nodes[r].path.as_str();
         rt.paint.keep.record_mismatch(true, path, &differ);
@@ -700,3 +774,6 @@ mod reach_tests;
 #[cfg(test)]
 #[path = "shift_shadow_tests.rs"]
 mod shadow_tests;
+#[cfg(test)]
+#[path = "shift_unsnapped_tests.rs"]
+mod unsnapped_tests;

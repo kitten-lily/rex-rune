@@ -992,6 +992,7 @@ fn commands_downloads_opens_the_popover_with_nothing_running() {
     let (mut ws, _rx, _dir) = workspace_13();
     ws.picker(false);
     ws.panel.as_mut().unwrap().inputs[0] = rune::TextEdit::new("downloads");
+    ws.query_changed();
     let index = ws
         .entries()
         .iter()
@@ -1621,6 +1622,8 @@ fn deep_folder() -> (Folder, PathBuf) {
 #[test]
 fn a_deep_folder_is_cut_in_the_middle_in_the_save_in_line_and_in_a_saved_row() {
     let (_root, deep) = deep_folder();
+    // As the app writes it: with a tilde when the run's TMPDIR is under HOME.
+    let full = full_folder_display(&deep);
     let (mut ws, rx, _dir) = workspace_13();
     ws.settings.downloads.directory = Some(deep.display().to_string());
     pane_menu_download(&mut ws, "block:b");
@@ -1632,12 +1635,12 @@ fn a_deep_folder_is_cut_in_the_middle_in_the_save_in_line_and_in_a_saved_row() {
         "Save in line: {line}"
     );
     assert!(
-        !shows(&rt, &deep.display().to_string()),
+        !shows(&rt, &full),
         "the full path is not a line of the dialog"
     );
     assert_eq!(
         label_of(&rt, "save-in").map(|(_, label)| label),
-        Some(format!("Save in {}", deep.display())),
+        Some(format!("Save in {full}")),
         "the accessible name keeps all of it"
     );
     press(&mut rt, Key::Escape);
@@ -1659,8 +1662,9 @@ fn a_deep_folder_is_cut_in_the_middle_in_the_save_in_line_and_in_a_saved_row() {
         ))
     });
     let state = element_text(&rt, "download-state:1").concat();
+    let root = if full.starts_with('~') { "~/" } else { "/" };
     assert!(
-        state.starts_with("test-0 · Saved to /")
+        state.starts_with(&format!("test-0 · Saved to {root}"))
             && state.contains('…')
             && state.ends_with("final-scans"),
         "{state}"

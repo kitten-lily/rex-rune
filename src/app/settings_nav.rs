@@ -2,13 +2,16 @@
 //! Existing sections plus Advanced font settings; no placeholder pages or shortcut action search.
 //! The row registry is read from settings_kit's labelled rows, not a second copy of UI text.
 use super::{
+    matching,
     panel::{PanelKind, SettingsSection},
     theme::*,
     workspace::Workspace,
 };
+use rex_rune::fuzzy;
 use rune::{El, Key, KeyEvent, SpringPair, TextEdit, Transition, Tx, el};
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -127,18 +130,23 @@ struct Indexed {
 pub struct Hit {
     pub page: Page,
     pub label: String,
+    /// The bytes of `label` the search matched.
+    pub highlights: Vec<Range<usize>>,
     /// The section containing a row; empty for a page result.
     pub place: String,
     /// The hit is a row of `page`, to mark once the page shows.
     pub row: bool,
 }
 
-/// The row a search landed on, marked until `until`.
+/// The row a search landed on, marked until `until`. Once the mark is off, the row keeps an
+/// empty slot in its place until the page changes, so the row's other children keep their
+/// element paths and a control being used keeps the keyboard.
 #[derive(Clone, Debug)]
 struct Found {
     page: Page,
     label: String,
     until: Instant,
+    lit: bool,
 }
 
 /// Where Settings is, where it has been, and its search.
@@ -266,16 +274,26 @@ thread_local! {
 }
 
 enum Pass {
-    /// To be drawn, with the label of the row to mark and whether it has been.
-    Draw(Option<(String, bool)>),
+    /// To be drawn, with the row a search landed on.
+    Draw(Option<Landed>),
     /// To be read for the search index: its rows so far, and where the rows under the next
     /// heading start.
     Read(Vec<(String, String, String)>, usize),
 }
 
+/// The row a search landed on, as a page is drawn: its label, whether its mark is still on,
+/// and whether the row has been drawn yet.
+struct Landed {
+    label: String,
+    lit: bool,
+    drawn: bool,
+}
+
 /// Whether the next labelled row will be marked. Its helper needs primary ink on the tint.
 pub fn will_mark(label: &str) -> bool {
-    PASS.with_borrow(|pass| matches!(pass, Pass::Draw(Some((found, false))) if found == label))
+    PASS.with_borrow(|pass| {
+        matches!(pass, Pass::Draw(Some(landed)) if landed.lit && !landed.drawn && landed.label == label)
+    })
 }
 
 /// Every labelled row of a Settings page passes through here as it is built (`setting` and
@@ -289,9 +307,11 @@ pub fn row(label: &str, helper: &str, frame: El) -> El {
             }
             frame
         }
-        Pass::Draw(Some((found, marked))) if !*marked && found.as_str() == label => {
-            *marked = true;
-            frame.child(mark())
+        Pass::Draw(Some(landed)) if !landed.drawn && landed.label == label => {
+            landed.drawn = true;
+            // The mark and the slot it leaves are the row's first child either way, so the
+            // words and the control after them keep their paths when the mark goes.
+            frame.child(if landed.lit { mark() } else { slot() })
         }
         Pass::Draw(_) => frame,
     })
@@ -332,6 +352,11 @@ fn mark() -> El {
         .transition(Transition::opacity().springs(SpringPair::new(SNAPPY, POP)))
 }
 
+/// What the mark leaves on its row once its time is up: out of flow, empty and inert.
+fn slot() -> El {
+    el().pin(Some(3.), Some(3.), Some(3.), Some(3.)).inert()
+}
+
 /// `page`'s rows, by building it.
 fn read(s: &Workspace, page: Page) -> Vec<Indexed> {
     // Shortcuts owns its own filter; this search links to the page, never bypasses it.
@@ -363,7 +388,11 @@ pub fn draw(s: &Workspace, page: Page) -> El {
         .found
         .as_ref()
         .filter(|found| found.page == page)
-        .map(|found| (found.label.clone(), false));
+        .map(|found| Landed {
+            label: found.label.clone(),
+            lit: found.lit,
+            drawn: false,
+        });
     PASS.set(Pass::Draw(found));
     let body = super::settings_view::body(s, page);
     PASS.set(Pass::Draw(None));
@@ -371,54 +400,106 @@ pub fn draw(s: &Workspace, page: Page) -> El {
 }
 
 /// How well `query` (lower case; `words` are its parts) finds something named `label` that
-/// also carries `more`: lower is better, None is no match.
-fn rank(query: &str, words: &[&str], label: &str, more: &str) -> Option<u8> {
-    let label = label.to_lowercase();
+/// also carries `more`: lower is better, None is no match. With it, where a fuzzy match sorts
+/// among equals, and the bytes of `label` to highlight.
+fn rank(
+    query: &str,
+    words: &[&str],
+    label: &str,
+    more: &str,
+) -> Option<(u8, matching::Key, Vec<Range<usize>>)> {
+    let shown = label;
+    let label = fuzzy::fold(label);
     let named: Vec<&str> = label
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
+    // Settings' labels are long and many: letters scattered after a skip must each start a
+    // word, or a search for one setting lists others.
+    let initials = |query: &str| {
+        fuzzy::match_crisp(query, shown).filter(|found| found.contiguous || found.word_starts)
+    };
+    let whole = initials(query);
+    // More words than a query has characters to match are not matched one by one.
+    let each: Vec<Option<fuzzy::Match>> = if words.len() <= fuzzy::MAX_QUERY_CHARS {
+        words.iter().map(|word| initials(word)).collect()
+    } else {
+        vec![None; words.len()]
+    };
+    let lit = || match &whole {
+        Some(found) => found.ranges(shown),
+        None => fuzzy::merge_ranges(
+            each.iter()
+                .flatten()
+                .flat_map(|f| f.ranges(shown))
+                .collect(),
+        ),
+    };
+    let plain = (std::cmp::Reverse(0), 0, 0);
     // The label begins with the query, or holds its words whole and in order: `font` finds
     // `Terminal font` as well as it finds `Font size`.
-    if label.starts_with(query)
+    let tier = if label.starts_with(query)
         || named
             .windows(words.len())
             .any(|run| run.iter().zip(words).all(|(word, typed)| word == typed))
     {
-        return Some(0);
-    }
-    if named.iter().any(|word| word.starts_with(query)) {
-        return Some(1);
-    }
-    if label.contains(query) {
-        return Some(2);
-    }
-    if words.iter().all(|word| label.contains(word)) {
-        return Some(3);
-    }
-    let more = more.to_lowercase();
-    words
-        .iter()
-        .all(|word| label.contains(word) || more.contains(word))
-        .then_some(4)
+        0
+    } else if named.iter().any(|word| word.starts_with(query)) {
+        1
+    } else if label.contains(query) {
+        2
+    } else if words.iter().all(|word| label.contains(word)) {
+        3
+    } else if let Some(found) = &whole {
+        // The label's letters in order, as an abbreviation: `fsize` finds Font size.
+        let key = fuzzy::rank_key(found, shown.chars().count());
+        return Some((4, key, lit()));
+    } else if each.iter().all(Option::is_some) {
+        let score = each
+            .iter()
+            .flatten()
+            .fold(0i32, |sum, f| sum.saturating_add(f.score));
+        let span = each
+            .iter()
+            .flatten()
+            .fold(0usize, |sum, f| sum.saturating_add(f.span));
+        let key = (std::cmp::Reverse(score), span, shown.chars().count());
+        return Some((4, key, lit()));
+    } else {
+        // Words the row's helper, section or page hold are not on screen, so they are found
+        // as typed.
+        let more = fuzzy::fold(more);
+        if !words
+            .iter()
+            .zip(&each)
+            .all(|(word, found)| found.is_some() || more.contains(word))
+        {
+            return None;
+        }
+        5
+    };
+    Some((tier, plain, lit()))
 }
 
 /// Pages by title and keywords, rows by label, helper and section. Best match first;
 /// equal ranks keep the sidebar order and each page's row order.
 fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
-    let query = query.trim().to_lowercase();
+    let query = fuzzy::fold(query.trim());
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
     for page in Page::all() {
-        if let Some(rank) = rank(&query, &words, page.title(), keywords(page, ssh_available)) {
+        if let Some((rank, key, highlights)) =
+            rank(&query, &words, page.title(), keywords(page, ssh_available))
+        {
             hits.push((
-                rank,
+                (rank, key),
                 Hit {
                     page,
                     label: page.title().into(),
+                    highlights,
                     place: String::new(),
                     row: false,
                 },
@@ -433,12 +514,13 @@ fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
             continue;
         }
         let more = format!("{} {} {}", found.helper, found.heading, found.page.title());
-        if let Some(rank) = rank(&query, &words, &found.label, &more) {
+        if let Some((rank, key, highlights)) = rank(&query, &words, &found.label, &more) {
             hits.push((
-                rank,
+                (rank, key),
                 Hit {
                     page: found.page,
                     label: found.label.clone(),
+                    highlights,
                     place: found.page.title().into(),
                     row: true,
                 },
@@ -571,6 +653,7 @@ impl Workspace {
             page: hit.page,
             label,
             until: Instant::now() + MARKED_FOR,
+            lit: true,
         });
         if hit.row {
             tx.scroll_center("settings-found");
@@ -578,16 +661,25 @@ impl Workspace {
         }
     }
 
-    /// Take the mark off the row a search landed on once its time is up.
+    /// Take the mark off the row a search landed on once its time is up. The row keeps the
+    /// mark's slot while Settings stays on its page.
     pub fn poll_settings(&mut self, now: Instant, tx: &mut Tx) -> bool {
-        let Some(found) = &self.settings_nav.found else {
+        let open = self.settings_open();
+        let Some(found) = &mut self.settings_nav.found else {
             return false;
         };
-        if now < found.until && self.settings_open() {
+        if !open {
+            self.settings_nav.found = None;
+            return true;
+        }
+        if !found.lit {
+            return false;
+        }
+        if now < found.until {
             tx.wake_after(found.until - now);
             return false;
         }
-        self.settings_nav.found = None;
+        found.lit = false;
         true
     }
 
@@ -771,5 +863,52 @@ mod tests {
             search(&index, "identityagent", false).is_empty(),
             "IdentityAgent alias must not match when SSH is unavailable"
         );
+    }
+
+    #[test]
+    fn search_finds_a_label_by_its_initials_after_the_named_rows() {
+        let index = [
+            Indexed {
+                page: TERMINAL,
+                heading: "Typography".into(),
+                label: "Font size".into(),
+                helper: String::new(),
+            },
+            Indexed {
+                page: TERMINAL,
+                heading: "Selection".into(),
+                label: "Copy on selection".into(),
+                helper: String::new(),
+            },
+            Indexed {
+                page: TERMINAL,
+                heading: "Typography".into(),
+                label: "Fallback order".into(),
+                helper: "Also font size.".into(),
+            },
+        ];
+        let found = search(&index, "fsize", true);
+        let labels: Vec<&str> = found.iter().map(|hit| hit.label.as_str()).collect();
+        assert_eq!(labels, ["Font size"]);
+        let lit: Vec<&str> = found[0]
+            .highlights
+            .iter()
+            .map(|r| &found[0].label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["F", "size"]);
+        // Letters after a skip must start words: osc is not Copy On SeleCtion.
+        assert!(search(&index, "osc", true).is_empty());
+        // A word the label holds is lit; one only the helper holds is not.
+        let found = search(&index, "fallback font", true);
+        let row = found
+            .iter()
+            .find(|hit| hit.label == "Fallback order")
+            .expect("the row");
+        let lit: Vec<&str> = row
+            .highlights
+            .iter()
+            .map(|r| &row.label[r.clone()])
+            .collect();
+        assert_eq!(lit, ["Fallback"]);
     }
 }

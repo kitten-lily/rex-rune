@@ -41,7 +41,7 @@ mod win32;
 #[cfg(target_os = "windows")]
 use win32 as host;
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{enter_menu_loop, layout, turns};
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -335,7 +335,8 @@ impl FieldMenuContext {
 }
 
 /// A text field's context-menu request handed to [`App::on_field_menu`](crate::App::on_field_menu)
-/// on platforms where [`popup_menu_supported`] is false (such as Linux).
+/// on platforms where [`popup_menu_supported`] is false (such as Linux), or on macOS and Windows
+/// when [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) is enabled.
 ///
 /// Inspect [`Self::menu`] with [`PopupMenu::entries`] to build an in-window menu at
 /// [`Self::point`], then answer with [`Tx::resolve_field_menu`](crate::Tx::resolve_field_menu).
@@ -459,6 +460,26 @@ impl Tx {
         let on_pick: PickFn = Box::new(move |s, picked, tx| {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
+        });
+        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+    }
+
+    /// [`Self::popup_menu`] delivering the active state via [`StateAccess`](crate::StateAccess)
+    /// so non-generic handlers can open native pop-up menus without naming `S`.
+    ///
+    /// Preserves the exact take-once request cell semantics of [`Self::popup_menu`]: `on_pick`
+    /// runs at most once per request, receiving `Some(id)` on pick or `None` on dismissal or when
+    /// the menu cannot open. Call [`StateAccess::cast`](crate::StateAccess::cast) inside
+    /// `on_pick` to skip cleanly if a playground stage has been dropped.
+    pub fn popup_menu_erased(
+        &mut self,
+        menu: PopupMenu,
+        anchor: impl Into<PopupAnchor>,
+        on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
+    ) {
+        let on_pick: PickFn = Box::new(move |s, picked, tx| {
+            on_pick(crate::states::StateAccess::new(s), picked, tx);
         });
         let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
         self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
@@ -659,8 +680,8 @@ impl Presenter {
             let Some(show) = rt.take_popup() else { return redraw };
             redraw = true;
             if let (Some(show), Some(window)) = (show, window) {
-                // As dark as what the window draws, which may not be the system's appearance.
-                let dark = rt.backdrop_dark().unwrap_or(rt.env.system_dark);
+                // Match an opaque root fill when present; otherwise honor the window's effective ColorScheme.
+                let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
                 if host::show(window, show, dark, session.clone(), self.wake.clone()) {
                     self.session = Some(session);

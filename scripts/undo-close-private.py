@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify the production undo-close worker on disposable API 21 and API 13 servers.
+"""Verify the production undo-close worker on disposable API 21, API 13 and API 37 servers.
 
 Build `cargo build --locked --no-default-features --example undo_close_probe`.
-Pass that executable and both exact Rex server executables. No default Rex, HOME,
-socket, or interactive desktop is used.
+Pass that executable and the exact Rex server executables: an API 21 server, optionally an
+API 13 server, and with --api37 an API 37 server, where closes carry `undoable_for_secs`.
+No default Rex, HOME, socket, or interactive desktop is used.
 """
 import argparse
 import os
@@ -59,10 +60,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("probe", type=Path)
     parser.add_argument("api21", type=Path)
-    parser.add_argument("api13", type=Path)
+    parser.add_argument("api13", type=Path, nargs="?")
+    parser.add_argument("--api37", type=Path)
     args = parser.parse_args()
-    probe, api21, api13 = (p.resolve(strict=True) for p in (args.probe, args.api21, args.api13))
-    if Path("/usr/bin/rex") in (args.api21.absolute(), args.api13.absolute(), api21, api13):
+    servers = [(args.api21, 21), (args.api13, 13), (args.api37, 37)]
+    servers = [(path, revision) for path, revision in servers if path is not None]
+    resolved = [(path.resolve(strict=True), revision) for path, revision in servers]
+    if Path("/usr/bin/rex") in [path.absolute() for path, _ in servers] + [p for p, _ in resolved]:
         parser.error("pass the disposable server binaries, not the installed Rex")
-    run(probe, api21, 21)
-    run(probe, api13, 13)
+    probe = args.probe.resolve(strict=True)
+    for rex, revision in resolved:
+        run(probe, rex, revision)

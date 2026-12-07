@@ -51,6 +51,10 @@ fn named_logical_name(key: &Key) -> Option<String> {
             Key::PageDown => "page_down",
             Key::Escape => "escape",
             Key::Tab => "tab",
+            // Named after what the key does, not where it sits: with `caps:swapescape` the
+            // Escape key switches Caps Lock and must never reach a program as Escape.
+            Key::CapsLock => "caps_lock",
+            Key::NumLock => "num_lock",
             Key::Function(n) => return Some(format!("f{n}")),
             _ => return None,
         }
@@ -169,7 +173,10 @@ pub fn payload(
     } else {
         typed
     };
+    // A lock key types nothing, whatever character its physical key would type alone.
+    let lock = matches!(ev.key, Key::CapsLock | Key::NumLock);
     let unshifted = base
+        .filter(|_| !lock)
         .or_else(|| match &ev.key {
             Key::Command(c) => Some(c.to_ascii_lowercase()),
             Key::Text(t) if t.chars().count() == 1 && !ev.mods.shift => t.chars().next(),
@@ -204,7 +211,7 @@ pub fn option_composed(payload: &mut Value) {
     });
 }
 
-/// Explicit, layout-free pane.send_key: use the regular payload builder for both edges,
+/// Layout-free key press and release: use the regular payload builder for both edges,
 /// never a US shifted-character table. Physical spellings carry no invented text.
 pub fn synthesize(spelling: &str) -> Option<[Value; 2]> {
     use rex_rune::keymap::{Chord, Key as K};

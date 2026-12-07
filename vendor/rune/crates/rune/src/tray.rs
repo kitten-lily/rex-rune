@@ -1,19 +1,24 @@
 //! A system tray icon with a flat menu: StatusNotifierItem and `com.canonical.dbusmenu` over
 //! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
-//! message-only window on Windows. A primary click sends [`TrayEvent::Activate`]; a secondary
-//! click (or Control-click on macOS) opens the menu, whose picks send [`TrayEvent::Menu`].
-//! Dropping the [`Tray`] removes the icon.
+//! hidden top-level window on Windows. By default a primary click sends [`TrayEvent::Activate`]
+//! and a secondary click (or Control-click on macOS, or keyboard `WM_CONTEXTMENU` on Windows)
+//! sends [`TrayEvent::MenuOpened`] before opening the menu, whose picks send [`TrayEvent::Menu`];
+//! [`TraySpec::menu_on_primary_click`] opts into opening the menu on a primary click whenever the
+//! menu is non-empty. Dropping the [`Tray`] removes the icon.
 //!
 //! Linux and Windows run each tray on its own thread, so it needs no event loop of the app's
 //! and answers while the app's window is closed. On macOS [`Tray::new`] must run on the main
 //! thread (and works while every window is hidden, including in an accessory app), while
-//! [`Tray::set_menu`], [`Tray::set_tooltip`], [`Tray::set_icon`], [`Tray::set_icon_name`],
-//! [`Tray::set_title`], [`Tray::set_highlighted`], [`Tray::rect`] and dropping [`Tray`] may
-//! happen from any thread.
+//! [`Tray::set_menu`], [`Tray::set_tooltip`], [`Tray::set_accessibility_label`],
+//! [`Tray::set_icon`], [`Tray::set_icon_name`], [`Tray::set_title`], [`Tray::set_highlighted`],
+//! [`Tray::rect`] and dropping [`Tray`] may happen from any thread.
 //!
 //! Linux shows the icon only where a tray host runs (KDE, waybar, most bars; GNOME needs an
 //! extension). Without one, [`Tray::new`] still succeeds and the icon appears once a host
-//! starts. The Linux backend needs the default `dbus` feature.
+//! starts; call [`Tray::host_shown`] or listen for [`TrayEvent::HostChanged`] to tell whether a
+//! host currently displays it. On Windows, if initial registration fails while Explorer is
+//! unavailable, the hidden top-level window stays alive and registers automatically once
+//! `TaskbarCreated` arrives. The Linux backend needs the default `dbus` feature.
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
@@ -26,36 +31,23 @@ mod native;
 #[cfg(target_os = "windows")]
 #[path = "tray/win32.rs"]
 mod native;
+#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[path = "tray/sni_state.rs"]
+mod sni_state;
+#[cfg(any(target_os = "windows", test))]
+#[path = "tray/win32_state.rs"]
+mod win32_state;
 
-/// The icon as straight (not premultiplied) RGBA rows, `width × height × 4` bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrayIcon {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
-    pub(crate) template: bool,
-}
-impl TrayIcon {
-    pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        Self { width, height, rgba: pixels, template: false }
-    }
-
-    /// Marks the icon as a macOS template image (`NSImage.isTemplate`).
-    ///
-    /// Template images use their alpha channel as a mask so macOS tints the glyph for light and
-    /// dark menu bars. Ignored on other platforms. Defaults to `false`.
-    ///
-    /// ```
-    /// use rune::TrayIcon;
-    ///
-    /// let icon = TrayIcon::rgba(32, 32, vec![0; 32 * 32 * 4]).template(true);
-    /// # let _ = icon;
-    /// ```
-    pub fn template(mut self, template: bool) -> Self {
-        self.template = template;
-        self
-    }
-}
+#[path = "tray/icon.rs"]
+mod icon;
+pub use icon::TrayIcon;
+#[cfg(test)]
+use icon::{MAX_PNG_SIDE, scaled_icon_size};
+#[cfg(target_os = "macos")]
+use icon::TrayBitmapRef;
+#[cfg(any(target_os = "windows", test))]
+use icon::select_bitmap_for_size;
+use icon::validate_icon;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -130,29 +122,62 @@ pub enum TrayEvent {
     /// The icon's primary click. `token` is the XDG activation token a Wayland tray host hands
     /// over with it, for showing a window with focus.
     Activate { token: Option<String> },
+    /// The tray's context menu is about to open.
+    ///
+    /// Calling [`Tray::set_menu`] synchronously from this callback updates the items before the
+    /// menu is shown on macOS, Windows, and Linux hosts that invoke `com.canonical.dbusmenu`
+    /// `AboutToShow`.
+    MenuOpened,
     /// A menu item's `id`.
     Menu(String),
+    /// Whether a tray host is currently showing the icon resolved or changed.
+    ///
+    /// Emitted only when [`Tray::host_shown`] transitions to a new `Some(bool)` value (including
+    /// the initial `None -> Some(bool)` resolution on Linux). On Windows, emitted when an icon
+    /// transitions between pending and registered (for example after `TaskbarCreated`). Never
+    /// emitted on macOS, where [`Tray::host_shown`] is `Some(true)` from construction.
+    HostChanged(bool),
 }
 
 #[derive(Clone, Debug)]
 #[cfg_attr(not(all(target_os = "linux", feature = "dbus")), allow(dead_code))]
 pub struct TraySpec {
-    /// A stable application id (Linux `Id`).
+    /// A stable application id (Linux `Id`, macOS `NSStatusBarButton.accessibilityIdentifier`).
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) tooltip: String,
     pub(crate) icon_name: String,
     pub(crate) icon: TrayIcon,
     pub(crate) menu: Vec<TrayItem>,
+    pub(crate) menu_on_primary_click: bool,
 }
 impl TraySpec {
     pub fn new(id: impl Into<String>, title: impl Into<String>, icon: TrayIcon) -> Self {
-        Self { id: id.into(), title: title.into(), tooltip: String::new(), icon_name: String::new(), icon, menu: Vec::new() }
+        Self {
+            id: id.into(),
+            title: title.into(),
+            tooltip: String::new(),
+            icon_name: String::new(),
+            icon,
+            menu: Vec::new(),
+            menu_on_primary_click: false,
+        }
     }
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self { self.tooltip = tooltip.into(); self }
     /// A freedesktop icon theme name (Linux `IconName`) a host may draw instead of the pixels.
     pub fn icon_name(mut self, name: impl Into<String>) -> Self { self.icon_name = name.into(); self }
     pub fn menu(mut self, menu: Vec<TrayItem>) -> Self { self.menu = menu; self }
+    /// Opens the tray menu on a primary click while the menu is non-empty, instead of sending
+    /// [`TrayEvent::Activate`].
+    ///
+    /// Off by default. When enabled and the menu has items, a primary click opens the native
+    /// menu (on mouse-down on macOS, on button-up on Windows, and via `ItemIsMenu = true` on
+    /// Linux StatusNotifierItem hosts). When the menu is empty, a primary click still sends
+    /// [`TrayEvent::Activate`].
+    pub fn menu_on_primary_click(mut self, enabled: bool) -> Self {
+        self.menu_on_primary_click = enabled;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,17 +211,6 @@ pub(crate) fn remove_all() {
     native::remove_all();
 }
 
-pub(super) fn validate_icon(icon: &TrayIcon) -> Result<(), TrayError> {
-    let expected = usize::try_from(icon.width)
-        .ok()
-        .and_then(|w| usize::try_from(icon.height).ok()?.checked_mul(w))
-        .and_then(|pixels| pixels.checked_mul(4));
-    if expected != Some(icon.rgba.len()) {
-        return Err(TrayError::Backend("tray icon size doesn't match its pixels".into()));
-    }
-    Ok(())
-}
-
 impl Tray {
     pub fn new(spec: TraySpec, on_event: impl Fn(TrayEvent) + Send + Sync + 'static) -> Result<Self, TrayError> {
         validate_icon(&spec.icon)?;
@@ -216,6 +230,31 @@ impl Tray {
         self.native.set_tooltip(tooltip.into());
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         let _ = tooltip;
+    }
+
+    /// Updates the tray item's accessibility label without adding visible text beside the icon.
+    ///
+    /// Pass an empty string to clear it. Callable from any thread.
+    ///
+    /// - macOS: updates `NSStatusBarButton`'s `accessibilityLabel` (passing `None` when empty)
+    ///   and keeps the icon image's `accessibilityDescription` in sync across future
+    ///   [`Tray::set_icon`] calls.
+    /// - Windows: used as the notification icon's tooltip text (which Narrator reads) while
+    ///   [`Tray::set_tooltip`] is empty; a non-empty tooltip takes precedence.
+    /// - Linux StatusNotifierItem and other platforms: no-op (hosts read `Title` and `ToolTip`).
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// tray.set_accessibility_label("Agent unavailable");
+    /// ```
+    pub fn set_accessibility_label(&self, label: impl Into<String>) {
+        #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
+        self.native.set_accessibility_label(label.into());
+        #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
+        let _ = label;
     }
 
     /// Replaces the tray icon while running, without recreating the tray item.
@@ -329,6 +368,36 @@ impl Tray {
         #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
         { None }
     }
+
+    /// Returns whether a system tray host is currently showing the icon, or `None` while unknown.
+    ///
+    /// - Linux (`dbus` feature): `None` until the initial `org.kde.StatusNotifierWatcher`
+    ///   registration and `IsStatusNotifierHostRegistered` query completes, then `Some(true)` when
+    ///   a watcher is on the session bus with a registered host and `Some(false)` otherwise.
+    ///   Subsequent changes also fire [`TrayEvent::HostChanged`].
+    /// - Windows: `Some(true)` once `Shell_NotifyIconW(NIM_ADD, ...)` succeeds, or `Some(false)`
+    ///   while waiting for Explorer (`TaskbarCreated`). Transitions fire [`TrayEvent::HostChanged`].
+    /// - macOS: always `Some(true)` (the `NSStatusItem` is registered synchronously in
+    ///   [`Tray::new`]).
+    /// - Other platforms: `None`.
+    ///
+    /// ```no_run
+    /// use rune::{Tray, TrayIcon, TraySpec};
+    ///
+    /// let icon = TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]);
+    /// let tray = Tray::new(TraySpec::new("dev.rune.app", "App", icon), |_| {}).unwrap();
+    /// if tray.host_shown() == Some(false) {
+    ///     // No tray host is showing the icon; keep a window open as fallback.
+    /// }
+    /// ```
+    pub fn host_shown(&self) -> Option<bool> {
+        #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "windows"))]
+        { self.native.host_shown() }
+        #[cfg(target_os = "macos")]
+        { Some(true) }
+        #[cfg(not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows")))]
+        { None }
+    }
 }
 
 /// Escapes a tray menu label so Win32 `AppendMenuW` shows it literally: `&` would underline the
@@ -416,6 +485,8 @@ impl DbusMenu {
     }
 
     pub(super) fn revision(&self) -> u32 { self.revision }
+
+    pub(super) fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     pub(super) fn ids(&self) -> impl Iterator<Item = i32> + '_ {
         self.entries.iter().map(|entry| entry.id)
@@ -549,20 +620,26 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
     if width == 0 || height == 0 || !bar_thickness.is_finite() || bar_thickness <= 0.0 {
         return None;
     }
-    let pt_w = bar_thickness * (f64::from(width) / f64::from(height));
+    let pt_w = (bar_thickness * f64::from(width)) / f64::from(height);
     pt_w.is_finite().then_some((pt_w, bar_thickness))
+}
+
+/// Resolves the logical point size `(width, height)` for a macOS `NSImage`: uses
+/// `icon.point_size` when explicitly set, otherwise sizes the primary bitmap's aspect ratio to
+/// `bar_thickness`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn macos_resolved_point_size(icon: &TrayIcon, bar_thickness: f64) -> Option<(f64, f64)> {
+    if let Some(size) = icon.point_size {
+        let (w, h) = size.as_f64();
+        return (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+    }
+    macos_icon_point_size(icon.width, icon.height, bar_thickness)
 }
 
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
-    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(straight_rgba.as_chunks::<4>().0.iter()) {
-        let a = u32::from(src[3]);
-        dst[0] = ((u32::from(src[0]) * a + 127) / 255) as u8;
-        dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;
-        dst[2] = ((u32::from(src[2]) * a + 127) / 255) as u8;
-        dst[3] = src[3];
-    }
+    crate::pixels::premultiply(straight_rgba, out);
 }
 
 /// What a macOS status-bar click should trigger.
@@ -571,6 +648,24 @@ pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
 pub(super) enum MacClickAction {
     Activate,
     ShowMenu,
+}
+
+/// Whether a primary click on the tray icon opens the native menu instead of sending
+/// [`TrayEvent::Activate`]. Holds only when `menu_on_primary_click` is enabled and the menu has
+/// at least one item.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(super) fn primary_click_opens_menu(menu_on_primary_click: bool, has_items: bool) -> bool {
+    menu_on_primary_click && has_items
+}
+
+/// Resolves the Win32 `NOTIFYICONDATAW::szTip` text: a non-empty tooltip wins, otherwise falls
+/// back to the accessibility label (which Narrator reads).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_resolved_tip<'a>(tooltip: &'a str, accessibility_label: &'a str) -> &'a str {
+    if !tooltip.is_empty() { tooltip } else { accessibility_label }
 }
 
 /// Primary click activates; secondary click or Control-click opens the tray menu.

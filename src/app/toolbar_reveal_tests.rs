@@ -37,13 +37,16 @@ fn drawn(
 ) {
     let (mut ws, host) = tabbed_workspace(active);
     ws.settings.interface.toolbar = toolbar;
+    // The window opens at the size it last kept, so the first layout starts no resize save
+    // and a slow run that outlives the save's one-second settle writes nothing.
+    ws.settings.window_size = Some([1024., 700.]);
     let (sender, sent) = flume::unbounded();
     for block in ["block:a", "block:b", "block:c"] {
         framed_terminal(&mut ws, block, &sender, b"$ make\r\nok");
     }
-    let mut rt = runtime(ws);
-    rt.poll = Some(crate::app::poll);
+    let mut rt = polled_runtime(ws);
     settle(&mut rt);
+    assert_eq!(rt.state.resized, None, "no window size save is pending");
     (rt, host, sent)
 }
 

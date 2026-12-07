@@ -317,8 +317,10 @@ pub struct Frame {
     pub cursor_shape: CursorShape,
     /// The program asked for mouse reports (DEC 9, 1000, 1002 or 1003).
     pub mouse_tracking: bool,
-    /// True on the alternate screen or if screen facts were not sampled.
+    /// The terminal is using its alternate screen.
     pub alt_screen: bool,
+    /// Alternate-screen wheel turns may be translated to arrow keys (DEC 1007).
+    pub alternate_scroll: bool,
     pub viewport_active: bool,
     /// Server stream position, independent of local redraws.
     pub output_position: u64,
@@ -512,8 +514,8 @@ impl Renderer {
                 _ => CursorShape::Block,
             },
             mouse_tracking: terminal.is_mouse_tracking()?,
-            // A frame without opt-in screen facts is never eligible.
-            alt_screen: true,
+            alt_screen: terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate,
+            alternate_scroll: terminal.mode(Mode::ALT_SCROLL)?,
             viewport_active: false,
             output_position: 0,
             acked_input: 0,
@@ -612,6 +614,28 @@ fn hyperlink(terminal: &Terminal, at: (u16, u16), uri: &mut Vec<u8>) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_modes_follow_screen_and_dec_mode_changes_without_local_echo() {
+        let mut terminal = Terminal::new(Default::default()).unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        for (output, alternate, alternate_scroll, mouse) in [
+            ("", false, true, false),
+            ("\x1b[?1049h", true, true, false),
+            ("\x1b[?1007l", true, false, false),
+            ("\x1b[?1000h", true, false, true),
+            ("\x1b[?1007h", true, true, true),
+            ("\x1b[?1000l", true, true, false),
+            ("\x1b[?1049l", false, true, false),
+        ] {
+            terminal.vt_write(output.as_bytes());
+            let frame = renderer.frame(&terminal).unwrap();
+            assert_eq!(frame.alt_screen, alternate, "{output:?}");
+            assert_eq!(frame.alternate_scroll, alternate_scroll, "{output:?}");
+            assert_eq!(frame.mouse_tracking, mouse, "{output:?}");
+        }
+    }
+
     #[test]
     fn word_and_line_selection_preserve_paths_unicode_and_wide_cells() {
         let mut terminal = Terminal::new(ghostty_vt::TerminalOptions {

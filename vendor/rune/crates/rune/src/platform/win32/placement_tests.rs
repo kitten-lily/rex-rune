@@ -105,3 +105,148 @@ fn aspect_ratio_preserves_content_ratio_with_win32_non_client_borders() {
     assert_eq!(cw, expected_cw);
     assert!(((cw / ch) - (9.0 / 19.5)).abs() < 2e-3, "content ratio drift: {cw}/{ch}");
 }
+
+#[test]
+fn plan_outer_frame_converts_logical_points_and_sets_swp_flags_atomically() {
+    use super::plan_outer_frame;
+
+    // Atomic move + resize at 150% DPI onto a negative secondary monitor origin.
+    let current = [100, 120, 900, 600];
+    let moved_resized = plan_outer_frame(current, (-400.0, 80.0), (800.0, 600.0), 1.5);
+    assert_eq!((moved_resized.x, moved_resized.y, moved_resized.cx, moved_resized.cy), (-600, 120, 1200, 900));
+    assert!(moved_resized.moved && moved_resized.resized);
+    assert_eq!(moved_resized.flags, BASE_FLAGS);
+
+    // Move only sets SWP_NOSIZE.
+    let move_only = plan_outer_frame([150, 300, 1200, 900], (200.0, 200.0), (800.0, 600.0), 1.5);
+    assert_eq!((move_only.x, move_only.y, move_only.cx, move_only.cy), (300, 300, 1200, 900));
+    assert!(move_only.moved && !move_only.resized);
+    assert_eq!(move_only.flags, BASE_FLAGS | SWP_NOSIZE);
+
+    // Resize only sets SWP_NOMOVE.
+    let resize_only = plan_outer_frame([150, 300, 1200, 900], (100.0, 200.0), (1000.0, 700.0), 1.5);
+    assert_eq!((resize_only.x, resize_only.y, resize_only.cx, resize_only.cy), (150, 300, 1500, 1050));
+    assert!(!resize_only.moved && resize_only.resized);
+    assert_eq!(resize_only.flags, BASE_FLAGS | SWP_NOMOVE);
+
+    // Identical round-trip is a no-op with both SWP_NOMOVE and SWP_NOSIZE.
+    let same = plan_outer_frame([150, 300, 1200, 900], (100.0, 200.0), (800.0, 600.0), 1.5);
+    assert!(!same.moved && !same.resized);
+    assert_eq!(same.flags, BASE_FLAGS | SWP_NOMOVE | SWP_NOSIZE);
+
+    // Tiny fractional size still floors to 1x1 physical pixel; invalid scale falls back to 1.0.
+    let tiny = plan_outer_frame([0, 0, 500, 400], (10.0, 20.0), (0.1, 0.2), 0.0);
+    assert_eq!((tiny.x, tiny.y, tiny.cx, tiny.cy), (10, 20, 1, 1));
+}
+
+#[test]
+fn plan_win32_restore_preserves_maximized_and_normal_placements() {
+    use super::{Win32RestoreAction, placement_restores_to_maximized, plan_win32_restore};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WPF_RESTORETOMAXIMIZED, WPF_SETMINPOSITION};
+
+    // Placement flag check requires both iconic state and WPF_RESTORETOMAXIMIZED.
+    assert!(placement_restores_to_maximized(true, WPF_RESTORETOMAXIMIZED));
+    assert!(placement_restores_to_maximized(true, WPF_RESTORETOMAXIMIZED | WPF_SETMINPOSITION));
+    assert!(!placement_restores_to_maximized(true, 0));
+    assert!(!placement_restores_to_maximized(true, WPF_SETMINPOSITION));
+    assert!(!placement_restores_to_maximized(false, WPF_RESTORETOMAXIMIZED));
+
+    // Minimized from maximized or normal while still iconic -> single SW_RESTORE.
+    assert_eq!(plan_win32_restore(true, false, true), Win32RestoreAction::Restore);
+    assert_eq!(plan_win32_restore(true, false, false), Win32RestoreAction::Restore);
+    assert_eq!(plan_win32_restore(true, true, true), Win32RestoreAction::Restore);
+
+    // Non-minimized normal or maximized windows never receive SW_RESTORE.
+    assert_eq!(plan_win32_restore(false, false, false), Win32RestoreAction::None);
+    assert_eq!(plan_win32_restore(false, true, false), Win32RestoreAction::None);
+
+    // Hidden+minimized-from-maximized tray reopen: if OrderIn's SW_SHOWNOACTIVATE already
+    // unminimized the cloaked HWND to normal bounds, restore maximized placement once.
+    assert_eq!(plan_win32_restore(false, false, true), Win32RestoreAction::Maximize);
+    // Already zoomed after OrderIn -> no redundant ShowWindow.
+    assert_eq!(plan_win32_restore(false, true, true), Win32RestoreAction::None);
+}
+
+#[allow(unsafe_code)]
+fn create_hidden_test_hwnd(
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    owner: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindowVisible};
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: system STATIC class with no WS_VISIBLE; never shown and destroyed by the test on
+    // the same thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null(), "CreateWindowExW failed");
+    // SAFETY: `hwnd` is a live window just created on this thread.
+    assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "test window must remain hidden");
+    hwnd
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn destroyed_and_null_hwnd_placement_rects_return_none_without_panicking() {
+    use super::hwnd_placement_rects;
+    use super::super::is_live_hwnd;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    // Null handle is neither live nor queryable.
+    let null = std::ptr::null_mut();
+    assert!(!is_live_hwnd(null));
+    assert_eq!(hwnd_placement_rects(null), None);
+
+    // Borderless hidden popup: live returns exact origin and client size; destroyed returns None.
+    let popup = create_hidden_test_hwnd(WS_POPUP, 120, 140, 200, 150, null);
+    assert!(is_live_hwnd(popup));
+    assert_eq!(hwnd_placement_rects(popup), Some(((120, 140), (120, 140), (200, 150))));
+    // SAFETY: destroys the test window owned by this thread.
+    assert_ne!(unsafe { DestroyWindow(popup) }, 0, "DestroyWindow(popup) failed");
+    assert!(!is_live_hwnd(popup));
+    assert_eq!(hwnd_placement_rects(popup), None);
+
+    // Decorated hidden overlapped window: client origin sits inside/at outer origin while live,
+    // and returns None cleanly after destruction.
+    let framed = create_hidden_test_hwnd(WS_OVERLAPPEDWINDOW, 80, 90, 320, 240, null);
+    assert!(is_live_hwnd(framed));
+    let (outer, inner, size) = hwnd_placement_rects(framed).expect("live framed HWND has rects");
+    assert_eq!(outer, (80, 90));
+    assert!(inner.0 >= outer.0 && inner.1 >= outer.1, "client origin {inner:?} inside outer {outer:?}");
+    assert!(size.0 > 0 && size.1 > 0 && size.0 <= 320 && size.1 <= 240, "unexpected client size {size:?}");
+    // SAFETY: destroys the test window owned by this thread.
+    assert_ne!(unsafe { DestroyWindow(framed) }, 0, "DestroyWindow(framed) failed");
+    assert!(!is_live_hwnd(framed));
+    assert_eq!(hwnd_placement_rects(framed), None);
+
+    // Owner-cascade destruction: destroying an owner HWND invalidates owned popup HWNDs even
+    // while another handle still holds the old HWND value.
+    let owner = create_hidden_test_hwnd(WS_POPUP, 40, 50, 100, 100, null);
+    let owned = create_hidden_test_hwnd(WS_POPUP, 60, 70, 90, 80, owner);
+    assert!(is_live_hwnd(owner) && is_live_hwnd(owned));
+    assert_eq!(hwnd_placement_rects(owned), Some(((60, 70), (60, 70), (90, 80))));
+    // SAFETY: destroys the owner test window, cascading to `owned` on this thread.
+    assert_ne!(unsafe { DestroyWindow(owner) }, 0, "DestroyWindow(owner) failed");
+    assert!(!is_live_hwnd(owner));
+    assert!(!is_live_hwnd(owned));
+    assert_eq!(hwnd_placement_rects(owned), None);
+}

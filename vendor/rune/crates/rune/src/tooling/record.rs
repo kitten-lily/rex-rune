@@ -81,12 +81,19 @@ impl<T> Readback<T> {
 
     /// Frames that must finish before the next `copy` has a free buffer (waits for the oldest
     /// when every buffer is in flight).
+    #[cfg(test)]
     pub(crate) fn make_room(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+        self.try_make_room(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
+    }
+
+    pub(crate) fn try_make_room(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         let mut done = Vec::new();
-        if self.pending.len() >= self.slots.len() {
-            done.extend(self.pop(device, true));
+        if self.pending.len() >= self.slots.len()
+            && let Some(frame) = self.try_pop(device, true)?
+        {
+            done.push(frame);
         }
-        done
+        Ok(done)
     }
 
     /// Records a copy of `target` into the next free buffer. Call `submitted` after the encoder
@@ -113,38 +120,50 @@ impl<T> Readback<T> {
     }
 
     /// Finished frames in submission order, without waiting.
+    #[cfg(test)]
     pub(crate) fn ready(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
+        self.try_ready(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
+    }
+
+    pub(crate) fn try_ready(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
         rune_gpu::health::poll(device, wgpu::PollType::Poll).ok();
         let mut done = Vec::new();
-        while let Some(frame) = self.pop(device, false) { done.push(frame); }
-        done
+        while let Some(frame) = self.try_pop(device, false)? { done.push(frame); }
+        Ok(done)
     }
 
     /// Waits for every frame in flight.
+    #[cfg(test)]
     pub(crate) fn finish(&mut self, device: &wgpu::Device) -> Vec<(T, Vec<u8>)> {
-        let mut done = Vec::new();
-        while let Some(frame) = self.pop(device, true) { done.push(frame); }
-        done
+        self.try_finish(device).unwrap_or_else(|e| crate::tooling::args::die(&e))
     }
 
-    fn pop(&mut self, device: &wgpu::Device, wait: bool) -> Option<(T, Vec<u8>)> {
-        let &(slot, _, mapping) = self.pending.front()?;
+    pub(crate) fn try_finish(&mut self, device: &wgpu::Device) -> Result<Vec<(T, Vec<u8>)>, String> {
+        let mut done = Vec::new();
+        while let Some(frame) = self.try_pop(device, true)? { done.push(frame); }
+        Ok(done)
+    }
+
+    fn try_pop(&mut self, device: &wgpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+        let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(None) };
         assert!(mapping, "Readback::submitted after submitting the copy");
         let ready = &self.slots[slot].ready;
         if !ready.load(Ordering::Acquire) {
-            if !wait { return None; }
+            if !wait { return Ok(None); }
             while !ready.load(Ordering::Acquire) {
                 match rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
-                    Err(error) => crate::tooling::args::die(&format!("{error} while a frame was read back; no image was written")),
+                    Err(error) => return Err(format!("{error} while a frame was read back; no image was written")),
                     // Nothing left to wait for, and the map failed.
-                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => crate::tooling::args::die("a frame's readback failed; no image was written"),
+                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
+                        return Err("a frame's readback failed; no image was written".into());
+                    }
                     Ok(_) => {}
                 }
             }
         }
         let (slot, tag, _) = self.pending.pop_front().unwrap();
         let pixels = self.slots[slot].readback.take_mapped();
-        Some((tag, pixels))
+        Ok(Some((tag, pixels)))
     }
 }
 
@@ -178,12 +197,15 @@ impl Container {
         }
     }
 
-    fn codec(self) -> &'static [&'static str] {
+    fn codec(self, seekable: bool) -> &'static [&'static str] {
         // yuv420p needs even sizes; pad odd ones by a pixel. Rune renders sRGB; tag it BT.709
         // like screen recorders do, and convert with the matching matrix.
         const EVEN: &str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
         const TAGS: [&str; 6] = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
         match self {
+            Container::Mp4 if seekable => &["-c:v", "libx264", "-preset", "slow", "-crf", "22",
+                "-g", "1", "-keyint_min", "1", "-sc_threshold", "0", "-map_metadata", "-1", "-vf", EVEN,
+                TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5], "-movflags", "+faststart"],
             Container::Mp4 => &["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-vf", EVEN,
                 TAGS[0], TAGS[1], TAGS[2], TAGS[3], TAGS[4], TAGS[5], "-movflags", "+faststart"],
             Container::Mov => &["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
@@ -196,11 +218,12 @@ impl Container {
 }
 
 /// The ffmpeg arguments for raw RGBA frames on stdin.
-pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64) -> Result<Vec<String>, String> {
+pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64, seekable: bool) -> Result<Vec<String>, String> {
     let container = Container::of(path)?;
     let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
         "-s", &format!("{}x{}", size.0, size.1), "-r", &fps.to_string(), "-i", "-"].map(String::from).into();
-    args.extend(container.codec().iter().map(|s| (*s).to_owned()));
+    args.extend(container.codec(seekable).iter().map(|s| (*s).to_owned()));
+    if seekable && container == Container::Webm { args.extend(["-g", "1"].map(String::from)); }
     let output = path.display().to_string();
     args.push(if path.is_relative() && output.starts_with('-') { format!("./{output}") } else { output });
     Ok(args)
@@ -237,8 +260,8 @@ impl Writer {
     }
 
     /// Starts ffmpeg; fails when it isn't installed or the extension is unknown.
-    pub(crate) fn video(&mut self, path: &Path, fps: f64) -> Result<(), String> {
-        let args = ffmpeg_args(path, self.size, fps)?;
+    pub(crate) fn video(&mut self, path: &Path, fps: f64, seekable: bool) -> Result<(), String> {
+        let args = ffmpeg_args(path, self.size, fps, seekable)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
@@ -349,12 +372,12 @@ mod tests {
         assert_eq!(Container::of(Path::new("b.mov")), Ok(Container::Mov));
         assert_eq!(Container::of(Path::new("b.webm")), Ok(Container::Webm));
         assert!(Container::of(Path::new("b.gif")).is_err());
-        let args = ffmpeg_args(Path::new("out.mp4"), (1920, 1200), 60.0).unwrap();
+        let args = ffmpeg_args(Path::new("out.mp4"), (1920, 1200), 60.0, false).unwrap();
         let joined = args.join(" ");
         assert!(joined.contains("-f rawvideo -pix_fmt rgba -s 1920x1200 -r 60 -i -"), "{joined}");
         assert!(joined.contains("libx264") && joined.contains("+faststart") && joined.ends_with("out.mp4"), "{joined}");
         for (path, output) in [("-out.mp4", "./-out.mp4"), ("-dir/out.mov", "./-dir/out.mov"), ("dir/-out.webm", "dir/-out.webm")] {
-            assert_eq!(ffmpeg_args(Path::new(path), (2, 2), 60.0).unwrap().last().unwrap(), output);
+            assert_eq!(ffmpeg_args(Path::new(path), (2, 2), 60.0, false).unwrap().last().unwrap(), output);
         }
     }
 

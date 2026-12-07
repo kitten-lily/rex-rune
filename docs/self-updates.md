@@ -4,13 +4,15 @@ Settings → Updates offers **Update now** for the install.sh/tarball channel. (
 install has its own, smaller path: see [Pacman installs](#pacman-installs).)
 **Copy command** remains a manual fallback. Progress and failures stay on that
 page; a successful install offers **Restart to finish**. Restart saves the
-workspace, closes the window, and waits for host shutdown (up to two seconds) so
-in-flight downloads can remove partial files before re-exec. Original launch
+workspace and closes the window, which quits through Rune's fast exit like any other
+quit (an orderly teardown crashed on GNOME Wayland, #256). Its last step shuts the
+hosts down and waits for them (up to two seconds) so in-flight downloads can remove
+partial files before re-exec. Original launch
 arguments, including `--config`, `--font`, `--font-size` and `--window-size`, are
 preserved, except `--new`: session creation is never replayed. Rex server sessions
 keep running. If re-exec fails after the window closes, Rex sends a critical desktop
-notification through the session notification service (and logs any delivery failure
-to stderr); reopen Rex or repair the installation.
+notification through the session notification service, logs the error (and any delivery
+failure) to stderr and exits with status 1; reopen Rex or repair the installation.
 
 ## Eligibility and trust
 

@@ -16,6 +16,7 @@ pub mod color;
 pub mod connection;
 pub mod download;
 pub mod dracula_pro;
+pub mod fuzzy;
 pub mod hosts;
 pub mod keymap;
 pub mod layers;

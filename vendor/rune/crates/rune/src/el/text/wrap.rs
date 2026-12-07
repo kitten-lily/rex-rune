@@ -122,6 +122,56 @@ impl El {
         }
         self
     }
+    /// Flow wrapped text across `count` side-by-side columns separated by `gap` logical points,
+    /// using height-balanced breaking ([`ColumnPolicy::Balanced`](crate::text::ColumnPolicy::Balanced),
+    /// matching CSS `column-count` + `column-gap` with default `column-fill: balance`).
+    ///
+    /// Keeps one logical text element: a single accessibility text node holding the full authored
+    /// string, continuous drag selection across columns, clipboard copy without synthetic `\t`
+    /// separators, and inline links/highlights spanning column breaks without hit-testing the
+    /// empty gutter. Passing `count <= 1` restores single-column flow without allocating cold
+    /// state on plain text. Non-finite or negative `gap` clamps to `0.0`. Ignored on [`text_input`]
+    /// fields.
+    ///
+    /// ```
+    /// # use rune::{El, text};
+    /// let el: El = text("First column flows smoothly into the second column.")
+    ///     .w(360.0)
+    ///     .text_columns(2, 20.0);
+    /// assert!(el.wraps());
+    /// ```
+    pub fn text_columns(mut self, count: usize, gap: f32) -> Self {
+        self.set_text_columns(crate::text::TextColumns::new(count, gap));
+        self
+    }
+    /// [`El::text_columns`] with an explicit column breaking
+    /// [`ColumnPolicy`](crate::text::ColumnPolicy) (`Balanced` or `Sequential`).
+    ///
+    /// With [`ColumnPolicy::Sequential`](crate::text::ColumnPolicy::Sequential), each column fills
+    /// to the element's constrained height (`El::h` / `El::max_h`) before overflowing into the
+    /// next column; lines past the final column stay in that column. Without a height constraint,
+    /// all lines stay in the first column.
+    pub fn text_columns_with(mut self, count: usize, gap: f32, policy: crate::text::ColumnPolicy) -> Self {
+        self.set_text_columns(crate::text::TextColumns::new(count, gap).policy(policy));
+        self
+    }
+    /// Sets or clears multi-column text flow in place (see [`El::text_columns`]).
+    pub fn set_text_columns(&mut self, columns: crate::text::TextColumns) -> &mut Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            if columns.is_active() {
+                t.wrap = true;
+                t.truncate = false;
+                t.truncate_fade = false;
+                t.cold.text_columns = columns;
+            } else if t.cold.get().is_some_and(|c| c.text_columns.is_active()) {
+                t.cold.text_columns = crate::text::TextColumns::SINGLE;
+            }
+        }
+        self
+    }
     /// Whether this is text that wraps (`.wrap()`), for containers that let such text shrink
     /// to their width.
     pub fn wraps(&self) -> bool {
@@ -151,6 +201,32 @@ impl El {
         self.set_elide(Elide::Middle);
         self
     }
+    /// [`El::truncate_middle`] with a configurable trailing grapheme count and custom ellipsis
+    /// string ([`crate::text::MiddleTruncate`]).
+    ///
+    /// When `options.tail_graphemes` is `Some(n)`, the last `n` extended grapheme clusters stay
+    /// intact whenever `ellipsis + tail` fits in the box, shrinking only the prefix; when the box
+    /// is narrower than `ellipsis + tail` (or `n` is at least the string's grapheme count, or
+    /// `0`), truncation falls back to standard end truncation with the same ellipsis. Copying,
+    /// selection, and accessibility keep the full original string. Passing
+    /// [`MiddleTruncate::default()`](crate::text::MiddleTruncate::default) matches
+    /// [`El::truncate_middle`] without allocating cold text state. Preserves any explicit
+    /// [`El::min_w`] and leaves `min-height` untouched. A [`text_input`] ignores it.
+    pub fn truncate_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
+        self.set_truncate_middle_with(options);
+        self
+    }
+    /// [`El::truncate_middle_with`] in place.
+    pub fn set_truncate_middle_with(&mut self, options: crate::text::MiddleTruncate) -> &mut Self {
+        if self.cold.input.is_some() { return self; }
+        self.set_one_line(|t| {
+            t.truncate = true;
+            t.elide = Elide::Middle;
+            t.truncate_fade = false;
+            set_middle_truncate_cold(t, options);
+        });
+        self
+    }
     /// [`El::truncate`] keeping the end: "…" replaces the start. Preserves any explicit
     /// [`El::min_w`] and leaves `min-height` untouched.
     pub fn truncate_head(mut self) -> Self {
@@ -164,6 +240,7 @@ impl El {
             t.truncate = true;
             t.elide = elide;
             t.truncate_fade = false;
+            clear_middle_truncate_cold(t);
         });
     }
     /// One unwrapped line that shrinks with its parent; `cut` sets how an overflow is cut.
@@ -178,7 +255,9 @@ impl El {
             t.max_lines = 0;
             cut(t);
         }
-        self.style.set_flex_shrink(1.0);
+        if self.style.flex_shrink() == 0.0 {
+            self.style.set_flex_shrink(1.0);
+        }
         if self.style.min_size().width.is_auto() {
             self.style.set_min_width(length(0.0));
         }
@@ -219,6 +298,21 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.elide = Elide::Middle;
+            clear_middle_truncate_cold(t);
+        }
+        self
+    }
+    /// [`El::elide_middle`] with a configurable trailing grapheme count and custom ellipsis string
+    /// ([`crate::text::MiddleTruncate`]), without changing wrapping or [`El::max_lines`].
+    ///
+    /// Combine with [`El::max_lines`] in either order (`.max_lines(2).elide_middle_with(opts)` or
+    /// `.elide_middle_with(opts).max_lines(2)`). For single-line middle truncation, see
+    /// [`El::truncate_middle_with`]. A [`text_input`] ignores it.
+    pub fn elide_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
+        if self.cold.input.is_some() { return self; }
+        if let Some(t) = &mut self.text {
+            t.elide = Elide::Middle;
+            set_middle_truncate_cold(t, options);
         }
         self
     }
@@ -241,18 +335,20 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.elide = Elide::Head;
+            clear_middle_truncate_cold(t);
         }
         self
     }
-    /// One line, clipped with a 1.5 em trailing fade only when it overflows. No ellipsis. Sets
-    /// `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving any explicit
-    /// [`El::min_w`] and leaving `min-height` untouched.
+    /// One line, clipped horizontally with a 1.5 em trailing fade only when it overflows. No
+    /// ellipsis. Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving
+    /// any explicit [`El::min_w`] and leaving `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade(self) -> Self {
         self.truncate_fade_width(TRUNCATE_FADE_EM)
     }
     /// [`El::truncate_fade`] with a fade `em` ems wide. Preserves any explicit [`El::min_w`] and
-    /// leaves `min-height` untouched.
+    /// leaves `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade_width(self, em: f32) -> Self {
+        if self.cold.input.is_some() { return self; }
         self.one_line(|t| {
             t.truncate = false;
             t.truncate_fade = true;
@@ -291,17 +387,40 @@ impl El {
     /// Keep a text field to one line: long text scrolls sideways under the caret instead of
     /// wrapping. Fields are multi-line by default.
     pub fn single_line(mut self) -> Self {
+        let mut dropped = Vec::new();
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.single_line = true;
             i.edit.set_single_line(true);
+            dropped.extend(i.line_widgets.drain(..).map(|w| w.child as usize));
             if let Some(t) = &mut self.text {
                 t.wrap = false;
                 t.wrap_anywhere = false;
+                if !t.cold.line_widgets.is_empty() {
+                    t.cold.line_widgets.clear();
+                    t.shape = None;
+                }
                 if i.edit.is_masked() {
                     t.replace_content(i.edit.display().0);
                 }
             }
         }
+        if !dropped.is_empty() {
+            self.drop_widget_children(dropped);
+        }
         self
+    }
+}
+
+fn clear_middle_truncate_cold(t: &mut TextSpec) {
+    if t.cold.get().is_some_and(|c| c.middle_truncate.is_some()) {
+        t.cold.middle_truncate = None;
+    }
+}
+
+fn set_middle_truncate_cold(t: &mut TextSpec, options: crate::text::MiddleTruncate) {
+    if options.is_default() {
+        clear_middle_truncate_cold(t);
+    } else {
+        t.cold.middle_truncate = Some(options);
     }
 }

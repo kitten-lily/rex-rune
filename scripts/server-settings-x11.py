@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """M3.3 Server settings and confirmed Stop on two private Rex servers/private Xvfb.
 
-Requires built REX_BIN, Rex API 13, Xvfb, openbox, xdotool, ImageMagick,
-Tesseract, dbus-daemon and Pillow (the shared acceptance helper imports it). No native copy,
-personal display/server/clipboard, or network Tailscale. Artifacts stay under
-~/.cache/agent-ws. Observer API call counts are NOT client wire request counts.
+Requires built REX_BIN, Rex API 13, Xvfb, openbox, xdotool, ImageMagick, dbus-daemon,
+at-spi2-core (at-spi-bus-launcher, at-spi2-registryd), PyGObject with Atspi 2.0 and Pillow (the
+shared acceptance helper imports it). No native copy, personal display/server/clipboard, or
+network Tailscale. Artifacts stay under ~/.cache/agent-ws. Observer API call counts are NOT
+client wire request counts.
+
+What the page says is read from the client's own accessibility tree, on an AT-SPI bus started
+on this run's private session bus, never from OCR: a fact is the exact text of the row value
+after its label, so a PID or a version is compared whole, digit for digit. Captures are kept
+beside each read as evidence, with the tree that was read.
 """
 import argparse
 import collections
@@ -15,11 +21,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--controls-only", action="store_true", help="run Stop/uptime acceptance without the older build/process OCR tour")
+parser.add_argument("--controls-only", action="store_true", help="run Stop/uptime acceptance without the older build/process tour")
 controls_only = parser.parse_args().controls_only
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,12 +34,58 @@ BINARY = os.environ.get("REX_BIN", str(ROOT / "target/release/rex-rune"))
 evidence = Path.home() / ".cache/agent-ws/rex-m33-controls"
 evidence.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="native-", dir=evidence))
-for tool in ("rex", "Xvfb", "openbox", "xdotool", "import", "magick", "tesseract", "dbus-daemon"):
+for tool in ("rex", "Xvfb", "openbox", "xdotool", "import", "dbus-daemon", "dbus-send"):
     assert shutil.which(tool), f"{tool} required"
+
+
+def libexec(name):
+    """An at-spi2-core helper, which distributions keep outside PATH."""
+    for folder in ("/usr/libexec", "/usr/lib", "/usr/lib/at-spi2-core", "/usr/lib/at-spi2"):
+        if os.access(Path(folder) / name, os.X_OK):
+            return str(Path(folder) / name)
+    found = shutil.which(name)
+    assert found, f"{name} required (at-spi2-core)"
+    return found
+
+
+A11Y_HELPERS = [libexec("at-spi-bus-launcher"), libexec("at-spi2-registryd")]
+assert subprocess.run([sys.executable, "-c", "import gi; gi.require_version('Atspi', '2.0')"]).returncode == 0, \
+    "PyGObject with Atspi 2.0 required"
+# Reads the client's accessible nodes in document order, one JSON object a line: its role, its
+# name (a row's label or value) and its rectangle in window points. Run as its own process for
+# each read, so no AT-SPI cache outlives the frame it describes.
+A11Y_DUMP = r"""
+import json, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+pid = int(sys.argv[1])
+def walk(node):
+    try:
+        name, role = node.get_name(), node.get_role_name()
+    except Exception:
+        return
+    # The application node has no rectangle; everything in its window does.
+    component = node.get_component_iface()
+    if name and component is not None:
+        box = component.get_extents(Atspi.CoordType.WINDOW)
+        rect = [box.x, box.y, box.width, box.height]
+        print(json.dumps({"role": role, "name": name, "rect": rect}))
+    for index in range(node.get_child_count()):
+        walk(node.get_child_at_index(index))
+desktop = Atspi.get_desktop(0)
+for index in range(desktop.get_child_count()):
+    app = desktop.get_child_at_index(index)
+    if app is not None and app.get_process_id() == pid:
+        walk(app)
+"""
 for name in ("home", "config", "state", "runtime", "cache", "captures"):
     (work / name).mkdir(mode=0o700)
 for name in list(os.environ):
-    if name.startswith(("REX_", "HERDR_")) or name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+    # AccessKit and libatspi try AT_SPI_BUS_ADDRESS before the session bus, and NO_AT_BRIDGE
+    # turns the bridge off: neither may lead away from this run's private buses.
+    if name.startswith(("REX_", "HERDR_")) or name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                                        "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE"):
         del os.environ[name]
 endpoints = ["unix://" + str(work / f"server-{i}.sock") for i in range(2)]
 os.environ.update(HOME=str(work / "home"), XDG_CONFIG_HOME=str(work / "config"),
@@ -77,24 +130,73 @@ def click(x, y):
     time.sleep(.3)
 
 
-def capture(name, page=True):
+def accessible(page=True):
+    """The client's accessible nodes, in document order. On a Settings page only the page's own
+    (from its Back button rightwards), so the section list beside it never answers for it."""
+    output = subprocess.run([sys.executable, "-c", A11Y_DUMP, str(app.pid)], capture_output=True,
+                            text=True, timeout=30, check=True).stdout
+    nodes = [json.loads(line) for line in output.splitlines()]
+    if page:
+        back = [node["rect"][0] for node in nodes if node["role"] == "button" and node["name"] == "Back"]
+        # No Back button: Settings is not open, or the tree is not published yet.
+        nodes = [node for node in nodes if back and node["rect"][0] >= back[0]]
+    return nodes
+
+
+def fact(nodes, label):
+    """The exact text of the value after the row labelled `label`."""
+    names = [node["name"] for node in nodes]
+    assert label in names[:-1], (label, names)
+    return names[names.index(label) + 1]
+
+
+def text(nodes):
+    """What the nodes say, one accessible name a line."""
+    return "\n".join(node["name"] for node in nodes)
+
+
+def settled(page, want, seconds):
+    """The accessible nodes once two reads in a row agree and hold every text in `want`, or as
+    they are after `seconds`."""
+    end = time.monotonic() + seconds
+    nodes = accessible(page)
+    while time.monotonic() < end:
+        time.sleep(.2)
+        again = accessible(page)
+        if again == nodes and nodes and all(part in text(nodes) for part in want):
+            break
+        nodes = again
+    return nodes
+
+
+def accessibility(enabled):
+    """Turn the private bus's accessibility off or on, as an assistive technology would."""
+    subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus", "/org/a11y/bus",
+                    "org.freedesktop.DBus.Properties.Set", "string:org.a11y.Status", "string:IsEnabled",
+                    f"variant:boolean:{'true' if enabled else 'false'}"], check=True, capture_output=True)
+
+
+def read(name, page=True, want=()):
+    """The accessible nodes on screen, with a capture for the record.
+
+    After an animated scroll (a search's jump to its row) the published tree can keep leaving
+    out rows the scroll brought on screen, so each read first has the client publish its whole
+    tree again: accessibility off and back on, which changes nothing the client shows. The tree
+    is then read until it holds every text in `want` and two reads in a row agree. Nothing is
+    matched loosely: the caller still compares what it needs exactly, and a tree that never
+    gets there is returned as it is, for the caller's assertion to report."""
+    accessibility(False)
+    time.sleep(.3)
+    accessibility(True)
+    nodes = settled(page, want, 10)
     desk.capture(window, name)
-    # OCR the actual page, enlarged so small version punctuation remains distinguishable.
-    # Keep the original capture too; no fuzzy text matching or assertion retries.
-    geometry = dict(line.split("=") for line in desk.x("getwindowgeometry", "--shell", window).splitlines() if "=" in line)
-    width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
-    panel_width = min(816, width * .92)
-    left = round((width - panel_width) / 2 + min(204, panel_width * .3) + 1)
-    if not page:
-        left = 0
-    ocr = work / "captures" / f"{name}-ocr.png"
-    subprocess.run(["magick", str(work / "captures" / f"{name}.png"),
-                    "-crop", f"{width-left}x{height-64}+{left}+64", "-resize", "300%",
-                    "-colorspace", "Gray", "-negate", str(ocr)], check=True)
-    words = subprocess.check_output(["tesseract", str(ocr), "stdout"],
-                                   stderr=subprocess.DEVNULL, text=True)
-    (work / "captures" / f"{name}.txt").write_text(words)
-    return words
+    (work / "captures" / f"{name}.a11y.json").write_text(json.dumps(nodes, indent=1))
+    return nodes
+
+
+def capture(name, page=True, want=()):
+    """What the page says, one accessible name a line (see `read`)."""
+    return text(read(name, page, want))
 
 
 def search(label):
@@ -112,6 +214,7 @@ def terminal_size(index):
 servers, sessions, blocks, records = [], [], [], []
 desk = None
 bus = None
+a11y = []
 try:
     # No standard service directories: desktop portal activation must not inherit the
     # owner's compositor environment, nor start unrelated daemons during this check.
@@ -124,6 +227,18 @@ try:
                            stdout=subprocess.PIPE, text=True)
     os.environ["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
     assert os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    # The accessibility bus and its registry, on the private bus only, turned on before the
+    # client starts so its tree is published. A memory settings backend keeps the launcher
+    # from writing the owner's dconf.
+    a11y_env = dict(os.environ, GSETTINGS_BACKEND="memory")
+    a11y.append(subprocess.Popen([A11Y_HELPERS[0], "--launch-immediately"], env=a11y_env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    wait(lambda: subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus",
+                                 "/org/a11y/bus", "org.a11y.Bus.GetAddress"],
+                                capture_output=True).returncode == 0, "private AT-SPI bus did not start")
+    a11y.append(subprocess.Popen([A11Y_HELPERS[1]], env=a11y_env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    accessibility(True)
     print("Artifacts:", work, flush=True)
     for i in range(2):
         private_endpoint(endpoints[i])
@@ -182,24 +297,24 @@ try:
         view_before = api(i, "session.view", session_id=sessions[i])
         desk.key("ctrl+comma")
         search("Server")
-        words = capture(f"host-{i}-top")
-        assert label in words, words
+        words = capture(f"host-{i}-top", want=[label])
+        assert label in words.splitlines(), words
         search("Server version")
-        words = capture(f"host-{i}-version")
-        assert version["rex_version"] in words, words
+        nodes = read(f"host-{i}-version", want=["Server version", version["rex_version"]])
+        assert fact(nodes, "Server version") == version["rex_version"], nodes
         search("Process ID")
-        words = capture(f"host-{i}-process")
-        assert str(before["pid"]) in words, words
-        assert re.search(r"Session count\s+" + str(before["session_count"]) + r"\b", words), words
+        nodes = read(f"host-{i}-process", want=["Process ID", "Session count"])
+        assert fact(nodes, "Process ID") == str(before["pid"]), nodes
+        assert fact(nodes, "Session count") == str(before["session_count"]), nodes
         search("Listeners")
-        words = capture(f"host-{i}-listeners")
-        assert "Listener 1" in words, words
+        words = capture(f"host-{i}-listeners", want=["Listener 1"])
+        assert "Listener 1" in words.splitlines(), words
         desk.key("Escape")  # Search -> section list, not out of Settings.
         click(180, 182)  # Interface, next group after Server.
         desk.key("alt+Left")
-        assert "Server" in capture(f"host-{i}-back")
+        assert "Server" in capture(f"host-{i}-back", want=["Server"]).splitlines()
         desk.key("alt+Right")
-        assert "Interface" in capture(f"host-{i}-forward")
+        assert "Interface" in capture(f"host-{i}-forward", want=["Interface"]).splitlines()
         desk.key("alt+Left", "Escape")
         after = api(i, "server.status")
         assert before["pid"] == after["pid"] and before["started_at"] == after["started_at"]
@@ -214,9 +329,9 @@ try:
     time.sleep(.5)
     desk.key("ctrl+comma")
     search("Server")
-    assert "Beta private" in capture("minimum-current-host")
+    assert "Beta private" in capture("minimum-current-host", want=["Beta private"]).splitlines()
     search("Tailscale address")
-    assert "Not reported" in capture("minimum-tailscale")
+    assert "Not reported" in capture("minimum-tailscale", want=["Not reported"]).splitlines()
     desk.key("Escape", "Escape")
     (work / "stop").touch()
     wait(lambda: all((work / f"input-{i}").exists() for i in range(2)), "recorders did not finish")
@@ -229,14 +344,14 @@ try:
     time.sleep(.5)
     desk.key("ctrl+comma")
     search("Running for")
-    words = capture("controls-uptime")
-    assert re.search(r"Running for\s+(now|[0-9]+[mhd])\b", words), words
+    nodes = read("controls-uptime", want=["Running for"])
+    assert re.fullmatch(r"now|[0-9]+[mhd]\b.*", fact(nodes, "Running for")), nodes
     status_before_stop = api(1, "server.status")
     view_before_stop = api(1, "session.view", session_id=sessions[1])
 
     def press_button(word, name):
         # Locate the danger-coloured control inside the fixed 1024x700 page/button
-        # region. OCR drops tinted button glyphs unpredictably; never guess a word.
+        # region by its colour, as the person sees it; never guess a word.
         # Cancellation is the neutral control immediately left of this danger button.
         from PIL import Image
         desk.capture(window, name)
@@ -256,8 +371,9 @@ try:
 
     search("Stop server")
     press_button("Stop", "controls-stop-row")
-    words = " ".join(capture("controls-confirm-cancel", page=False).split())
-    for phrase in ("Beta private", "Every program", "Other clients", "will not start it again"):
+    phrases = ("Beta private", "Every program", "Other clients", "will not start it again")
+    words = " ".join(capture("controls-confirm-cancel", page=False, want=phrases).split())
+    for phrase in phrases:
         assert phrase in words, words
     press_button("Cancel", "controls-cancel-button")
     assert servers[1].poll() is None, "Cancel stopped the server"
@@ -292,13 +408,16 @@ try:
     time.sleep(.5)
     desk.key("ctrl+comma")
     search("Server")
-    words = capture("minimum-disconnected")
-    assert re.search(r"Connection\s+disconnected\b", words), words
-    search("Running for")
-    words = capture("controls-no-uptime")
-    assert not re.search(r"Running for\s+(now|[0-9]+[mhd])\b", words), words
+    nodes = read("minimum-disconnected", want=["Connection"])
+    assert fact(nodes, "Connection").startswith("disconnected"), nodes
+    # The Server controls section is still there, with its Stop row, and has no running time.
+    search("Stop server")
+    nodes = read("controls-no-uptime", want=["Server controls", "Stop server"])
+    names = [node["name"] for node in nodes]
+    assert "Server controls" in names and any(name.startswith("Stop server") for name in names), names
+    assert "Running for" not in names, names
     search("Server")
-    words = capture("minimum-disconnected-final")
+    words = capture("minimum-disconnected-final", want=["Disconnected:", "last reported"])
     print("PASS uptime; Cancel/Escape preserve private sessions; confirmed Stop exits Beta; disconnected; no replacement server; Alpha unchanged", flush=True)
     assert "Disconnected:" in words and "last reported" in words, words
     (work / "results.json").write_text(json.dumps({"controls_only": controls_only, "records": records,
@@ -319,6 +438,9 @@ finally:
         if server.poll() is None:
             server.terminate()
             server.wait(timeout=5)
+    for helper in reversed(a11y):
+        helper.terminate()
+        helper.wait(timeout=5)
     if bus is not None:
         bus.terminate()
         bus.wait(timeout=5)

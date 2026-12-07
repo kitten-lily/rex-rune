@@ -150,6 +150,11 @@ impl SurfaceBlur {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn surface_id(&self) -> Option<u32> {
+        self.surface.as_ref().map(|s| s.id().protocol_id())
+    }
+
     /// Returns a lightweight handle that keeps this display's shared Wayland globals alive across
     /// overlay hide/show cycles without retaining any per-surface resources.
     pub(crate) fn globals_handle(&self) -> SharedGlobalsHandle {
@@ -331,6 +336,12 @@ impl SurfaceBlur {
         let Some(surface) = self.surface.take() else {
             return;
         };
+        if self.globals.is_dead() {
+            std::mem::forget(surface);
+            std::mem::forget(self.ext_surface.take());
+            std::mem::forget(self.kde_blur.take());
+            return;
+        }
         let mut seam = RealBlurSeam {
             globals: &self.globals,
             surface: &surface,

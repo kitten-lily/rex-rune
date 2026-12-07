@@ -317,8 +317,8 @@ mod tests {
 
     #[test]
     fn every_choice_round_trips_through_a_saved_file() {
-        let path =
-            std::env::temp_dir().join(format!("rex-terminal-settings-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-terminal-settings.json");
         for style in CursorStyle::ALL {
             for color in SelectionColor::ALL {
                 let terminal = TerminalConfig {
@@ -345,7 +345,6 @@ mod tests {
                 assert_eq!(Settings::load(&path).unwrap().terminal, terminal);
             }
         }
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -379,8 +378,8 @@ mod tests {
 
     #[test]
     fn one_option_key_alone_is_saved_read_back_and_sends_alt_on_its_side() {
-        let path =
-            std::env::temp_dir().join(format!("rex-option-sides-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-option-sides.json");
         for (key, value) in [
             (OptionKey::LeftAlt, "left_sends_alt"),
             (OptionKey::RightAlt, "right_sends_alt"),
@@ -392,7 +391,6 @@ mod tests {
             chosen.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap().terminal.option_key, key);
         }
-        std::fs::remove_file(path).ok();
         assert_eq!(OptionKey::ALL.len(), 5);
         assert_eq!(
             OptionKey::ALL.map(OptionKey::name)[3..],
@@ -442,8 +440,8 @@ mod tests {
             "default false is omitted from serialized JSON"
         );
 
-        let path =
-            std::env::temp_dir().join(format!("rex-keep-program-bg-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rex-keep-program-bg.json");
         let mut enabled = Settings::default();
         enabled.terminal.keep_program_background = true;
         let saved = serde_json::to_value(&enabled).unwrap();
@@ -455,7 +453,6 @@ mod tests {
                 .terminal
                 .keep_program_background
         );
-        std::fs::remove_file(path).ok();
     }
 
     #[test]

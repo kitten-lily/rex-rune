@@ -18,7 +18,7 @@ rex-rune --session work --font 'JetBrainsMono Nerd Font' --font-size 15
 | `--block <ID>` | Initially focus this terminal block. |
 | `--font <FAMILY>` | Override the saved terminal family for this launch. Fonts are resolved through the system's font list (fontconfig on Linux, Core Text on macOS, DirectWrite on Windows); an unavailable primary family uses the platform's monospaced font (SF Mono, else Menlo, on macOS; Cascadia Mono, else Consolas, on Windows) or else bundled IBM Plex Mono, and reports it on stderr. |
 | `--font-fallback <FAMILY>` | Override the saved fallback list for this launch. Repeat for an ordered list. System script/symbol fallbacks remain available. |
-| `--font-size <PT>` | Override the saved terminal size (8–48 pt, initially 15). |
+| `--font-size <PT>` | Override the saved terminal size (8–48 pt; default 11 pt off macOS, 15 pt on macOS, about 15 logical px either way). |
 | `--config <PATH>` | Use a separate workspace preferences file. |
 | `--window-size <WxH>` | Override the saved startup size (default: the last non-maximized size, else `1440x900`); tiling compositors may override it. |
 | `--check-update` | Verify the latest signed release manifest, print channel-specific upgrade guidance, and exit without starting the UI. |
@@ -56,7 +56,10 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   vertical padding (`interface.pane_padding_vertical`; absent follows the legacy
   horizontal value on all four sides);
 - terminal font family (`font_family`), ordered fallback families
-  (`font_fallbacks`), font size, the manual chrome palette (`chrome_theme`:
+  (`font_fallbacks`), font size (`font_size`, in points; `font_size_unit` is
+  `"pt"` once it is, and a size without it, saved off macOS by an older
+  version in logical pixels, is converted once at launch by 72/96 to the
+  nearest half point), the manual chrome palette (`chrome_theme`:
   a [built-in, custom or Ghostty palette ID](#themes), with `"midnight"` as the
   default and fallback), and the optional system appearance switch
   (`match_system_appearance`) and `light_chrome_theme` and `dark_chrome_theme`
@@ -68,7 +71,11 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
 - interface zoom (`ui_scale`), the corner notices appear in (`notice_position`),
-  the activity and notification choices (`notifications`), the Activity popup's
+  and the prompt cool-down (`prompt_cancel_cooldown`, on by default and omitted
+  when on). Set it to `false` or turn off **Prompt cool-down** in Settings →
+  Interface → Prompts to skip the 10-second per-host wait after cancelling a
+  script prompt;
+- the activity and notification choices (`notifications`), the Activity popup's
   last view (`activity_view`: `"session"` or `"priority"`, the default, omitted
   when saved), the tabs muted on this client (`muted_tabs`), automatic update
   checks (`updates.check`, default `true`), automatic installation for eligible

@@ -47,7 +47,11 @@ fn host_header(s: &Workspace, index: usize) -> El {
     let connected = s.hosts[index].model.connected;
     let active = index == s.active;
     // An offline host dims; its Retry connection row below says why.
-    let tone = rgb(if active && connected { ink() } else { muted() });
+    let tone = rgb(if active && connected {
+        ink()
+    } else {
+        muted_on_rail()
+    });
     let new_help = format!("New session on {}", config.label);
     // One step to a new session; an offline host's slot hides it until it reconnects.
     let plus = if connected {
@@ -70,7 +74,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 }
                 tx.blur();
             })
-            .child(glyph(&PLUS, 13., rgb(muted())))
+            .child(glyph(&PLUS, 13., rgb(muted_on_rail())))
     } else {
         let hide_help = format!("Hide {} until it reconnects", config.label);
         el().key(format!("host-hide:{index}"))
@@ -132,7 +136,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 .child(glyph(
                     if config.collapsed { &RIGHT } else { &CHEVRON },
                     13.,
-                    rgb(muted()),
+                    rgb(muted_on_rail()),
                 )),
         )
         .child(
@@ -276,7 +280,9 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
         } else {
             muted()
         }))
-        .truncate();
+        .truncate()
+        // On the name itself: a tooltip shows only for the text that was cut.
+        .help_when_truncated(format!("{} · {label}", s.settings.hosts[index].label));
     let name = if prefixed {
         row()
             .key(format!("session-name:{index}:{id}"))
@@ -321,7 +327,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
                 .key(format!("session-count:{index}:{id}"))
                 .label(format!("{count} tabs"))
                 .font(medium(10.5))
-                .color(rgb(muted())),
+                .color(rgb(muted_on_rail())),
         );
     }
     if let Some(progress) = s.session_progress(index, id) {
@@ -366,10 +372,7 @@ fn window_row(
     let model = &s.hosts[index].model;
     let active = index == s.active
         && model.selected.as_deref() == Some(session)
-        && model
-            .views
-            .get(session)
-            .is_some_and(|v| v.active_window_id.as_deref() == Some(id));
+        && model.is_active_window(session, id);
     let activity = tab_activity(model, tab);
     let label = tab_name(model, tab, s.generated_titles());
     let (target_session, target_window) = (session.to_owned(), id.to_owned());
@@ -416,7 +419,7 @@ fn window_row(
         text(label)
             .key(format!("sidebar-tab-name:{index}:{session}:{id}"))
             .font(if active { medium(12.5) } else { ui(12.5) })
-            .color(rgb(if active { ink() } else { muted() }))
+            .color(rgb(if active { ink() } else { muted_on_rail() }))
             .truncate()
             .grow(1.)
             .min_w(0.),
@@ -1012,7 +1015,7 @@ fn session_list(s: &Workspace) -> (El, f32) {
                     group = group.child(new_session(s, index));
                     height += SESSION_ROW + 2.;
                 } else {
-                    group = group.child(note("Waiting for connection…", muted()));
+                    group = group.child(note("Waiting for connection…", muted_on_rail()));
                     height += NOTE_ROW;
                 }
             }
@@ -1098,11 +1101,11 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 s.picker(true);
                 tx.blur();
             })
-            .child(glyph(&SEARCH, 14., rgb(muted())))
+            .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
             .child(
                 text("Find a session")
                     .font(ui(12.5))
-                    .color(rgb(muted()))
+                    .color(rgb(muted_on_rail()))
                     .truncate()
                     .grow(1.)
                     .shrink(),
@@ -1182,14 +1185,14 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     .cursor(Cursor::Pointer)
                     .preserve_focus_on_press(true)
                     .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.perform(Intent::AddHost, tx))
-                    .child(glyph(&PLUS, 14., rgb(muted())))
-                    .child(text("Add host").font(ui(12.)).color(rgb(muted()))),
+                    .child(glyph(&PLUS, 14., rgb(muted_on_rail())))
+                    .child(text("Add host").font(ui(12.)).color(rgb(muted_on_rail()))),
             )
             .child(
                 text(session_count(total))
                     .key("sidebar-session-count")
                     .font(ui(11.))
-                    .color(rgb(muted()))
+                    .color(rgb(muted_on_rail()))
                     .pr(6.),
             )
     });

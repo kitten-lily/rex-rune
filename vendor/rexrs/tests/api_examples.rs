@@ -41,7 +41,7 @@ fn block_event_request() {
   "event": {
     "type": "paste",
     "payload": {
-      "text": "echo hello\n"
+      "text": "echo hello"
     }
   }
 }"##,
@@ -1290,6 +1290,7 @@ fn session_describe_block_response() {
     "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
     "placement": "placed",
     "window_id": "window:<uuid>",
+    "layer_id": "layer:<uuid>",
     "owner": "client:<uuid>"
   },
   "api": {
@@ -1664,6 +1665,7 @@ fn session_list_blocks_response() {
       "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
       "placement": "placed",
       "window_id": "window:<uuid>",
+      "layer_id": "layer:<uuid>",
       "owner": "client:<uuid>"
     },
     {
@@ -2365,6 +2367,7 @@ fn target_complete_response() {
         "kind": "block",
         "session_id": "session:<uuid>",
         "window_id": "window:01234567-89ab-cdef-0123-456789abcde1",
+        "layer_id": "layer:<uuid>",
         "block_id": "block:<uuid>",
         "label": "shell",
         "where": "window 1"
@@ -2417,6 +2420,7 @@ fn target_resolve_response() {
         "kind": "block",
         "session_id": "session:<uuid>",
         "window_id": "window:<uuid>",
+        "layer_id": "layer:<uuid>",
         "block_id": "block:<uuid>",
         "label": "shell",
         "where": "window 1"

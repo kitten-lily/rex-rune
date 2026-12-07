@@ -3,6 +3,141 @@
 
 use super::*;
 
+/// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime::paint) enum NodeImage {
+    #[default]
+    None,
+    Held(crate::pixels::Held),
+    Unkeepable,
+}
+
+/// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
+pub(super) fn sync_focus_stamp(
+    k: &mut PaintKeep,
+    cur_focus: Option<&str>,
+    cur_flags: (bool, bool, bool),
+    cur_default_ring: Option<NodeId>,
+) {
+    match (&mut k.prev_focus, cur_focus) {
+        (Some(prev), Some(cur)) => {
+            if prev.as_str() != cur {
+                prev.clear();
+                prev.push_str(cur);
+            }
+        }
+        (slot, Some(cur)) => *slot = Some(cur.to_owned()),
+        (slot, None) => *slot = None,
+    }
+    k.prev_focus_flags = cur_flags;
+    k.prev_default_ring = cur_default_ring;
+}
+
+/// Marks only nodes whose painted output can change when focus moves or its visibility flags flip,
+/// avoiding a window-wide `PaintKeep::key` invalidation.
+pub(super) fn mark_focus_dirty(
+    tree: &crate::runtime::types::TreeState,
+    k: &mut PaintKeep,
+    cur_focus: Option<&str>,
+    cur_flags: (bool, bool, bool),
+    cur_default_ring: Option<NodeId>,
+) {
+    let path_changed = k.prev_focus.as_deref() != cur_focus;
+    let flags_changed = k.prev_focus_flags != cur_flags;
+    let ring_changed = k.prev_default_ring != cur_default_ring;
+    if !path_changed && !flags_changed && !ring_changed {
+        return;
+    }
+    let n = tree.nodes.len();
+    let mark_path = |path: &str, moved_at: &mut [bool]| {
+        if let Some(f) = tree.index_of_path(path) {
+            let mut cur = Some(f);
+            while let Some(a) = cur {
+                moved_at[a] = true;
+                cur = tree.nodes[a].parent;
+            }
+            // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
+            // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
+            for j in f + 1..n {
+                if tree.nodes[j].parent.is_none_or(|p| p < f) {
+                    break;
+                }
+                if tree.nodes[j].focus.get().is_some_and(|fc| {
+                    fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
+                }) {
+                    moved_at[j] = true;
+                }
+            }
+            return;
+        }
+        // `path` is no longer live (unmounted or scrolled out): mark the deepest surviving prefix
+        // ancestor and its chain so `focus_within` and `group_focused` repaint.
+        let mut prefix = path;
+        while let Some(slash) = prefix.rfind('/') {
+            prefix = &prefix[..slash];
+            if let Some(a) = tree.index_of_path(prefix) {
+                let mut cur = Some(a);
+                while let Some(p) = cur {
+                    moved_at[p] = true;
+                    cur = tree.nodes[p].parent;
+                }
+                break;
+            }
+        }
+    };
+    if path_changed || flags_changed {
+        if let Some(prev) = k.prev_focus.as_deref() {
+            mark_path(prev, &mut k.moved_at);
+        }
+        if let Some(cur) = cur_focus
+            && k.prev_focus.as_deref() != Some(cur)
+        {
+            mark_path(cur, &mut k.moved_at);
+        }
+    }
+    if ring_changed {
+        for id in [k.prev_default_ring, cur_default_ring].into_iter().flatten() {
+            if let Some(&i) = tree.node_index.get(&id)
+                && i < n
+            {
+                k.moved_at[i] = true;
+            }
+        }
+    }
+    let (old_kb, new_kb) = (k.prev_focus_flags.0, cur_flags.0);
+    if (old_kb || new_kb) && (path_changed || old_kb != new_kb) {
+        let old_focus = k.prev_focus.as_deref();
+        let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
+        let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
+        for (i, node) in tree.nodes.iter().enumerate() {
+            if k.moved_at[i] {
+                continue;
+            }
+            if let Some(fc) = node.focus.get()
+                && fc.ring.is_some()
+                && let Some(key) = fc.ring_for.as_deref()
+            {
+                let was = old_kb && old_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                let now = new_kb && new_seg.is_some_and(|s| crate::runtime::element_path::segment_matches_key(s, key));
+                if was != now {
+                    k.moved_at[i] = true;
+                    continue;
+                }
+            }
+            if let Some(vc) = node.vis.cold.get()
+                && vc.group_focus.is_some()
+                && vc.group_motion.is_none()
+                && (node.group_fade || vc.group_opacity.is_some() || vc.group_fill.is_some() || vc.group_border.is_some())
+                && crate::runtime::motion::props::group_focused(old_kb, old_focus, node)
+                    != crate::runtime::motion::props::group_focused(new_kb, cur_focus, node)
+            {
+                k.moved_at[i] = true;
+            }
+        }
+    }
+    sync_focus_stamp(k, cur_focus, cur_flags, cur_default_ring);
+}
+
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
@@ -98,6 +233,8 @@ pub(super) fn cached_inh_keys(
 pub(super) struct ScanCtx {
     has_dissolve: bool,
     has_modal: bool,
+    has_versioned_shape: bool,
+    passive_shape_mode: crate::el::PassiveShapeMode,
     has_reveals: bool,
     has_loops: bool,
     has_static_scales: bool,
@@ -120,6 +257,8 @@ impl ScanCtx {
         Self {
             has_dissolve: rt.tree.has_dissolve,
             has_modal: rt.active_modal().is_some(),
+            has_versioned_shape: rt.tree.has_versioned_shapes(),
+            passive_shape_mode: rt.paint.passive_shape_mode,
             has_reveals: !rt.motion.reveals_is_empty(),
             has_loops: !rt.motion.loops_is_empty(),
             has_static_scales: !rt.paint.static_scales.is_empty(),
@@ -153,13 +292,35 @@ pub(super) fn fill_fits(rt: &mut RuntimeCore) {
 }
 
 #[inline]
-pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+fn own_key_with(
+    rt: &RuntimeCore,
+    has_dissolve: bool,
+    has_modal: bool,
+    has_versioned_shape: bool,
+    passive_shape_mode: crate::el::PassiveShapeMode,
+    i: usize,
+) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = ctx.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = !ctx.has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    let own = h.finish();
+    let dissolve = has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
+    let additive_parent = has_dissolve
+        && rt.tree.nodes[i]
+            .parent
+            .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
+    let modal = !has_modal || rt.modal_member(i);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    if has_versioned_shape
+        && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+        && sb.is_versioned()
+    {
+        h.write_u64(sb.effective_rev(passive_shape_mode));
+    }
+    h.finish()
+}
+
+#[inline]
+pub(super) fn own_and_dynamic(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> (u64, bool) {
+    let own = own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, i);
     let k = &rt.paint.keep;
     let fit = k.fits[i] && dynamic_ok_with(rt, ctx, i, &k.ranged);
     (own, fit)
@@ -224,14 +385,16 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
     assert!(k.recs[hi..].iter().all(|r| r.inst.iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
-/// The per-node rows and modal membership paint reads besides the node.
+/// The per-node rows, dissolve flags and modal membership paint reads besides the node.
 pub(super) fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let dissolve = rt.tree.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false);
-    let modal = rt.active_modal().is_none() || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1));
-    h.finish()
+    own_key_with(
+        rt,
+        rt.tree.has_dissolve,
+        rt.active_modal().is_some(),
+        rt.tree.has_versioned_shapes(),
+        rt.paint.passive_shape_mode,
+        i,
+    )
 }
 
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
@@ -248,8 +411,9 @@ pub(super) fn static_ok(n: &Node) -> bool {
     });
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {
         vc.backdrop_blur <= 0.0
+            && !vc.clip_in_scroll
             && vc.effect.is_none()
-            && vc.pixels.is_none()
+            && vc.shader.is_none()
             && vc.web_image.is_none()
     });
     let text_cold_ok = n.text.as_ref().and_then(|t| t.cold.get()).is_none_or(|tc| {

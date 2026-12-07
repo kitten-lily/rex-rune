@@ -577,14 +577,12 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.recording().is_none() {
         return false;
     }
-    // Keep repeats/releases local even if Save or Escape closes the recorder this press.
-    let identity = Input {
-        event,
-        code: tx.physical_key(),
-        base: tx.key_base(),
-        repeat: tx.key_repeat(),
+    // Caps Lock and its like are no shortcut's key, as a modifier alone is not.
+    if super::input::keyboard_state_key(&event.key) {
+        return true;
     }
-    .identity();
+    // Keep repeats/releases local even if Save or Escape closes the recorder this press.
+    let identity = Input::from_tx(event, tx).identity();
     s.bindings.consumed.insert(identity, true);
     let Some(recorder) = s.recorder.as_mut() else {
         return false;
@@ -596,6 +594,11 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // A held key is one press, and a key an input method is composing with is its own.
     if tx.key_repeat() || recorder.composing {
+        return true;
+    }
+    // Hyper and a separate Meta are not in `Mods`: the key would be recorded as if bare.
+    if super::input::unnamed_chord(tx) {
+        recorder.refused = Some("That key has no name a shortcut can use.");
         return true;
     }
     let m = event.mods;
@@ -616,10 +619,8 @@ pub fn key(s: &mut Workspace, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     let input = Input {
-        event,
-        code: tx.physical_key(),
-        base: tx.key_base(),
         repeat: false,
+        ..Input::from_tx(event, tx)
     };
     recorder.refused = match chord_of(input) {
         None => Some("That key has no name a shortcut can use."),

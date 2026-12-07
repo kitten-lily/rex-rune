@@ -1,4 +1,5 @@
-//! API 20 adds optional `undoable` flags on close/destroy calls and `client.undo_close`.
+//! API 20 adds undoable closes and `client.undo_close`. API 33 replaces the boolean
+//! `undoable` with `undoable_for_secs`, which is what these types now carry.
 use rexrs::api::{
     Method, block,
     client::{UndoClose, UndoCloseResponse},
@@ -7,24 +8,27 @@ use rexrs::api::{
 use serde_json::json;
 
 #[test]
-fn undoable_is_omitted_by_default_and_serialized_when_set() {
+fn undoable_for_secs_is_omitted_by_default_and_serialized_when_set() {
     let close_block = block::Close::new("session:1");
     let value = serde_json::to_value(&close_block).unwrap();
+    assert!(value.get("undoable_for_secs").is_none());
+    let value = serde_json::to_value(close_block.undoable_for_secs(60)).unwrap();
+    assert_eq!(value["undoable_for_secs"], json!(60));
     assert!(value.get("undoable").is_none());
-    let value = serde_json::to_value(close_block.undoable(true)).unwrap();
-    assert_eq!(value["undoable"], json!(true));
 
     let close_window = session::CloseWindow::new("session:1").window_id("window:1");
     let value = serde_json::to_value(&close_window).unwrap();
+    assert!(value.get("undoable_for_secs").is_none());
+    let value = serde_json::to_value(close_window.undoable_for_secs(60)).unwrap();
+    assert_eq!(value["undoable_for_secs"], json!(60));
     assert!(value.get("undoable").is_none());
-    let value = serde_json::to_value(close_window.undoable(true)).unwrap();
-    assert_eq!(value["undoable"], json!(true));
 
     let destroy = session::Destroy::new("session:1");
     let value = serde_json::to_value(&destroy).unwrap();
+    assert!(value.get("undoable_for_secs").is_none());
+    let value = serde_json::to_value(destroy.undoable_for_secs(60)).unwrap();
+    assert_eq!(value["undoable_for_secs"], json!(60));
     assert!(value.get("undoable").is_none());
-    let value = serde_json::to_value(destroy.undoable(true)).unwrap();
-    assert_eq!(value["undoable"], json!(true));
 }
 
 #[test]

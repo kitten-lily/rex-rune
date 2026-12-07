@@ -45,23 +45,41 @@ pub(crate) struct HostState {
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
     pub(crate) native_overlay: bool,
+    /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
+    /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
+    /// and blinks its caret even while `window_focused` stays `None` or `Some(false)`.
+    pub(crate) nonactivating_overlay: bool,
     /// The window or overlay surface's frame counts, published by its host.
     pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
     /// `App::dev_stats`.
     pub(crate) app_stats: Option<fn() -> String>,
+    /// Validated HTML attribute name for `El::test_id` (`App::test_id_attribute`; `None` means `"data-testid"`).
+    pub(crate) test_id_attribute: Option<String>,
+    /// Opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`).
+    pub(crate) web_automation: bool,
     /// The window's content top-left in global screen points, as its host last saw it.
     window_origin: (f32, f32),
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Per-window focus/press state for classifying [`Tx::press_activation`].
+    pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
     pub(crate) window_resting: bool,
     /// A frame change for the window (`Tx::resize_window`), with its spring resolved.
     pub(crate) window_frame: Option<crate::window::frame::FrameRequest>,
+    /// Key of the window hosting this runtime (`Cx::window_key`, `Tx::window_key`).
+    pub(in crate::runtime) window_key: Option<Rc<str>>,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
     pub(crate) window_color_scheme: Option<crate::ColorScheme>,
+    /// Active per-window color scheme (`App::color_scheme`, `WindowSpec::color_scheme`,
+    /// `Tx::set_color_scheme`, `WindowHandle::set_color_scheme`), defaulting to `System`.
+    pub(crate) color_scheme: crate::ColorScheme,
+    /// Optional CLI `--theme light|dark` override set by the host; takes precedence over
+    /// `color_scheme` and the app-wide scheme when resolving menu and tooltip polarity.
+    pub(crate) theme_override: Option<crate::ColorScheme>,
     /// Per-window system backdrop requested via `Tx::set_window_backdrop`, taken by the host.
     pub(crate) window_backdrop_request: Option<crate::WindowBackdrop>,
     /// Per-window resize anchor requested via `Tx::set_resize_anchor`, taken by the host.
@@ -75,6 +93,11 @@ pub(crate) struct HostState {
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// Per-window content aspect ratio requested via `Tx::set_window_aspect_ratio`, taken by the host.
     pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+    /// Active keep-awake request for this window (`App::keep_awake`, `Tx::set_keep_awake`,
+    /// `WindowHandle::set_keep_awake`), reported by [`Cx::keep_awake`].
+    pub(crate) keep_awake: bool,
+    /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
+    pub(crate) window_keep_awake: Option<bool>,
 
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
@@ -117,6 +140,8 @@ pub(crate) struct HostState {
     pending_open_urls: Vec<crate::open_url::Link>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
+    /// Opt-in (`App::in_window_popup_menus`) routing pop-up and field menus to `on_popup_menu` / `on_field_menu` on macOS and Windows too.
+    pub(in crate::runtime) in_window_popup_menus: bool,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
     pub(in crate::runtime) popup_fallback: popup_fallback::PopupFallbackState,
     /// Monotonic token tagging each opened fallback pop-up menu.
@@ -146,6 +171,16 @@ pub(crate) struct HostState {
     /// File dialog callbacks, by id, until their answer runs.
     pub(in crate::runtime) file_dialog_answers: Vec<(u64, crate::file_dialog::AnswerFn)>,
     pub(in crate::runtime) next_file_dialog: u64,
+    /// True when the embedding host presents share sheets itself rather than refusing them.
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+    pub(crate) share_sheets: bool,
+    /// The system share sheet asked for (`Tx::share`) and not yet answered.
+    pub(crate) sharing: crate::share::Sharing,
+    /// Pending frame capture requests and callbacks (`Tx::capture_frame`).
+    pub(crate) frame_captures: crate::frame::capture::CaptureQueue,
+    pub(crate) after_presented: crate::frame::after_presented::AfterPresentedQueue,
+    /// `Tx::capture_subtree` pending requests and callbacks.
+    pub(crate) subtree_captures: crate::runtime::subtree_capture::SubtreeCaptures,
     /// `Tx::announce`'s last words, for the accessibility tree's live region.
     pub(crate) announcement: crate::a11y::Announcement,
     /// `Tx::haptic` requests waiting for `Runtime::take_haptics`.
@@ -178,6 +213,12 @@ pub(crate) struct HostState {
     /// smaller than the layout viewport (e.g. an on-screen keyboard under `resizes-visual`), or
     /// `None` when the full layout viewport is visible.
     pub(in crate::runtime) visual_viewport_y: Option<(f32, f32)>,
+    /// Shared secondary windows queued via [`Tx::open_shared_window`] waiting for the host to
+    /// promote state and launch them.
+    pub(crate) pending_shared_windows: Vec<crate::el::SharedWindowRequest>,
+    /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
+    /// call order so requests across windows resolve last-call-wins.
+    pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
 }
 
 impl HostState {
@@ -209,21 +250,30 @@ impl HostState {
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
             native_overlay: false,
+            nonactivating_overlay: false,
             surface_stats: None,
             app_stats: None,
+            test_id_attribute: None,
+            web_automation: false,
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
+            window_key: None,
             window_title: Default::default(),
             window_color_scheme: None,
+            color_scheme: crate::ColorScheme::System,
+            theme_override: None,
             window_backdrop_request: None,
             window_resize_anchor: None,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             committed_resize_anchor: crate::ResizeAnchor::TopLeft,
             window_size_limits: None,
             window_aspect_ratio: None,
+            keep_awake: false,
+            window_keep_awake: None,
 
             represented_file: Default::default(),
             document_edited: Default::default(),
@@ -242,6 +292,7 @@ impl HostState {
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
             popups: Default::default(),
+            in_window_popup_menus: false,
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
             #[cfg(test)]
@@ -256,6 +307,11 @@ impl HostState {
             file_dialog: Default::default(),
             file_dialog_answers: Vec::new(),
             next_file_dialog: 0,
+            share_sheets: false,
+            sharing: Default::default(),
+            frame_captures: Default::default(),
+            after_presented: Default::default(),
+            subtree_captures: Default::default(),
             announcement: Default::default(),
             haptics: Default::default(),
             a11y: None,
@@ -271,6 +327,16 @@ impl HostState {
             safe_area: None,
             keyboard_inset: 0.0,
             visual_viewport_y: None,
+            pending_shared_windows: Vec::new(),
+            pending_focus_window: None,
+        }
+    }
+
+    /// Records a `Tx::focus_window` request when its monotonic `order` is at least as recent as
+    /// any currently latched request.
+    pub(crate) fn queue_focus_window(&mut self, order: std::num::NonZeroU64, key: String) {
+        if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
+            self.pending_focus_window = Some((order, key));
         }
     }
 
@@ -282,7 +348,7 @@ impl HostState {
     /// Updates the cached global screen origin; returns true when it changed.
     #[inline]
     pub(super) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if self.window_origin == origin { return false; }
+        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
         self.window_origin = origin;
         true
     }
@@ -420,6 +486,17 @@ impl HostState {
     #[inline]
     pub(crate) fn set_fit_height(&mut self, on: bool) {
         self.content_sizing = if on { crate::ContentSizing::FitHeight } else { crate::ContentSizing::Fixed };
+    }
+
+    #[inline]
+    pub(crate) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        self.color_scheme = scheme;
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn set_theme_override(&mut self, scheme: Option<crate::ColorScheme>) {
+        self.theme_override = scheme;
     }
 
     #[inline]

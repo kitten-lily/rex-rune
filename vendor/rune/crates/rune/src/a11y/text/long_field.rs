@@ -164,9 +164,10 @@ impl RuntimeCore {
         let preedit_info = input.edit.preedit().map(|(p, cur)| {
             let r = input.edit.range();
             let caret_in_pre = cur.map_or(p.len(), |(_, b)| b.min(p.len()));
-            (r.0, r.1, p.len(), caret_in_pre)
+            (input.edit.display_preedit_start(), input.edit.display_index(r.1), p.len(), caret_in_pre)
         });
-        let model_text = input.edit.text.as_str();
+        let concealed_plain = input.edit.has_display_transforms().then(|| input.edit.display_plain());
+        let model_text = concealed_plain.as_deref().unwrap_or(input.edit.text.as_str());
         let model_len = model_text.len();
         let map_disp = |d: usize, is_end: bool| -> usize {
             let Some((sel_a, sel_b, p_len, _)) = preedit_info else {
@@ -237,7 +238,7 @@ impl RuntimeCore {
         let content = spec.content.as_str();
         let layout = tl.view();
         let (origin, px) = self.a11y_text_origin(i, spec, layout);
-        let layout_h = layout.spec_height(spec.style, self.env.scale, spec.exact_lines);
+        let layout_h = layout.spec_height_with_mode(spec.style, self.env.scale, spec.exact_lines, spec.cold.line_height_mode);
         let raw_top = (clip_y[0] - origin[1]) * px;
         let raw_bot = (clip_y[1] - origin[1]) * px;
         let mut out = Vec::new();
@@ -246,7 +247,7 @@ impl RuntimeCore {
             let bot_px = raw_bot.max(top_px);
             for p in layout.pieces_in(top_px, bot_px).filter(|p| p.shaped) {
                 if out.len() >= MAX_DRAWN_LINES { break; }
-                push_piece_lines_in(p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
+                push_piece_lines_in(layout, p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
             }
         }
         if input.edit.focused && out.len() < MAX_DRAWN_LINES {
@@ -269,7 +270,7 @@ impl RuntimeCore {
                     let total = cp.layout.len();
                     if (cp.is_blank() || total == 0) && !cp.is_whole() {
                         let mut single = Vec::new();
-                        push_piece_lines_in(cp, content, px, origin, None, 1, &mut single);
+                        push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
                         if let Some(cl) = single.pop() {
                             let pos = out.partition_point(|l| l.range.start < cl.range.start);
                             out.insert(pos, cl);

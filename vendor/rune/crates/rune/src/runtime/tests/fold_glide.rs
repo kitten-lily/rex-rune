@@ -230,6 +230,130 @@ fn held_section(s: &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
     col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
 }
 
+/// A fold's group with 'steps' 28 pt rows under a 28 pt header, and a 100 pt row below.
+fn tall_section(s: &(bool, usize, f32), _: &mut Cx<(bool, usize, f32)>) -> El {
+    let mut group = col().key("group").w_full().child(el().key("hdr").w_full().h(28.0).sticky_top(0.0));
+    if s.0 {
+        group = group.child(col().key("steps").w_full().children((0..s.1).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+    }
+    let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+        el().key("before").w_full().h(200.0),
+        col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0)).child(group),
+        el().key("after").w_full().h(s.2),
+    ]);
+    col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+}
+
+/// Opening a 1,150–7,000 pt fold at a pinned end carries its own spring at most MAX_END_SWEEP
+/// (viewport_h x 0.55, at most 320 pt) and lands the rest at once, rather than sweeping the
+/// whole fold past the reader in a fifth of a second.
+#[test]
+fn a_tall_fold_opening_at_a_pinned_end_sweeps_no_further_than_the_cap() {
+    for steps in [2, 40, 250] {
+        let mut rt = Runtime::new((false, steps, 100.0), tall_section, (300.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let max = rt.scroll.scrolls.values().next().unwrap().max as f32;
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, max));
+        for _ in 0..4 {
+            rt.frame(1.0 / 120.0);
+        }
+        rt.update(|s, tx| {
+            s.0 = true;
+            tx.keep_on_screen("turn");
+        });
+        rt.frame(0.0);
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("turn")).unwrap().id;
+        let g = rt.motion.grows.get(&id).expect("the fold grows");
+        let apex = (200.0f32 * 0.55).min(320.0);
+        let travel = g.stop_at().map_or(g.target - g.h, |at| at - g.h);
+        assert!(travel <= apex + 0.5, "{steps} steps: the spring travels {travel} pt, over the {apex} pt cap");
+        if steps == 250 {
+            assert!(g.stop_at().is_some(), "a 7,028 pt opening is capped");
+            assert!(travel < 120.0, "a 7,028 pt fold is capped: {travel} pt");
+        }
+        for _ in 0..120 {
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(!rt.animating, "{steps}: it settles");
+        let turn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("turn")).unwrap();
+        assert_eq!(turn.rect[3], 28.0 + 28.0 * steps as f32, "{steps}: it ends fully open");
+    }
+}
+
+/// The cap keeps the tall opening clear of the gate's jumps: the spring's short sweep is
+/// smooth, and the rest lands where nothing that shows moves.
+#[test]
+fn a_tall_fold_opening_at_a_pinned_end_passes_the_motion_gate() {
+    let mut run = crate::motion_gate::Run::new(
+        Runtime::new((false, 250, 100.0), tall_section, (300.0, 200.0), Env::new(true, 1.0)),
+        120.0,
+    );
+    run.rt.frame(0.0);
+    let max = run.rt.scroll.scrolls.values().next().unwrap().max as f32;
+    run.rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, max));
+    run.idle(0.1);
+    run.step();
+    run.act("open", |rt| {
+        rt.update(|s, tx| {
+            s.0 = true;
+            tx.keep_on_screen("turn");
+        });
+    });
+    run.play(0.75);
+    let findings = run.finish();
+    let jumps: Vec<String> = findings.iter()
+        .filter(|f| ["jump", "jerk", "stop-start", "reversal", "overshoot", "step-snap"].contains(&f.kind))
+        .map(ToString::to_string)
+        .collect();
+    assert!(jumps.is_empty(), "{jumps:#?}");
+    // The capped remainder lands offscreen: the pinned end follows it in one frame, carrying
+    // every row that shows by the same delta, so nothing visible moves.
+    let offsets: Vec<_> = findings.iter().filter(|f| f.kind == "offset-jump").collect();
+    assert!(offsets.iter().all(|f| f.detail.contains("carrying")), "{offsets:#?}");
+}
+
+/// An app holding a header on screen (`Tx::keep_on_screen`) while a tall fold opens at a
+/// pinned end: the header stays exactly where it shows and the fold opens down the viewport,
+/// rather than the end riding the fold's top up out of view under the keep.
+#[test]
+fn a_tall_fold_opening_at_a_pinned_end_under_a_keep_leaves_its_header_where_it_shows() {
+    let mut run = crate::motion_gate::Run::new(
+        Runtime::new((false, 250, 100.0), tall_section, (300.0, 200.0), Env::new(true, 1.0)),
+        120.0,
+    );
+    run.rt.frame(0.0);
+    let max = run.rt.scroll.scrolls.values().next().unwrap().max as f32;
+    run.rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, max));
+    run.idle(0.1);
+    run.step();
+    assert!(run.rt.scroll.scrolls.values().next().is_some_and(|st| st.pinned()), "the viewport starts pinned to its end");
+    let hdr = |rt: &Runtime<(bool, usize, f32)>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap().rect[1];
+    let top = hdr(&run.rt);
+    assert!(top > 0.0 && top < 200.0, "the header shows {top} pt down the viewport");
+    run.act("open", |rt| {
+        rt.update(|s, tx| {
+            s.0 = true;
+            tx.keep_on_screen("hdr");
+        });
+    });
+    let mut tops = Vec::new();
+    for _ in 0..120 {
+        run.step();
+        tops.push(hdr(&run.rt));
+    }
+    let moved = tops.iter().copied().fold(0.0f32, |most, y| most.max((y - top).abs()));
+    assert!(moved < 0.5, "the header moved {moved} pt from {top}: {tops:?}");
+    let turn = run.rt.elements().into_iter().find(|e| e.key.as_deref() == Some("turn")).unwrap();
+    assert_eq!(turn.rect[3], 28.0 + 28.0 * 250.0, "the fold ends fully open");
+    assert!(!run.rt.animating, "it settles");
+    let findings = run.finish();
+    let bad: Vec<String> = findings.iter()
+        .filter(|f| ["jump", "jerk", "stop-start", "reversal", "overshoot", "step-snap"].contains(&f.kind))
+        .map(ToString::to_string)
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// Shuts the fold from its stuck header with the timeline scrolled to `offset`, holding the
 /// header, and returns each frame's tops of the header, the rows around the fold and every step
 /// that draws in the window.
@@ -687,4 +811,148 @@ fn keep_on_screen_on_row_above_fold_unpins_while_row_below_keeps_end() {
         assert!((y_of(&rt, "after") - after_y).abs() < 0.5, "frame {f}: row below drifted");
     }
     assert!(rt.scroll.scrolls[&scroll_id].pinned());
+}
+
+/// Opening a fold taller than `max_end_sweep` (320 pt) inside a short `stick_bottom` viewport
+/// that still fits (or only slightly overflows) must expand downward into the empty room without
+/// lifting the header into the gap above or snapping at settle.
+#[test]
+fn a_fold_opening_into_spare_room_at_a_pinned_end_never_lifts_or_snaps() {
+    fn short_session(s: &(bool, usize), _: &mut Cx<(bool, usize)>) -> El {
+        let mut group = col().key("group").w_full().pt(26.0).child(el().key("hdr").w_full().h(28.0));
+        if s.0 {
+            group = group.child(col().key("steps").w_full()
+                .children((0..s.1).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+        }
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+            el().key("before").w_full().h(160.0),
+            col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0)).child(group),
+            el().key("after").w_full().h(40.0),
+        ]);
+        col().key("scroll").size(300.0, 720.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    // 1. Fits completely when open (15 * 28 = 420 pt body > 320 pt cap, total 674 <= 720):
+    // header never moves and the motion gate sees zero jumps or reversals.
+    let mut run = crate::motion_gate::Run::new(
+        Runtime::new((false, 15), short_session, (300.0, 720.0), Env::new(true, 1.0)),
+        120.0,
+    );
+    run.rt.frame(0.0);
+    run.idle(0.1);
+    run.step();
+    let y_of = |rt: &Runtime<(bool, usize)>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect[1]
+    };
+    let hdr_start = y_of(&run.rt, "hdr");
+    let before_start = y_of(&run.rt, "before");
+    run.act("open", |rt| rt.update(|s, _| s.0 = true));
+    for f in 0..180 {
+        run.step();
+        let hdr_y = y_of(&run.rt, "hdr");
+        let before_y = y_of(&run.rt, "before");
+        assert!((hdr_y - hdr_start).abs() < 0.5, "fits frame {f}: hdr drifted from {hdr_start} to {hdr_y}");
+        assert!((before_y - before_start).abs() < 0.5, "fits frame {f}: before drifted from {before_start} to {before_y}");
+    }
+    assert!(!run.rt.animating);
+    let bad: Vec<String> = run.finish().iter()
+        .filter(|f| ["jump", "stop-start", "reversal", "overshoot", "step-snap"].contains(&f.kind))
+        .map(ToString::to_string)
+        .collect();
+    assert!(bad.is_empty(), "fits: {bad:#?}");
+
+    // 2. Slightly overflows when open (18 * 28 = 504 pt body, total 758 > 720, overflow 38 pt):
+    // header stays locked to `before` (gap never shrinks) and glides smoothly up by 38 pt once
+    // the content reaches the viewport bottom.
+    let mut run = crate::motion_gate::Run::new(
+        Runtime::new((false, 18), short_session, (300.0, 720.0), Env::new(true, 1.0)),
+        120.0,
+    );
+    run.rt.frame(0.0);
+    run.idle(0.1);
+    run.step();
+    let gap = y_of(&run.rt, "hdr") - y_of(&run.rt, "before");
+    run.act("open", |rt| rt.update(|s, _| s.0 = true));
+    let mut prev_hdr = y_of(&run.rt, "hdr");
+    for f in 0..180 {
+        run.step();
+        let hdr_y = y_of(&run.rt, "hdr");
+        let before_y = y_of(&run.rt, "before");
+        assert!(((hdr_y - before_y) - gap).abs() < 0.5, "slight overflow frame {f}: gap changed from {gap} to {}", hdr_y - before_y);
+        assert!(hdr_y <= prev_hdr + 0.5, "slight overflow frame {f}: hdr reversed down from {prev_hdr} to {hdr_y}");
+        prev_hdr = hdr_y;
+    }
+    assert!((prev_hdr - (hdr_start - 38.0)).abs() < 0.5, "settled at -38 pt: {prev_hdr} vs {}", hdr_start - 38.0);
+    assert!(!run.rt.animating);
+    let bad: Vec<String> = run.finish().iter()
+        .filter(|f| ["jump", "jerk", "stop-start", "reversal", "overshoot", "step-snap"].contains(&f.kind))
+        .map(ToString::to_string)
+        .collect();
+    assert!(bad.is_empty(), "slight overflow: {bad:#?}");
+
+    // 3. Overflows past `spare + max_end_sweep` (40 * 28 = 1120 pt body, spare = 466, end > 0):
+    // gap holds while `spare` is filled, and landing at `StopAt` settles at full height cleanly
+    // without jumping `after` (which stays pinned to the bottom once `spare` fills).
+    let mut rt = Runtime::new((false, 40), short_session, (300.0, 720.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let mut prev_after = y_of(&rt, "after");
+    rt.update(|s, _| s.0 = true);
+    for f in 0..180 {
+        rt.frame(1.0 / 120.0);
+        let after_y = y_of(&rt, "after");
+        if after_y < 679.0 {
+            // Still filling spare room: header stays completely unlifted.
+            let hdr_y = y_of(&rt, "hdr");
+            assert!((hdr_y - hdr_start).abs() < 0.5, "tall spare frame {f}: hdr lifted from {hdr_start} to {hdr_y}");
+        }
+        assert!(after_y >= prev_after - 0.5, "tall spare frame {f}: after jumped up from {prev_after} to {after_y}");
+        prev_after = after_y;
+    }
+    assert!(!rt.animating);
+    let turn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("turn")).unwrap();
+    assert_eq!(turn.rect[3], 26.0 + 28.0 + 40.0 * 28.0);
+}
+
+/// Shutting a fold whose row carries top padding above its sticky header (`pt(26.0)`, as in
+/// OpenCode's `turns::group`) must clip lifted steps at the header's top rather than letting
+/// them peek out above the header in the row's top padding while the fold closes.
+#[test]
+fn a_padded_fold_shut_from_its_stuck_header_clips_lifted_steps_at_the_header_top() {
+    fn padded_section(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut group = col().key("group").w_full().pt(26.0).child(el().key("hdr").w_full().h(28.0).sticky_top(0.0));
+        if *open {
+            group = group.child(col().key("steps").w_full()
+                .children((0..40).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+        }
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+            el().key("before").w_full().h(120.0),
+            col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0)).child(group),
+            el().key("after").w_full().h(40.0),
+        ]);
+        col().key("scroll").size(300.0, 260.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    let mut rt = Runtime::new(true, padded_section, (300.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let max = rt.scroll.scrolls.values().next().unwrap().max as f32;
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, max));
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let hdr = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap();
+    assert!(hdr.stuck > 400.0, "header starts stuck: {hdr:?}");
+
+    rt.update(|open, tx| { *open = false; tx.keep_on_screen("hdr"); });
+    for f in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let hdr_top = els.iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap().rect[1];
+        for e in els.iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("step-")) && e.visible[3] > 0.5) {
+            assert!(
+                e.visible[1] >= hdr_top - 0.5,
+                "frame {f}: {:?} peeked above hdr ({hdr_top}) at visible={:?}",
+                e.key, e.visible
+            );
+        }
+    }
+    assert!(!rt.animating);
 }

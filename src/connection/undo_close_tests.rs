@@ -98,14 +98,48 @@ async fn terminal_at(host: &HostConnection, count: u64, title: &str) -> Arc<Mute
     host.model.lock().unwrap().terminals[BLOCK].model.clone()
 }
 
+/// The member a human close carries at each negotiated revision: `undoable` on 20-32 and
+/// `undoable_for_secs` on 33 and later, which ignore `undoable`.
+fn undo_member(revision: u32) -> Option<(&'static str, Value)> {
+    if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+        Some(("undoable_for_secs", json!(DEFAULT_UNDO_CLOSE_SECS)))
+    } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
+        Some(("undoable", json!(true)))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn undo_member_follows_the_revision_33_rename() {
+    assert_eq!(UNDO_CLOSE_SECS_MIN_API_REVISION, 33);
+    assert_eq!(DEFAULT_UNDO_CLOSE_SECS, 60);
+    for revision in [0, 13, 19, 20, 32, 33, 37] {
+        let mut payload = json!({"session_id":SESSION,"undoable":true,"undoable_for_secs":5});
+        mark_close_undoable(revision, &mut payload);
+        let mut expected = json!({"session_id":SESSION});
+        if let Some((key, value)) = undo_member(revision) {
+            expected[key] = value;
+        }
+        assert_eq!(payload, expected, "API {revision}");
+    }
+}
+
 #[tokio::test]
 async fn undo_close_pane_tab_and_session_restore_focus_metadata_and_data() {
+    for revision in [20, 32, 33, 37] {
+        undo_close_round_trip(revision).await;
+    }
+}
+
+async fn undo_close_round_trip(revision_negotiated: u32) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (undo_key, undo_value) = undo_member(revision_negotiated).unwrap();
     let server = tokio::spawn(async move {
         let mut ws = accept(&listener, "rex.control.v1").await;
         let data = tokio::spawn(fresh_streams(listener));
-        welcome(&mut ws, 20).await;
+        welcome(&mut ws, revision_negotiated).await;
         let req = recv(&mut ws).await;
         assert_eq!(req["method"], "session.bootstrap");
         let mut initial = serde_json::to_value(boot()).unwrap();
@@ -129,16 +163,13 @@ async fn undo_close_pane_tab_and_session_restore_focus_metadata_and_data() {
             let response = match method {
                 "block.close" | "session.close_window" | "session.destroy" => {
                     assert_eq!(held, None);
-                    let target = match method {
-                        "block.close" => {
-                            json!({"session_id":SESSION,"block_id":BLOCK,"undoable":true})
-                        }
-                        "session.close_window" => {
-                            json!({"session_id":SESSION,"window_id":TAB,"undoable":true})
-                        }
-                        _ => json!({"session_id":SESSION,"undoable":true}),
+                    let mut target = match method {
+                        "block.close" => json!({"session_id":SESSION,"block_id":BLOCK}),
+                        "session.close_window" => json!({"session_id":SESSION,"window_id":TAB}),
+                        _ => json!({"session_id":SESSION}),
                     };
-                    assert_eq!(*payload, target);
+                    target[undo_key] = undo_value.clone();
+                    assert_eq!(*payload, target, "API {revision_negotiated}");
                     held = Some(method.to_owned());
                     revision += 1;
                     // The server does not send a control block_closed event for a held pane.
@@ -293,7 +324,7 @@ fn send_sentinel(host: &HostConnection) {
 
 #[tokio::test]
 async fn undo_close_revision_gate_and_automated_close_shape() {
-    for revision in [13, 19, 20] {
+    for revision in [13, 19, 20, 32, 33, 37] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -304,6 +335,11 @@ async fn undo_close_revision_gate_and_automated_close_shape() {
                 let req = next(&mut ws).await;
                 assert_eq!(req["method"], kind.method());
                 assert_eq!(req["payload"].get("undoable"), None, "API {revision}");
+                assert_eq!(
+                    req["payload"].get("undoable_for_secs"),
+                    None,
+                    "API {revision}"
+                );
                 reply(&mut ws, &req, seq, json!({})).await;
                 let view = next(&mut ws).await;
                 if revision >= FOCUS_HISTORY_MIN_API_REVISION {
@@ -320,7 +356,7 @@ async fn undo_close_revision_gate_and_automated_close_shape() {
                     reply(&mut ws, &view, seq, view_of(SESSION)).await;
                 }
             }
-            if revision == 20 {
+            if revision >= 20 {
                 let req = next(&mut ws).await;
                 assert_eq!(req["method"], "client.undo_close");
                 error(&mut ws, &req, "conflict", 409).await;

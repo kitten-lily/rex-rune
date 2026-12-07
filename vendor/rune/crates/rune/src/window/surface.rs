@@ -13,6 +13,8 @@ pub(in crate::window) mod corners;
 pub(crate) mod damage;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(in crate::window) mod hidden_drawable;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(in crate::window) mod launch_display;
 #[cfg(target_os = "macos")]
 pub(in crate::window) mod launch_drawables;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +27,8 @@ pub(crate) mod poll_pace;
 pub(in crate::window) mod presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod redraw;
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +44,11 @@ pub(crate) use configure::{ConfigureErrorKind, classify_scope_error};
 pub(crate) use configure::configure_then;
 #[cfg(target_os = "macos")]
 pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_os = "macos")]
+pub(crate) use launch_display::{
+    LaunchDisplay, LaunchDisplayEffect, LaunchDisplayEvent, should_attach_launch_hook,
+    should_detach_temporary_hook,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
@@ -361,8 +370,10 @@ pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgp
 /// and rebuilds the `alpha` pass (when there is one) for the new format. Returns false when the
 /// surface can't be configured.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu::SurfaceConfiguration,
-    renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore) -> bool {
+    renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore,
+    meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>) -> bool {
     // Wide-color `Rgba16Float` + `ExtendedSrgbLinear` surfaces always blend in linear light so
     // out-of-sRGB-gamut channels (negative or > 1.0) are preserved without sRGB clamping.
     if is_wide_color_config(config) {
@@ -383,6 +394,9 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
         if let Err(error) = configure(surface, gpu, config) {
             eprintln!("rune: could not reconfigure a surface for a blend switch: {error}");
             return false;
+        }
+        if let Some(meter) = meter {
+            meter.configured();
         }
     }
     let target = blend_target(config.format, srgb);

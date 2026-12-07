@@ -415,6 +415,45 @@ mod tests {
     }
 
     #[test]
+    fn api_32_outbound_tailscale_is_read_from_status_and_bootstrap() {
+        let status = json!({
+            "pid":9, "instance_id":"instance:32", "session_count":1,
+            "started_at":"2026-12-04T22:50:17Z",
+            "exit_empty":false, "config":{"generation":1,"hash":""},
+            "tailscale":{"state":"running","dns_name":"rex.tail1234.ts.net",
+                "allow_tailnet_members":false,"outbound":true},
+        });
+        let mut info = ServerInfo::default();
+        info.apply(Reply::Status(response(status.clone())));
+        let process = info.process.reported().unwrap();
+        let tailscale = process.tailscale.as_ref().unwrap();
+        assert_eq!(
+            (tailscale.state.as_str(), tailscale.outbound),
+            ("running", Some(true))
+        );
+
+        let mut booted = ServerInfo::default();
+        let boot: rexrs::api::session::ServerStatus = serde_json::from_value(status).unwrap();
+        booted.bootstrapped(&boot);
+        let tailscale = booted
+            .process
+            .reported()
+            .unwrap()
+            .tailscale
+            .clone()
+            .unwrap();
+        assert_eq!(tailscale.outbound, Some(true));
+
+        // Left out when off and by servers older than API 32.
+        let mut older = ServerInfo::default();
+        older.apply(Reply::Status(response(json!({
+            "pid":9, "tailscale":{"state":"off","allow_tailnet_members":false},
+        }))));
+        let process = older.process.reported().unwrap();
+        assert_eq!(process.tailscale.as_ref().unwrap().outbound, None);
+    }
+
+    #[test]
     fn the_welcome_gives_the_revision_range_before_either_read() {
         let welcome = |min, newest| {
             serde_json::from_value::<rexrs::Welcome>(json!({

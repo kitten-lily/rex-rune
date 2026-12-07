@@ -1,3 +1,4 @@
+//! `--version` prints this probe's own version and commit and connects to nothing.
 //! `--version-only <unix endpoint>` sends only a version read. Otherwise the probe
 //! creates its own temporary session to exercise the native snapshot and stream paths.
 use anyhow::{Context, Result, ensure};
@@ -53,6 +54,16 @@ fn verify_sequence(stream: &TerminalStream) -> Result<()> {
 async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    if matches!(first.as_deref(), Some("--version" | "-V")) {
+        ensure!(args.next().is_none(), "--version takes no arguments");
+        // Scripts read this to refuse a stale build; it touches no server.
+        println!(
+            "rex-probe {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("REX_BUILD_COMMIT")
+        );
+        return Ok(());
+    }
     if first.as_deref() == Some("--version-only") {
         let endpoint = args
             .next()

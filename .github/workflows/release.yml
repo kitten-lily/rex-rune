@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   release-tools:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install minisign
@@ -23,7 +23,7 @@ jobs:
         run: python3 scripts/test-release.py
 
   install-script:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-8vcpu' || 'ubuntu-24.04' }}
             arch: x86_64
           - runner: ubuntu-24.04-arm
             arch: aarch64
@@ -65,12 +65,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config dpkg-dev desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers
+      # No Actions cache in a release build, the toolchains included.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: false
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
+      # The Ghostty source and Zig packages, fetched with retries before Cargo runs, as in
+      # ci.yml. A release restores no Actions cache: --fresh-cache insists on an empty Zig
+      # cache, so every package is downloaded here and checked against GHOSTTY.lock and
+      # build.zig.zon, and a dropped connection costs a retry, not the release.
+      - name: Ghostty source and Zig packages
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: |
+          python3 scripts/test-prefetch-ghostty.py
+          python3 scripts/prefetch-ghostty.py --fresh-cache
       - name: Formatting, lint, and tests
         run: |
           cargo fmt --all -- --check
@@ -159,7 +172,7 @@ jobs:
 
   arch-package:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,7 +226,7 @@ jobs:
   manual-signing-test:
     if: github.event_name == 'workflow_dispatch'
     needs: [build, arch-package, arch-tests, release-tools, install-script]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -273,7 +286,7 @@ jobs:
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [build, arch-package, arch-tests, release-tools, install-script, attest]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-24.04' }}
     # Default for plan question 6 (key custody): one reviewed job holds the signing secrets. See docs/releases.md.
     environment: release
     # Shared with repo.yml: two signed site rebuilds must never interleave.
@@ -365,7 +378,7 @@ jobs:
 
           Built natively on Ubuntu 24.04; requires glibc 2.39 or newer, graphics drivers, fontconfig, xkbcommon, and Wayland/X11 libraries. These are dynamically linked builds, not self-contained AppImages. See the bundled README for dependencies and installation.
 
-          Requires an existing Rex server with API revisions 0 through 31. Installing the client does not start, stop, or modify a Rex server.
+          Requires an existing Rex server with API revisions 0 through 37. Installing the client does not start, stop, or modify a Rex server.
           EOF
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Rex Rune ${GITHUB_REF_NAME#v}" --notes-file RELEASE-NOTES.md
           gh release upload "$GITHUB_REF_NAME" ./*.tar.gz ./*.deb ./*.pkg.tar.zst ./*.pkg.tar.zst.sig SHA256SUMS SHA256SUMS.minisig latest.json latest.json.minisig install.sh install.sh.minisig
@@ -395,3 +408,114 @@ jobs:
     steps:
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment
+
+  # After the signed release is published, in the `cachix` environment and never beside the
+  # `release` environment's signing keys. cachix-action only adds the substituter (skipPush,
+  # no daemon, no token) with the Cachix CLI from flake.lock's nixpkgs, so master's store
+  # path substitutes in seconds when it is cached. One explicit step pushes ./result and
+  # moves the rolling release-<system> pin, unless a newer release is already published.
+  nix-cachix:
+    name: Pin Nix release on Cachix (${{ matrix.system }})
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish]
+    environment: cachix
+    # Overlapping tag runs for one architecture must not interleave the check and the pin.
+    concurrency:
+      group: cachix-release-pin-${{ matrix.system }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ${{ (contains(fromJSON('["push","merge_group","schedule","workflow_dispatch","repository_dispatch","release"]'), github.event_name) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-8vcpu' || 'ubuntu-24.04' }}
+            system: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            system: aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            sandbox = true
+      - name: Verify Nix sandbox is active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Build pinned Cachix CLI from flake.lock nixpkgs
+        id: cachix-cli
+        run: |
+          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
+          cachix_bin="$cachix_out/bin/cachix"
+          test -x "$cachix_bin"
+          "$cachix_bin" --version
+          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: rex-rune
+          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
+          skipPush: true
+          useDaemon: false
+      - name: Verify Nix sandbox is still active
+        run: test "$(nix config show sandbox)" = "true"
+      - name: Substitute or build packaged output
+        run: nix build --print-build-logs .#packages.${{ matrix.system }}.rex-rune
+      - name: Check packaged binaries
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
+          test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
+          ./result/bin/rex-rune --help > /dev/null
+      - name: Push and pin release on Cachix
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
+          SYSTEM: ${{ matrix.system }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -n "$CACHIX_AUTH_TOKEN"
+          out="$(readlink -f ./result)"
+          nix path-info -Sh "$out"
+          "$CACHIX_BIN" push rex-rune "$out"
+          # Pin revisions are kept in write order, and GitHub's Latest is whichever tag published
+          # last, so the pin only moves for a tag at or above every published stable release.
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          result="$(python3 -c '
+          import json, re, sys
+          TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          def parse(tag):
+              m = TAG.match(tag)
+              return tuple(map(int, m.groups())) if m else None
+          current = parse(sys.argv[1])
+          if current is None:
+              sys.exit(f"not a vX.Y.Z tag: {sys.argv[1]!r}")
+          with open(sys.argv[2]) as f:
+              pages = json.load(f)
+          published = [
+              (version, r["tag_name"])
+              for page in pages
+              for r in page
+              if not r.get("draft") and not r.get("prerelease")
+              and (version := parse(r["tag_name"])) is not None
+          ]
+          if not published:
+              print("pin none")
+          else:
+              version, tag = max(published)
+              print("pin" if current >= version else "skip", tag)
+          ' "$GITHUB_REF_NAME" "$RUNNER_TEMP/releases.json")"
+          read -r decision highest <<< "$result"
+          if [ "$decision" = pin ]; then
+            "$CACHIX_BIN" pin rex-rune "release-$SYSTEM" "$out" --keep-revisions 10
+          else
+            echo "$GITHUB_REF_NAME is older than the highest published release $highest: pushed, release-$SYSTEM pin left unchanged."
+          fi

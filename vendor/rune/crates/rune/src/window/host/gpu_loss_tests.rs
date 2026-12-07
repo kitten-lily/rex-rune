@@ -205,8 +205,10 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
     );
     rt.poll = Some(poll);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared,
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: Some(|s: &mut State, tx: &mut Tx| {
@@ -221,13 +223,20 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
         on_power: None,
+        on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
+        turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        #[cfg(all(debug_assertions, not(target_os = "android")))]
+        dev_state: None,
     };
 
     // Simulate latch wake: window_error is set before poll_hidden runs, and Tx::set_title lands.
@@ -762,4 +771,33 @@ mod noop_tests {
         assert!(gpu3.is_lost());
         assert!(!should_present_after_submit(gpu3.is_lost(), false));
     }
+}
+
+#[test]
+fn finalize_present_retries_marks_loss_and_clears_on_healthy_present() {
+    use super::super::render::finalize_present_retries;
+    use crate::gpu::fallback::{GpuMode, Policy};
+    use crate::window::surface::{SurfaceRetries, SurfaceStep};
+
+    let t0 = crate::time::now();
+    let mut retries = SurfaceRetries::for_mode(GpuMode::Hardware);
+    assert!(finalize_present_retries(false, &mut retries));
+    assert!(!retries.recovery_paint_due(false, false));
+
+    // Device lost after `pre_present_notify()`: finalize marks a recovery present owed.
+    assert!(!finalize_present_retries(true, &mut retries));
+    assert!(retries.recovery_paint_due(false, false), "lost present must mark recovery owed");
+    assert_eq!(retries.failures(t0), 0, "finalize itself does not consume a replacement attempt");
+
+    // Replacement stays owed until a healthy present completes.
+    assert_eq!(
+        retries.attempt(t0, Policy::Automatic, true),
+        SurfaceStep::Replace { mode: GpuMode::Hardware, switched_to_software: false },
+    );
+    assert!(retries.recovery_paint_due(false, false));
+    assert!(!finalize_present_retries(true, &mut retries), "second lost present stays owed");
+    assert!(retries.recovery_paint_due(false, false));
+    assert!(finalize_present_retries(false, &mut retries), "healthy present settles recovery");
+    assert!(!retries.recovery_paint_due(false, false));
+    assert_eq!(retries.failures(t0), 1, "healthy present does not reset loss count");
 }

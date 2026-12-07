@@ -600,8 +600,9 @@ impl Workspace {
         let binary = binary.clone();
         self.save();
         *self.restart.lock().unwrap() = Some(binary);
-        // Rune checks this flag at shutdown. Let the loop return so main can restart.
-        rune::orderly_exit();
+        // Closing the last window quits through Rune's fast exit, whose last step (`exit`) ends
+        // the hosts and starts this binary. Never an orderly exit: its teardown crashed in
+        // libwayland-client on GNOME Wayland (#256).
         tx.close_window();
     }
 

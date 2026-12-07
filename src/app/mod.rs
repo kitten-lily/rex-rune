@@ -15,6 +15,7 @@ mod downloads;
 mod downloads_view;
 mod dracula_pro;
 mod drag;
+pub mod exit;
 mod find;
 mod floating;
 mod floating_drag;
@@ -28,6 +29,7 @@ mod input;
 mod integrations;
 mod keycaps;
 mod keys;
+mod matching;
 mod navigation;
 mod notify;
 mod server_page;
@@ -403,12 +405,18 @@ pub enum StartupNotice {
     Info(String),
 }
 
-/// `prepare_workspace` lets the native fixture seed a completed update before the first frame.
+/// Runs the app until it quits, which ends the process (`exit`): Restart to finish hands the
+/// installed binary to `restart` there. Returns only from a headless tooling run or an event
+/// loop that ended without a quit or an error (`exit::after_run`, which never restarts). On a
+/// startup or display error Rune's `App::run` prints the error and exits 1 itself: nothing
+/// here runs after it and nothing restarts. `prepare_workspace` lets the native fixture seed a
+/// completed update before the first frame.
 pub fn run(
     mut options: Options,
     recovery_notice: Option<StartupNotice>,
     prepare_workspace: impl FnOnce(&mut Workspace) + 'static,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
+    restart: exit::Restart,
+) -> anyhow::Result<()> {
     // Before settings are read: they are resolved against this platform's defaults.
     platform::keys::init();
     let (settings, path) = match &options.config {
@@ -449,8 +457,8 @@ pub fn run(
     });
     let terminal = fonts.terminal;
     let stand_in = fonts.stand_in;
-    let restart = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let restart_request = restart.clone();
+    let restart_request = exit::Target::default();
+    exit::arm(restart_request.clone(), restart);
     let mut app = app
         .init(move || {
             let mut workspace = Workspace::new(options, settings, path, handle, terminal);
@@ -481,18 +489,9 @@ pub fn run(
         let mut frames = stats::FrameStats::default();
         app = app.on_frame_encoded(move |f| frames.record(f));
     }
+    // A quit ends the process inside `run` (`exit`), and a startup or display error exits 1
+    // inside it too. Only a headless run, or a loop that ended on its own, returns here.
     app.run();
-    // The window is gone and the workspace with it: every host connection has been told to shut
-    // down. Give the host threads a moment to drop their transfers, so a download in flight
-    // deletes its partial file before the process ends (the next launch sweeps whatever a host
-    // stuck connecting leaves behind).
-    wait_for_hosts_at_exit();
-    Ok(restart.lock().unwrap().take())
-}
-
-/// The longest the app waits for its host threads once the window is closed.
-const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn wait_for_hosts_at_exit() {
-    rex_rune::connection::wait_for_hosts(EXIT_WAIT);
+    exit::after_run();
+    Ok(())
 }

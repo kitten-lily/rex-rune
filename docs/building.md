@@ -7,21 +7,23 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
 
 ## Requirements
 
-- Rust 1.96 or newer (edition 2024; see `rust-version` in
+- Rust 1.99 or newer (edition 2024; see `rust-version` in
   [`Cargo.toml`](../Cargo.toml)).
 - [Zig](https://ziglang.org/) 0.17.x. The `ghostty-vt` crate builds Ghostty's VT
   library from a checksum-pinned source archive with Zig.
 - Linux with Wayland or X11, plus the usual graphics/input libraries: Vulkan,
   xkbcommon, fontconfig and the Wayland/X11 client libraries. For macOS or
   Windows source builds, see [macOS](#macos) and [Windows](#windows).
-- A running Rex server that supports an API revision from 0 through 31.
-  Compatibility records cover Linux servers **0.1.0-snapshot.2870 (`e48af6d4`, API 31)**,
+- A running Rex server that supports an API revision from 0 through 37.
+  Compatibility records cover Linux servers **1.0.2-preview.1 (`e4ea8225`, API 37)**,
+  **0.1.0-snapshot.2870 (`e48af6d4`, API 31)**,
   **0.1.0-snapshot.2714 (`165f3ad2`, API 27)**,
   **0.1.0-snapshot.2670 (`b070aae6`, API 24)**,
   **0.1.0-snapshot.2562 (`9e2eef1`, API 21)**,
   **0.1.0-snapshot.2563 (`14f6d7f`, API 21)**,
   **0.0.1794323808-g757adf (API 13)** and **0.1.0-preview.14 (`7e460d0`, API 12)**;
-  see [API 28-31 compatibility](server-api28.md), [API-27 compatibility](server-api27.md),
+  see [API 32-37 compatibility](server-api37.md),
+  [API 28-31 compatibility](server-api28.md), [API-27 compatibility](server-api27.md),
   [API-24 compatibility](server-api24.md),
   [API-21 compatibility results](server-api21.md),
   [API-13 compatibility results](server-api13.md) and
@@ -37,7 +39,7 @@ cargo build --locked --release --bin rex-rune
 ```
 
 Optionally, [mise](https://mise.jdx.dev/) can provide the toolchain:
-[`mise.toml`](../mise.toml) pins Rust 1.96.1 (with Clippy and rustfmt) and Zig
+[`mise.toml`](../mise.toml) pins Rust 1.99.1 (with Clippy and rustfmt) and Zig
 0.17.1, and `mise run build` runs the command above. Run `mise trust` and `mise
 install` once first. Mise does not provide the native Linux libraries listed in
 [Requirements](#requirements).
@@ -100,8 +102,8 @@ on Apple Silicon with macOS 27; Intel Macs are untested.
 ```sh
 xcode-select --install                 # the command-line tools, if they are not installed
 brew install zig                       # Zig 0.17.x
-rustup toolchain install 1.96.1        # or `mise install`, which also provides Zig
-cargo +1.96.1 build --locked --release --bin rex-rune
+rustup toolchain install 1.99.1        # or `mise install`, which also provides Zig
+cargo +1.99.1 build --locked --release --bin rex-rune
 python3 scripts/macos-app.py           # wraps it in target/release/Rex Rune.app
 open "target/release/Rex Rune.app" --args --new work
 ```
@@ -192,8 +194,8 @@ development with C++** workload and its Windows SDK. Install
 in the checkout. To build and open the app:
 
 ```powershell
-rustup toolchain install 1.96.1-x86_64-pc-windows-msvc
-rustup override set 1.96.1-x86_64-pc-windows-msvc
+rustup toolchain install 1.99.1-x86_64-pc-windows-msvc
+rustup override set 1.99.1-x86_64-pc-windows-msvc
 cargo run --locked --bin rex-rune
 ```
 
@@ -204,8 +206,8 @@ shown below.
 
 If the `ghostty-vt-sys` build script cannot download its source because TLS
 verification fails, fetch and verify the archive yourself. These are the exact URL
-and SHA-256 from the crate's `GHOSTTY.lock` and [CI workflow](../.github/workflows/ci.yml).
-Stop if the hash does not match. Use a new, empty extraction folder:
+and SHA-256 from the crate's `GHOSTTY.lock`. Stop if the hash does not match. Use a
+new, empty extraction folder:
 
 ```powershell
 $archive = Join-Path $env:TEMP "rex-ghostty.tar.gz"
@@ -220,6 +222,13 @@ if ($LASTEXITCODE -ne 0) { throw "Ghostty extraction failed" }
 $env:GHOSTTY_SOURCE_DIR = $source
 cargo build --locked --bin rex-rune
 ```
+
+[`scripts/prefetch-ghostty.py`](../scripts/prefetch-ghostty.py), which CI runs on
+all three platforms, does the same with retries and also fetches Ghostty's Zig
+packages; it reads the URL and hash from `GHOSTTY.lock` itself. Run it with
+`python scripts/prefetch-ghostty.py --work-dir <folder> --zig-cache <folder>`
+and set the `GHOSTTY_SOURCE_DIR` and `ZIG_GLOBAL_CACHE_DIR` it prints before
+building.
 
 For contributors, the probe and test commands are separate from app setup:
 
@@ -302,7 +311,10 @@ from the layout they set rather than the app's default. Of the Wayland scripts,
 names, so point it at a disposable one.
 
 - `connection-only-smoke.py`: a missing or stale socket must never execute the Rex
-  CLI.
+  CLI. It and `keymap-fixture.py` build `rex-probe` from the checkout first
+  (`scripts/rex_probe.py`; a no-op when it is current) unless `REX_PROBE` or an
+  argument names one, and refuse a probe that cannot answer `rex-probe --version`,
+  so a stale build is never reused silently.
 - `ssh-setup-smoke.py`: the real opt-in setup UI against a private localhost sshd
   and preview.14 executable, with isolated HOME/XDG state and SSH config. Checks
   attachment-only, Not now, confirmed native start, zero created sessions and
@@ -362,8 +374,9 @@ names, so point it at a disposable one.
   coordinates; no personal server or clipboard.
 - `x11-smoke.py`: real X11 events (forms, clipboard, exact pointer copy and raw
   Kitty key isolation). Requires `REX_SERVER` explicitly set to a disposable
-  server (no autostart); `REX_BIN` selects a debug or release client. Runs the
-  client with its own HOME and the pane padding pinned.
+  server (no autostart) and `xclip`; `REX_BIN` selects a debug or release client.
+  Runs the client with its own HOME and the pane padding pinned, and pastes only
+  once the private display's CLIPBOARD holds what was copied.
 - `scroll-selection-x11.py`: private-server Unicode copy checks after scrolling,
   drag autoscroll, and Shift selection in a fullscreen mouse-tracking TUI without
   breaking ordinary mouse reports.
@@ -410,14 +423,14 @@ Three dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `8a40d595204b5cdf53dff8306b263856ecee5237` (MIT).
+  `anomalyco/rune` at `80b1b01f040d9eecff14b1ac6c0bc0853de57bd5` (MIT).
   Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
   its tests. The other Rune crates and nine
   upstream registry patches use the same revision.
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT
-  OR Apache-2.0), plus revision-31 generated types, explicit API-revision range
+  OR Apache-2.0), plus revision-37 generated types, explicit API-revision range
   negotiation and preservation of an empty `attach_session_ids`.
 - [`vendor/ghostty-vt/`](../vendor/ghostty-vt/REX-RUNE.md): the crates.io
   `ghostty-vt` 0.8.0 source (Apache-2.0; Ghostty itself is MIT), plus a safe

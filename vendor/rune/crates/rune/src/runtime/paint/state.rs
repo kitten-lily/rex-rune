@@ -2,7 +2,6 @@
 //! outputs owned by [`RuntimeCore`].
 use super::*;
 
-
 /// Retained paint-pass scratch, reuse record, drawn geometry, layer caches and per-frame paint
 /// outputs. Ordered hot-first under `#[repr(C)]` so per-node vectors (`inh_scratch`, `drawn`,
 /// `row_dy`, `row_h`, `row_mask`, `drawn_scale`, `seen`) and `pixel_snap` sit together and first
@@ -30,6 +29,10 @@ pub(crate) struct PaintState {
     pub(super) windows_acrylic_materials: bool,
     /// A drawn video is playing or seeking: keep drawing frames.
     pub(super) videos_active: bool,
+    /// A visible `El::shader` opted into the runtime clock: keep drawing frames.
+    pub(super) shader_clocks_active: bool,
+    /// Custom `El::shader` passes emitted for this frame's `instances`.
+    pub(super) element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
     pub(super) animated_icons: bool,
     /// A painted animated SVG icon is active (moving or waiting on a flat hold), even while the
@@ -38,20 +41,27 @@ pub(crate) struct PaintState {
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
+    pub(super) node_image: paint_keep::NodeImage,
+    /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
+    pub(crate) passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
     pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
     pub(in crate::runtime) drawn_rect_wrote: bool,
     /// Earliest runtime timestamp when a flat-hold animated icon resumes moving (`wake_for_motion`).
     pub(super) icon_anim_wake: Option<f64>,
-    /// Mount time (runtime `t`) per `(NodeId, icon_ptr)` for finite-duration animated icons.
-    pub(super) icon_anim_mounts: HashMap<(NodeId, usize), f64>,
+    /// Per-instance playback clock keyed by `(NodeId, scope_id, icon_ptr)` for finite and
+    /// application-controlled animated icons.
+    pub(super) icon_anim_clocks: HashMap<(NodeId, u64, usize), crate::PlaybackClock>,
     /// Frame requested by scale settling or pixel snapping in the last paint.
     pub(super) scale_frame: Option<AnotherFrame>,
     /// Per node index this frame: presented row top dy, row height override, and bottom feather mask.
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
+    /// Highest opaque bottom-edge position `h - mask` presented on each growing row, so
+    /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
+    pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
     /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
     pub(crate) drawn_scale: Vec<f32>,
     /// Per node: it drew inside its clip and the window in the last build.
@@ -68,6 +78,12 @@ pub(crate) struct PaintState {
     /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
     /// node turns.
     pub(in crate::runtime) unturned_drawn: Vec<([f32; 4], [f32; 4])>,
+    /// Per-node `(rest_origin, live_minus_rest)` in points inside `paint_contained_self` subtrees.
+    /// Empty unless a `paint_contained_self` node is painted this frame.
+    pub(in crate::runtime) self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    /// Per-node live paint-only offset snap delta (device px) while an ancestor's `prop::OFFSET`
+    /// is animating. Empty unless an offset spring is active this frame.
+    pub(in crate::runtime) offset_snap_now: Vec<Option<[f32; 2]>>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
@@ -92,7 +108,7 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
-    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>)>,
+    pub(super) pill_icons_scratch: Vec<crate::text::PillIcon>,
     pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
@@ -110,6 +126,8 @@ pub(crate) struct PaintState {
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
+    /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
+    pub(in crate::runtime) gradient_glyphs: super::content::GradientGlyphCache,
     /// `El::system_material` elements built this frame, in paint order.
     pub(super) materials: Vec<crate::system_material::MaterialDraw>,
     /// `El::web_image` / `El::web_image_fit` elements built this frame, in paint order.
@@ -145,6 +163,8 @@ pub(crate) struct PaintState {
     pub(super) quads_copied: u64,
 }
 
+pub(in crate::runtime) const MAX_UNRESOLVED_ANCHOR_WARNINGS: usize = 256;
+
 impl PaintState {
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
@@ -160,17 +180,22 @@ impl PaintState {
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
             videos_active: false,
+            shader_clocks_active: false,
+            element_shaders: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
+            node_image: paint_keep::NodeImage::None,
+            passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
-            icon_anim_mounts: HashMap::default(),
+            icon_anim_clocks: HashMap::default(),
             scale_frame: None,
             row_dy: Vec::new(),
             row_h: Vec::new(),
             row_mask: Vec::new(),
+            edge_top: HashMap::default(),
             drawn_scale: Vec::new(),
             seen: Vec::new(),
             video_signature: 0,
@@ -179,6 +204,8 @@ impl PaintState {
             keep: Default::default(),
             turn_scratch: Vec::new(),
             unturned_drawn: Vec::new(),
+            self_origin_delta: Vec::new(),
+            offset_snap_now: Vec::new(),
             row_lifts: Vec::new(),
             layer_paint_order: Vec::new(),
             lifted_anchors: Vec::new(),
@@ -209,6 +236,7 @@ impl PaintState {
             node_caches: HashMap::default(),
             text_rows: HashMap::default(),
             text_quads: quads::TextQuads::new(),
+            gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
             has_materials: false,
@@ -227,19 +255,24 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, node_index: &NodeIndex) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
+    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, tree: &types::TreeState) {
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
         shrink_vec(&mut self.inh_scratch, nf);
         shrink_vec(&mut self.inh_cold, 32);
         shrink_vec(&mut self.drawn, nf);
+        shrink_vec(&mut self.element_shaders, 16);
         shrink_vec(&mut self.row_dy, nf);
         shrink_vec(&mut self.row_h, nf);
         shrink_vec(&mut self.row_mask, nf);
+        self.edge_top.retain(|id, _| tree.node_index.contains_key(id));
+        shrink_map(&mut self.edge_top, 32);
         shrink_vec(&mut self.drawn_scale, nf);
         shrink_vec(&mut self.seen, nf);
         shrink_vec(&mut self.turn_scratch, 16);
         shrink_vec(&mut self.unturned_drawn, 16);
+        shrink_vec(&mut self.self_origin_delta, 16);
+        shrink_vec(&mut self.offset_snap_now, 16);
         shrink_vec(&mut self.row_lifts, 16);
         shrink_vec(&mut self.layer_paint_order, 32);
         shrink_vec(&mut self.lifted_anchors, 16);
@@ -268,14 +301,46 @@ impl PaintState {
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         shrink_vec(&mut self.windows_material_draws, 16);
         shrink_vec(&mut self.material_fallbacks, 16);
+        if let Some(rank) = self.paint_rank.as_mut() {
+            shrink_vec(rank, nf);
+        }
         shrink_vec(&mut self.icon_aprons, 16);
         shrink_map(&mut self.node_caches, 16);
         shrink_map(&mut self.text_rows, 16);
         shrink_map(&mut self.static_scales, 16);
-        shrink_map(&mut self.icon_anim_mounts, 16);
+        shrink_map(&mut self.icon_anim_clocks, 16);
         shrink_map(&mut self.last_anchor_targets, 16);
-        self.text_quads.rest(|id| node_index.contains_key(&id));
+        self.unresolved_anchor_warnings.retain(|(path, _)| {
+            tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
+        });
+        while self.unresolved_anchor_warnings.len() > MAX_UNRESOLVED_ANCHOR_WARNINGS {
+            let Some(victim) = self.unresolved_anchor_warnings.iter().next().cloned() else { break };
+            self.unresolved_anchor_warnings.remove(&victim);
+        }
+        shrink_set(&mut self.unresolved_anchor_warnings, 16);
+        self.text_quads.rest(|id| tree.node_index.contains_key(&id));
+        self.gradient_glyphs.rest();
         self.keep.rest(live_nodes, live_inst);
+    }
+
+    pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
+        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
+            return false;
+        }
+        if self.unresolved_anchor_warnings.len() >= MAX_UNRESOLVED_ANCHOR_WARNINGS {
+            return false;
+        }
+        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn reserve_element_shaders_for_test(&mut self, additional: usize) {
+        self.element_shaders.reserve(additional);
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn shader_and_rank_capacities(&self) -> (usize, Option<usize>) {
+        (self.element_shaders.capacity(), self.paint_rank.as_ref().map(Vec::capacity))
     }
 
     pub(in crate::runtime) fn srgb_blend(&self) -> bool {
@@ -289,7 +354,7 @@ impl PaintState {
         changed
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     #[inline]
     pub(crate) fn native_materials(&self) -> bool {
         self.native_materials
@@ -333,6 +398,15 @@ impl PaintState {
         }
     }
 
+    pub(in crate::runtime) fn reset_keep_frame_counts(&mut self) {
+        self.keep.frame_hits = 0;
+        self.keep.frame_misses = 0;
+    }
+
+    pub(in crate::runtime) fn keep_frame_counts(&self) -> (u32, u32) {
+        (self.keep.frame_hits, self.keep.frame_misses)
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) fn keep_last_kept(&self) -> usize {
         self.keep.last_kept
@@ -350,6 +424,12 @@ impl PaintState {
         {
             let _ = strict;
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn keep_mut(&mut self) -> &mut super::keep::PaintKeep {
+        &mut self.keep
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -391,6 +471,16 @@ impl PaintState {
         self.videos_active
     }
 
+    #[inline]
+    pub(in crate::runtime) fn shader_clocks_active(&self) -> bool {
+        self.shader_clocks_active
+    }
+
+    #[inline]
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
+        &self.element_shaders
+    }
+
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[cfg(target_os = "windows")]
     #[inline]
@@ -422,13 +512,18 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn icon_mount_time(&self, id: NodeId, icon_ptr: usize, fallback: f64) -> f64 {
-        self.icon_anim_mounts.get(&(id, icon_ptr)).copied().unwrap_or(fallback)
+    pub(in crate::runtime) fn icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_ptr: usize) -> crate::PlaybackClock {
+        self.icon_anim_clocks.get(&(id, scope_id, icon_ptr)).copied().unwrap_or_default()
     }
 
     #[inline]
-    pub(in crate::runtime) fn get_or_insert_icon_mount(&mut self, id: NodeId, icon_ptr: usize, now: f64) -> f64 {
-        *self.icon_anim_mounts.entry((id, icon_ptr)).or_insert(now)
+    pub(in crate::runtime) fn has_icon_playback_clock(&self, id: NodeId, scope_id: u64, icon_ptr: usize) -> bool {
+        self.icon_anim_clocks.contains_key(&(id, scope_id, icon_ptr))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn icon_playback_clock_mut(&mut self, id: NodeId, scope_id: u64, icon_ptr: usize) -> &mut crate::PlaybackClock {
+        self.icon_anim_clocks.entry((id, scope_id, icon_ptr)).or_default()
     }
 
     #[inline]
@@ -551,6 +646,7 @@ impl PaintState {
     pub(in crate::runtime) fn update_layer_paint_order(
         &mut self,
         tree: &types::TreeState,
+        key_index: Option<&super::key_index::KeyIndex>,
         flying: &[(NodeId, MRect)],
         is_launched: impl Fn(NodeId) -> bool,
         sticky_of: impl Fn(usize) -> bool,
@@ -571,19 +667,32 @@ impl PaintState {
                 else { 0 };
             (i32::from(nd.vis.paint_order), place)
         };
+        let prepend = |first: &mut [usize], next: &mut [usize], i: usize| {
+            let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
+            next[i] = first[parent]; first[parent] = i;
+        };
+        let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            self.order_ranks.extend((0..n).map(|i| (rank(i), i)));
-            self.order_ranks.sort_unstable();
-            for &(_, i) in self.order_ranks.iter().rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
+            for i in (0..n).rev() { let r = rank(i); if r != (0, 0) { self.order_ranks.push((r, i)); } }
+            if !self.order_ranks.is_empty() {
+                used_ranked = true;
+                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
+                self.order_lifted.clear();
+                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
+                self.order_ranks.sort_unstable();
+                let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
+                for &(_, i) in self.order_ranks[split..].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
+                let mut skip = 0usize;
+                for i in (0..n).rev() {
+                    if self.order_lifted.get(skip) == Some(&i) { skip += 1; } else { prepend(&mut self.order_first, &mut self.order_next, i); }
+                }
+                debug_assert_eq!(skip, self.order_lifted.len());
+                for &(_, i) in self.order_ranks[..split].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
             }
-        } else {
-            for i in (0..n).rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
-            }
+        }
+        if !used_ranked {
+            for i in (0..n).rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
         }
         self.order_lifted.clear();
         self.order_lifted.extend(flying.iter()
@@ -628,11 +737,20 @@ impl PaintState {
                 }
             };
             let max_rounds = self.order_above.len() + self.order_lifted.len() + 2;
+            let built_index;
+            let key_index = match key_index {
+                Some(ix) => Some(ix),
+                None if self.order_above.len() > super::key_index::SCAN_READS => {
+                    built_index = super::key_index::KeyIndex::of(&tree.nodes);
+                    Some(&built_index)
+                }
+                None => None,
+            };
             for _ in 0..max_rounds {
                 let mut changed = false;
                 for &i in &self.order_above {
                     let Some(a) = &tree.nodes[i].above else { continue };
-                    let Some(j) = super::anchor_index_live(&tree.nodes, i, a, &exiting) else { continue };
+                    let Some(j) = super::anchor_index_live_in(&tree.nodes, key_index, i, a, &exiting) else { continue };
                     if (pass_of(j, &self.order_lifted_pos), self.order_base_rank[j]) > (pass_of(i, &self.order_lifted_pos), self.order_base_rank[i]) {
                         if self.order_lifted_pos[i] == 0 {
                             self.lifted_anchors.push(i);
@@ -799,4 +917,14 @@ impl PaintState {
     pub(in crate::runtime) fn quads_copied(&self) -> u64 {
         self.quads_copied
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn text_quad_count(&self) -> usize {
+        self.text_quads.len()
+    }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

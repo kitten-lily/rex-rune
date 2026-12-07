@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use accesskit::{Action as Ak, Affine, Live, Node as AkNode, Role, Toggled};
 
+use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::tree::{Walk, element_id, hash_str, mix, rect};
 use crate::el::Checked;
@@ -92,7 +93,7 @@ impl RuntimeCore {
 
     /// A hash of everything [`Self::a11y_node`] and its text's lines and links read of node
     /// `i`, besides its children and the text inside it ([`Self::a11y_content_prints`]).
-    pub(super) fn a11y_print(&self, i: usize, role: Role, w: &Walk) -> u64 {
+    pub(super) fn a11y_print(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> u64 {
         let n = &self.tree.nodes[i];
         let mut h = rustc_hash::FxHasher::default();
         (role as u8).hash(&mut h);
@@ -113,11 +114,11 @@ impl RuntimeCore {
                 m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
             (m.row_span, m.column_span).hash(&mut h);
             (&m.role_description, m.multiselectable, m.required, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
-            [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
+            [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j))).hash(&mut h);
             if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
-            self.a11y_active_descendant(i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.controls.as_deref().and_then(|k| self.a11y_related_target(i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
-            m.owns.as_deref().and_then(|k| self.a11y_related_target(i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            rels.active_descendant(self, i).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
+            m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)).map(|j| self.tree.nodes[j].id.0).hash(&mut h);
         }
         n.text_cut(self.env.scale).hash(&mut h);
         let secure = n.is_secure();
@@ -129,11 +130,19 @@ impl RuntimeCore {
         }).flatten();
         if let Some(t) = n.text.as_deref() {
             if !secure {
-                match long_key {
-                    Some(k) => (k, t.content.len()).hash(&mut h),
-                    None => {
-                        t.content.hash(&mut h);
-                        if t.source.is_some() { t.source_text().hash(&mut h); }
+                if let Some(pt) = t.positioned() {
+                    (
+                        pt.id(),
+                        pt.view_box_size().map(|[w, h]| [w.to_bits(), h.to_bits()]),
+                        n.inset.map(f32::to_bits),
+                    ).hash(&mut h);
+                } else {
+                    match long_key {
+                        Some(k) => (k, t.content.len()).hash(&mut h),
+                        None => {
+                            t.content.hash(&mut h);
+                            if t.source.is_some() { t.source_text().hash(&mut h); }
+                        }
                     }
                 }
             }
@@ -150,6 +159,13 @@ impl RuntimeCore {
             for p in &t.cold.pills {
                 if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
             }
+            if !secure {
+                t.cold.uncopied.hash(&mut h);
+                t.cold.source_uncopied.hash(&mut h);
+                t.cold.blocks.hash(&mut h);
+                t.cold.soft_breaks.hash(&mut h);
+                crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
+            }
         }
         // A text's lines come from its layout and where it scrolled; a long field's drawn lines
         // live under `lines_box_id`, whose own fingerprint tracks its layout and scroll band.
@@ -157,7 +173,7 @@ impl RuntimeCore {
             n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
         }
         if !secure {
-            n.elided.map(|e| (e.head, e.tail)).hash(&mut h);
+            n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
         }
         if let Some(input) = n.input.as_deref() {
             let e = &input.edit;
@@ -172,6 +188,8 @@ impl RuntimeCore {
                     }
                 }
                 (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
+                if e.has_concealed() { e.concealed().hash(&mut h); }
+                if e.has_replacements() { e.replacements().hash(&mut h); }
                 if !long_field {
                     self.edit.input_scroll.get(&n.path).map(|v| v.to_bits()).hash(&mut h);
                 }
@@ -180,7 +198,7 @@ impl RuntimeCore {
         }
         let handlers = n.handlers.get();
         (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-            handlers.is_some_and(|h| h.modal.is_some()), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+            handlers.is_some_and(|h| h.modal.is_some()), self.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
         if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
             actions.len().hash(&mut h);
             for action in actions {
@@ -189,7 +207,11 @@ impl RuntimeCore {
         } else {
             0usize.hash(&mut h);
         }
-        (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, self.focus_group(i).is_some()).hash(&mut h);
+        (n.focus.selected, n.focus.step.is_some(), n.focus.set_value.is_some(), n.focus.default, n.focus.caret_browsing, n.focus.opt_out, self.focus_group(i).is_some()).hash(&mut h);
+        // Selection scope and group host: `Node::selection_group` is private to `runtime`, so hash
+        // the host flag it decides (`is_caret_browsing_node`, the one thing in this print the flag
+        // changes) alongside the scope that turns it off.
+        (n.selection_off, self.is_caret_browsing_node(n)).hash(&mut h);
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             self.a11y_caret_selection(i)
                 .map(|s| (s.anchor.node.0, s.anchor.character_index, s.focus.node.0, s.focus.character_index))
@@ -217,7 +239,7 @@ impl RuntimeCore {
 
     /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
     /// independent of layout geometry. `None` when the element is not an active live root.
-    pub(super) fn a11y_live_sig(&self, i: usize, content_print: u64) -> Option<u64> {
+    pub(super) fn a11y_live_sig(&self, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
         let n = &self.tree.nodes[i];
         let live = n.a11y.live.or_else(|| roles::default_live(n.role))?;
         if live == crate::LiveRegion::Off { return None; }
@@ -228,7 +250,7 @@ impl RuntimeCore {
         n.label.hash(&mut h);
         if let Some(m) = n.a11y.more.as_deref() {
             m.value.hash(&mut h);
-            m.labelled_by.as_deref().and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j)).hash(&mut h);
+            m.labelled_by.as_deref().and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).hash(&mut h);
             if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
         }
         if !secure {
@@ -259,7 +281,7 @@ impl RuntimeCore {
     }
 
     /// Node `i` as an AccessKit node of `role`, without its children.
-    pub(super) fn a11y_node(&self, i: usize, role: Role, w: &Walk) -> AkNode {
+    pub(super) fn a11y_node(&self, i: usize, role: Role, w: &Walk, rels: &Relations<'_>) -> AkNode {
         let n = &self.tree.nodes[i];
         let handlers = n.handlers.get();
         let input = n.input.as_deref();
@@ -277,7 +299,7 @@ impl RuntimeCore {
         let more = n.a11y.more.as_deref();
         // `El::labelled_by` and `El::described_by` read the words of the element they name, so
         // the relation holds wherever that element is, in or out of the tree sent.
-        let related = |k: Option<&str>| k.and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j)).filter(|w| !w.is_empty());
+        let related = |k: Option<&str>| k.and_then(|k| rels.keyed(self, i, k)).map(|j| self.a11y_words(j)).filter(|w| !w.is_empty());
         let labelled = related(more.and_then(|m| m.labelled_by.as_deref()));
         let label = n.label.as_deref().filter(|l| !l.trim().is_empty()).or(labelled.as_deref());
         if let Some(label) = label { node.set_label(label); }
@@ -333,7 +355,7 @@ impl RuntimeCore {
                 Some(false) => node.set_sort_direction(accesskit::SortDirection::Descending),
                 None => {}
             }
-            if let Some(j) = self.a11y_active_descendant(i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
+            if let Some(j) = rels.active_descendant(self, i) { node.set_active_descendant(element_id(self.tree.nodes[j].id)); }
             if m.busy { node.set_busy(); }
             if m.multiselectable { node.set_multiselectable(); }
             if m.required { node.set_required(); }
@@ -369,16 +391,16 @@ impl RuntimeCore {
                     crate::Current::True => accesskit::AriaCurrent::True,
                 });
             }
-            if let Some(j) = m.controls.as_deref().and_then(|k| self.a11y_related_target(i, k)) {
+            if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(self, i, k)) {
                 node.set_controls(vec![element_id(self.tree.nodes[j].id)]);
             }
-            if let Some(j) = m.owns.as_deref().and_then(|k| self.a11y_related_target(i, k)) {
+            if let Some(j) = m.owns.as_deref().and_then(|k| rels.related_target(self, i, k)) {
                 node.set_owns(vec![element_id(self.tree.nodes[j].id)]);
             }
         }
         if let Some(v) = more.and_then(|m| m.value.as_deref()) { node.set_value(v); }
         if let Some(r) = more.and_then(|m| m.range) {
-            node.set_numeric_value(r.value);
+            if r.value.is_finite() { node.set_numeric_value(r.value); }
             node.set_min_numeric_value(r.min);
             node.set_max_numeric_value(r.max);
             if let Some(step) = r.step { node.set_numeric_value_step(step); }
@@ -422,7 +444,7 @@ impl RuntimeCore {
         // Per WAI-ARIA 1.2 and Chromium Blink (`AXObject::IsModal`), only `dialog` and
         // `alertdialog` carry the modal state; popup widgets (`menu`, `listbox`, `tree`,
         // `grid`, `treegrid`) do not.
-        if modal && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
+        if modal && !self.is_scoped_modal(i) && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
         if !enabled { node.set_disabled(); }
         // Bounds: a scroll viewport's own box sits in the space its offset moves.
         let mut shift = w.shift;
@@ -546,12 +568,15 @@ impl RuntimeCore {
     /// (`menu`, `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtree
     /// and any enclosing outer modal readable (inert to actions).
     pub(crate) fn a11y_modal_mask(&self) -> Option<A11yModalMask> {
-        let active = self.active_modal()?;
+        let modals = self.active_modals();
+        if modals.is_empty() { return None; }
         let n_nodes = self.tree.nodes.len();
         let mut included = (0..n_nodes).map(|i| self.modal_member(i)).collect::<Vec<_>>();
         let mut outer_modal = vec![false; n_nodes];
-        if self.is_anchored_popup_modal(active) {
-            let mut queue = vec![active];
+        let mut queue: Vec<usize> = modals.into_iter()
+            .filter(|&i| self.is_anchored_popup_modal(i))
+            .collect();
+        if !queue.is_empty() {
             let mut followed = vec![false; n_nodes];
             let mut steps = 0usize;
             while let Some(overlay) = queue.pop() {
@@ -594,9 +619,8 @@ impl RuntimeCore {
         Some(A11yModalMask { included, outer_modal, ancestor })
     }
 
-    /// Whether node `j` appears in the accessibility tree (not hidden, exiting, unmounted,
-    /// transparent, inside a secure ancestor, occluded by a modal, or role-omitted).
-    pub(super) fn a11y_in_tree(&self, j: usize) -> bool {
+    /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
+    pub(super) fn a11y_in_tree_visible(&self, j: usize) -> bool {
         let n = &self.tree.nodes[j];
         if n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id) || !self.scene.contains(n.id) {
             return false;
@@ -608,6 +632,15 @@ impl RuntimeCore {
                 return false;
             }
             p = an.parent;
+        }
+        true
+    }
+
+    /// Whether node `j` appears in the accessibility tree (not hidden, exiting, unmounted,
+    /// transparent, inside a secure ancestor, occluded by a modal, or role-omitted).
+    pub(super) fn a11y_in_tree(&self, j: usize) -> bool {
+        if !self.a11y_in_tree_visible(j) {
+            return false;
         }
         if self.active_modal().is_some()
             && !self.modal_member(j)
@@ -630,13 +663,14 @@ impl RuntimeCore {
         static ON: OnceLock<bool> = OnceLock::new();
         static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
         if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
+        let rels = Relations::lazy();
         for i in 0..self.tree.nodes.len() {
             let n = &self.tree.nodes[i];
             let field = n.input.is_some();
             if n.path.is_empty() || n.a11y.hidden || n.inert || !(field || roles::warn_nameless(n.role)) || !self.can_focus(i) { continue; }
             if n.label.as_deref().is_some_and(|l| !l.trim().is_empty()) { continue; }
             let more = n.a11y.more.as_deref();
-            if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
+            if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| rels.keyed(self, i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
             if !field && (n.text.as_deref().is_some_and(|t| !super::text::spoken_text(t).trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
             if self.a11y_help_name(i).is_some() { continue; }
             let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();

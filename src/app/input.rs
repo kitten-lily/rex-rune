@@ -42,16 +42,19 @@ pub fn global_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.recording().is_some() {
         return super::recorder::key(s, ev, tx);
     }
+    if unnamed_chord(tx) {
+        return take_unnamed_chord(s, ev, tx);
+    }
     dispatch(s, ev, tx, true)
 }
 
 fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) -> bool {
-    let input = Input {
-        event: ev,
-        code: tx.physical_key(),
-        base: tx.key_base(),
-        repeat: tx.key_repeat(),
-    };
+    // No shortcut is a lock or layout-switch key's, and none waiting for its next key ends
+    // on one. A focused field gets here through `global_key`, without `on_key`.
+    if keyboard_state_key(&ev.key) {
+        return false;
+    }
+    let input = Input::from_tx(ev, tx);
     let identity = input.identity();
     // A modal may have taken the previous release; a fresh press starts a new hold.
     if !input.repeat {
@@ -305,10 +308,8 @@ pub fn search_key(s: &mut Workspace, key: &(HostId, String), ev: &KeyEvent, tx: 
         Key::Escape => {
             if s.copy_mode_on(key) {
                 let identity = Input {
-                    event: ev,
-                    code: tx.physical_key(),
-                    base: tx.key_base(),
                     repeat: false,
+                    ..Input::from_tx(ev, tx)
                 }
                 .identity();
                 s.bindings.consumed.insert(identity, true);
@@ -320,10 +321,8 @@ pub fn search_key(s: &mut Workspace, key: &(HostId, String), ev: &KeyEvent, tx: 
         Key::Enter => {
             if s.copy_mode_on(key) {
                 let identity = Input {
-                    event: ev,
-                    code: tx.physical_key(),
-                    base: tx.key_base(),
                     repeat: false,
+                    ..Input::from_tx(ev, tx)
                 }
                 .identity();
                 s.bindings.consumed.insert(identity, true);
@@ -396,7 +395,150 @@ pub(super) fn cancel_rearrange_escape(s: &mut Workspace, ev: &KeyEvent, tx: &mut
     true
 }
 
+/// The keys that switch the keyboard's layout. They change what the keyboard types, and are
+/// no shortcut's or terminal's key.
+fn layout_switch_key(key: &Key) -> bool {
+    matches!(key, Key::ModeChange | Key::GroupNext)
+}
+
+/// Caps Lock and Num Lock. No shortcut, recorder or field takes them, but a terminal does,
+/// as themselves (`forward_lock_key`): a program that asked for every key with the kitty
+/// keyboard protocol hears them, and Ghostty encodes nothing for them otherwise.
+fn lock_key(key: &Key) -> bool {
+    matches!(key, Key::CapsLock | Key::NumLock)
+}
+
+/// Caps Lock, Num Lock and the keys that switch the keyboard's layout. Rune reports them as
+/// keys of their own; they change what the keyboard types, and are no shortcut's key.
+pub(super) fn keyboard_state_key(key: &Key) -> bool {
+    lock_key(key) || layout_switch_key(key)
+}
+
+/// Whether the window's server keymap holds an exclusive mode open, where no unbound key
+/// reaches the terminal.
+fn in_exclusive_mode(s: &Workspace) -> bool {
+    let model = &s.hosts[s.active].model;
+    let modes = model
+        .keymap
+        .as_ref()
+        .filter(|k| model.connected && k.generation == s.keymap_generation)
+        .map(|k| k.reply.modes.as_slice())
+        .unwrap_or(&[]);
+    s.bindings
+        .modes
+        .iter()
+        .any(|(name, _)| modes.iter().any(|m| m.name == *name && m.exclusive))
+}
+
+/// Whether a lock key may reach the focused terminal now: only from the bare main view, so
+/// it ends, cancels or blurs nothing. A recorder, popup, drag, unnamed chord, pending
+/// sequence, exclusive mode, copy mode or focused field (the find bar) keeps it here.
+fn lock_key_reaches_terminal(s: &Workspace, tx: &Tx) -> bool {
+    s.recording().is_none()
+        && s.panel.is_none()
+        && s.drag.is_none()
+        && s.layer_drag.is_none()
+        && s.rearrange.gesture.is_none()
+        && !unnamed_chord(tx)
+        && s.bindings.sequence.depth == 0
+        && !in_exclusive_mode(s)
+        && !s.in_copy_mode()
+        && tx.focused().is_none_or(|key| key == TERMINAL_FOCUS)
+}
+
+/// What a key's press sent to a terminal, kept until its release.
+pub struct Forwarded {
+    /// Option composed the press.
+    pub composed: bool,
+    /// A lock press: its logical key and the pane it went to, which alone gets its repeats
+    /// and release, under the press's name even if the layout switched mid-hold.
+    pub lock: Option<(Key, (HostId, String))>,
+}
+
+/// Send a Caps Lock or Num Lock press or repeat to the focused live terminal, named after
+/// what the key does (`caps:swapescape` makes Escape's key Caps Lock). Unlike `forward` it
+/// leaves the selection, copy mode, the focus history walk and the prompt idle clock alone:
+/// switching a lock is not typing. A repeat goes only where its press went.
+fn forward_lock_key(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
+    let code = tx.physical_key();
+    let base = tx.key_base();
+    let repeat = tx.key_repeat();
+    let identity = Input {
+        repeat: false,
+        ..Input::from_tx(ev, tx)
+    }
+    .identity();
+    let Some(target) = s.focused_block().map(|block| s.term_key(&block)) else {
+        return false;
+    };
+    if repeat
+        && !s.forwarded.get(&identity).is_some_and(
+            |held| matches!(&held.lock, Some((key, pane)) if *key == ev.key && *pane == target),
+        )
+    {
+        return false;
+    }
+    if !lock_key_reaches_terminal(s, tx) {
+        return false;
+    }
+    let action = if repeat {
+        Action::Repeat
+    } else {
+        Action::Press
+    };
+    let Some(payload) = keys::payload(ev, code, base, action) else {
+        return false;
+    };
+    let Some(term) = s
+        .terminals
+        .get_mut(&target)
+        .filter(|term| term.status().live)
+    else {
+        return false;
+    };
+    if term.try_send(Command::Key(payload)) && !repeat {
+        let lock = Some((ev.key.clone(), target));
+        s.forwarded.insert(
+            identity,
+            Forwarded {
+                composed: false,
+                lock,
+            },
+        );
+    }
+    true
+}
+
+/// A key held with Hyper, or with a Meta the keyboard's layout keeps apart from Alt and
+/// Super (XKB layouts only). Rune leaves both out of `Mods`, so Hyper+K arrives as a bare K.
+/// Rex has no name for such a chord: it is not the bare key's shortcut and not its text.
+pub(super) fn unnamed_chord(tx: &Tx) -> bool {
+    let held = tx.key_modifier_state();
+    held.hyper() || held.xkb_meta()
+}
+
+/// Take a key of an [`unnamed_chord`]: no shortcut matches it and no terminal gets it. Its
+/// repeats and release stay here too, even once the modifier is let go. A key whose press
+/// was forwarded before the modifier went down keeps its release (`on_key_up`).
+fn take_unnamed_chord(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
+    if !tx.key_repeat() {
+        let identity = Input {
+            repeat: false,
+            ..Input::from_tx(ev, tx)
+        }
+        .identity();
+        s.bindings.consumed.insert(identity, true);
+    }
+    true
+}
+
 pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if layout_switch_key(&ev.key) {
+        return false;
+    }
+    if lock_key(&ev.key) {
+        return forward_lock_key(s, ev, tx);
+    }
     if cancel_rearrange_escape(s, ev, tx) {
         return true;
     }
@@ -406,6 +548,11 @@ pub fn on_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.layer_drag.is_some() {
         s.cancel_layer_drag();
         return true;
+    }
+    // Before popups, shortcuts, copy mode and the terminal: none of them is given a bare key
+    // that was not pressed bare.
+    if unnamed_chord(tx) {
+        return take_unnamed_chord(s, ev, tx);
     }
     use super::platform::keys::{WindowMenuKey, window_menu_key};
     let window_key = window_menu_key(&ev.key, ev.mods);
@@ -459,15 +606,18 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
     let repeat = tx.key_repeat();
     let base = tx.key_base();
     let identity = Input {
-        event: ev,
-        code,
-        base,
         repeat: false,
+        ..Input::from_tx(ev, tx)
     }
     .identity();
     // A repeat reaches the PTY only when its press did: a key held across an automatic
     // copy-mode exit (or popup/dialog close) must never leak repeats to the PTY.
-    if repeat && !s.forwarded.contains_key(&identity) {
+    if repeat
+        && !s
+            .forwarded
+            .get(&identity)
+            .is_some_and(|held| held.lock.is_none())
+    {
         return true;
     }
     if tx.focused().is_some_and(|key| key != TERMINAL_FOCUS) {
@@ -509,7 +659,11 @@ fn forward(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, prefix: Vec<String>) -
         });
         s.last_keypress = Some(std::time::Instant::now());
         if !repeat {
-            s.forwarded.insert(identity, composes);
+            let held = Forwarded {
+                composed: composes,
+                lock: None,
+            };
+            s.forwarded.insert(identity, held);
         }
     }
     true
@@ -521,18 +675,25 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let code = tx.physical_key();
     let base = tx.key_base();
     let identity = Input {
-        event: ev,
-        code,
-        base,
         repeat: false,
+        ..Input::from_tx(ev, tx)
     }
     .identity();
+    // A recorded lock hold outranks the logical key: under XKB `grp:caps_toggle`, releasing
+    // Shift first makes a held Caps Lock's release arrive as Group Next on its own physical
+    // key, and it still retires the hold and releases as the lock that was pressed.
+    if lock_key(&ev.key) || s.forwarded.get(&identity).is_some_and(|f| f.lock.is_some()) {
+        return lock_key_up(s, ev, &identity, code, base);
+    }
+    if layout_switch_key(&ev.key) {
+        return false;
+    }
     let consumed = s.bindings.consumed.remove(&identity).is_some();
     if s.is_prompt_open() || s.session_inspector_open() {
         s.forwarded.remove(&identity);
         return true;
     }
-    let Some(composed) = s.forwarded.remove(&identity) else {
+    let Some(Forwarded { composed, .. }) = s.forwarded.remove(&identity) else {
         return consumed || s.in_copy_mode() || s.panel.is_none();
     };
     if let Some(term) = s.active_terminal_mut()
@@ -542,6 +703,40 @@ pub fn on_key_up(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if composed {
             keys::option_composed(&mut payload);
         }
+        term.send(Command::Key(payload));
+    }
+    true
+}
+
+/// The release of a lock key, or of a key whose press went out as a lock. It follows its
+/// press (`forward_lock_key`) and nothing else: one physical release retires the hold, goes
+/// to the pane the press went to under the press's name, and a press kept here keeps its
+/// release here. As in `on_key_up`, only a prompt or session inspector opened since keeps a
+/// forwarded press's release; any other popup lets it through, so no program keeps a key
+/// held.
+fn lock_key_up(
+    s: &mut Workspace,
+    ev: &KeyEvent,
+    identity: &super::bindings::Identity,
+    code: Option<Code>,
+    base: Option<char>,
+) -> bool {
+    s.bindings.consumed.remove(identity);
+    let Some(held) = s.forwarded.remove(identity) else {
+        return false;
+    };
+    // Pressed as another key before the layout switched: retired, never released as a lock.
+    let Some((key, pane)) = held.lock else {
+        return true;
+    };
+    if s.is_prompt_open() || s.session_inspector_open() {
+        return true;
+    }
+    let lock = KeyEvent { key, mods: ev.mods };
+    if let Some(term) = s.terminals.get_mut(&pane)
+        && term.status().live
+        && let Some(payload) = keys::payload(&lock, code, base, Action::Release)
+    {
         term.send(Command::Key(payload));
     }
     true

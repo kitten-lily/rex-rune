@@ -55,25 +55,14 @@ fn main() -> anyhow::Result<()> {
             recovery_notice.or(Some(app::StartupNotice::Error(notice)))
         }
     };
-    if let Some(binary) = app::run(options, recovery_notice, |_| {})? {
-        // The workspace is gone and host shutdown has completed before replacing
-        // the process. Preserve per-launch font/window/connection overrides.
-        let error = reexec(binary, &restart_args(args));
-        notify_restart_failure(&error);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn notify_restart_failure(error: &anyhow::Error) {
-    let message = format!(
-        "Rex could not restart: {error:#}. Open Rex again; if it still fails, repair the installation (run install.sh again, or reinstall the package). Server sessions are still running."
-    );
-    // The Rune event loop and fonts cannot be initialized twice in this process.
-    // Use our existing desktop notification transport, without an external utility.
-    if let Err(error) = app::notify_restart_failure(&message) {
-        eprintln!("Could not show restart notification ({error:#}): {message}");
-    }
+    // A quit ends the process inside app::run, where Restart to finish starts the installed
+    // client with this launch's overrides (`app::exit`).
+    app::run(
+        options,
+        recovery_notice,
+        |_| {},
+        app::exit::restart_with(args),
+    )
 }
 
 fn recovery_error(error: impl std::fmt::Display) -> String {
@@ -86,62 +75,4 @@ fn recovery_error(error: impl std::fmt::Display) -> String {
 
 fn reexec(binary: std::path::PathBuf, args: &[std::ffi::OsString]) -> anyhow::Error {
     app::platform::restart(binary, args)
-}
-
-fn restart_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut result = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        // --new was already fulfilled on this launch; never create a second session.
-        if arg == "--new" {
-            args.next();
-        } else if arg == "--" {
-            result.push(arg);
-            result.extend(args);
-            break;
-        } else if !arg.to_string_lossy().starts_with("--new=") {
-            result.push(arg);
-        }
-    }
-    result
-}
-
-#[cfg(test)]
-mod launch_tests {
-    use super::*;
-
-    #[test]
-    fn restart_keeps_launch_overrides_without_repeating_session_creation() {
-        let args = [
-            "--font",
-            "Mono",
-            "--font-size=18",
-            "--window-size",
-            "900x600",
-            "--new",
-            "Shell",
-            "--config",
-            "/private/workspace.json",
-            "--",
-            "--snap",
-            "out.png",
-        ];
-        let expected = [
-            "--font",
-            "Mono",
-            "--font-size=18",
-            "--window-size",
-            "900x600",
-            "--config",
-            "/private/workspace.json",
-            "--",
-            "--snap",
-            "out.png",
-        ];
-        assert_eq!(
-            restart_args(args.map(Into::into).into()),
-            expected.map(std::ffi::OsString::from)
-        );
-        assert!(restart_args(vec!["--new=Shell".into()]).is_empty());
-    }
 }

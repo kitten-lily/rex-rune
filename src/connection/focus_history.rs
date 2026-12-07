@@ -239,6 +239,7 @@ pub(super) async fn reverse(
         });
     });
 
+    let target_window = response.window_id;
     let target_session = response.session_id.or(current_session);
     let mut sync_timed_out = false;
     if let Some(target) = target_session.as_deref() {
@@ -301,6 +302,13 @@ pub(super) async fn reverse(
                 m.notice = Some(FOCUS_HISTORY_SYNC_TIMEOUT_NOTICE.into());
             } else {
                 m.selected = Some(target.to_string());
+                // The tab the server stepped back to, which it also made active.
+                let window = target_window
+                    .clone()
+                    .or_else(|| m.server_active_window_id(target).map(str::to_owned));
+                if let Some(window) = window {
+                    m.choose_tab(target, &window);
+                }
             }
         });
     }

@@ -1,6 +1,6 @@
 //! The find bar: its count and buttons, Find next and Find previous with the bar closed, and
 //! the corner it takes so that the selected match stays in view.
-use super::pane_verb_tests::{Camera, rect};
+use super::pane_verb_tests::{Camera, app_fonts, rect};
 use super::*;
 use crate::app::{actions, find, term};
 use rex_rune::{
@@ -702,20 +702,9 @@ fn a_reconnecting_panes_bar_sits_under_the_floating_strip() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
-/// The app's Plex Mono stack for the camera, instead of the headless system mono slot.
-fn app_fonts() -> rune::text::TextSystem {
-    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
-    rune::text::TextSystem::new(fonts.files, fonts.families)
-}
-
 /// A window at 2×, in the app's fonts while the camera is on.
 fn studio(ws: Workspace, camera: bool) -> Runtime<Workspace> {
-    let (size, env) = ((1024., 700.), Env::new(true, 2.));
-    let mut rt = if camera {
-        Runtime::with_text(ws, view, size, env, app_fonts())
-    } else {
-        crate::app::fonts::test_runtime(ws, view, size, env)
-    };
+    let mut rt = super::pane_verb_tests::studio(ws, (1024., 700.), Env::new(true, 2.), camera);
     rt.on_key = Some(crate::app::input::on_key);
     settle(&mut rt);
     rt

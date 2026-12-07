@@ -13,9 +13,38 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
     pub(in crate::window::host) chrome: crate::tooling::Chrome,
     pub(in crate::window::host) focus: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", x11))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
+    #[cfg(target_os = "macos")]
+    pub(in crate::window::host) defer_show: bool,
+    #[cfg(x11)]
+    pub(in crate::window::host) x11_defer_show: bool,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window::host) own_frame: bool,
     pub(in crate::window::host) center_on_create: bool,
+}
+
+/// Whether macOS defers ordering a newly created ordinary window front (and its initial
+/// maximized/full-screen transition) until after `MacWindowOptions::restorable_state` is restored
+/// and Rune's explicit bounds are re-applied. Non-activating panels already create winit's backing
+/// window hidden and order their `NSPanel` front separately.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn macos_defers_initial_show(
+    nonactivating_panel: bool,
+    has_restorable_state: bool,
+) -> bool {
+    !nonactivating_panel && has_restorable_state
+}
+
+/// Whether X11 defers mapping a newly created window until `WM_TRANSIENT_FOR` (and
+/// `_NET_WM_STATE_MODAL` when modal) has been committed and synced on the X server. Applies on
+/// every creation (including recreations after hide, close, or GPU release).
+#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+pub(crate) const fn x11_defers_initial_show(
+    wayland: bool,
+    has_transient_parent: bool,
+) -> bool {
+    !wayland && has_transient_parent
 }
 
 impl Host {
@@ -34,7 +63,24 @@ impl Host {
             effective_theme,
         ).with_active(focus);
         #[cfg(target_os = "macos")]
-        if self.macos_window.nonactivating_panel { attrs = attrs.with_visible(false).with_active(false); }
+        let defer_show = macos_defers_initial_show(
+            self.macos_window.nonactivating_panel,
+            self.macos_window.has_restorable_state(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let defer_show = false;
+        #[cfg(x11)]
+        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent());
+        #[cfg(not(x11))]
+        let x11_defer_show = false;
+        #[cfg(x11)]
+        if x11_defer_show {
+            attrs = attrs.with_visible(false);
+        }
+        #[cfg(target_os = "macos")]
+        if self.macos_window.nonactivating_panel || defer_show {
+            attrs = attrs.with_visible(false).with_active(false);
+        }
         #[cfg(target_os = "macos")]
         let mac_screens = (self.logical_position.is_none() && self.options.position.is_some())
             .then(crate::platform::macos::screen_bounds);
@@ -49,7 +95,20 @@ impl Host {
             mac_screens_ref,
         );
         let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
-        let plan = self.reopen.create_plan(self.options.resizable, panel);
+        let mut plan = self.reopen.create_plan(self.options.resizable, panel);
+        if !self.wayland && plan.position.is_some() {
+            let (displays, fallback_scale) =
+                crate::window::placement::event_loop_display_areas(event_loop, self.wayland);
+            let frame_size = crate::window::placement::size_for_plan(plan.size, attrs.inner_size);
+            plan.position = crate::window::placement::filter_reopen_position(
+                plan.position,
+                frame_size,
+                plan.open_as.full_screens(),
+                cfg!(target_os = "macos"),
+                &displays,
+                fallback_scale,
+            );
+        }
         let center_on_create = crate::window::placement::should_center_on_create(
             self.centered,
             self.options.position,
@@ -57,9 +116,9 @@ impl Host {
             self.placement.is_some(),
             plan.position,
         );
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
         let open_as = plan.open_as;
-        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
+        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
@@ -70,6 +129,7 @@ impl Host {
             // directly to `monitors[0]`. Centring here uses `attrs.inner_size` because X11 WM
             // frame extents are unavailable before `map_window`: exact for borderless windows,
             // approximate by the WM border size for server-decorated windows without a post-map jump.
+            #[cfg(x11)]
             if !self.wayland && center_on_create
                 && let Some(monitor) = crate::overlay::monitor_at(event_loop, &crate::DisplayTarget::UnderPointer, None)
             {
@@ -90,11 +150,13 @@ impl Host {
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
             }
         }
-        // Where the Wayland compositor draws no frame, a titlebar's window opens without winit's
-        // own, so its grey bar never shows above the app's: Rune draws the caption buttons and
-        // the resize edges (`titlebar::linux`).
+        // Decide per window whether Rune draws the whole Linux window frame (caption buttons and
+        // interior resize edges): GNOME Wayland by default, or any Wayland compositor / X11 when
+        // `Titlebar::own_frame(true)` or `RUNE_LINUX_FRAME=1` asks for it (`titlebar::linux`).
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.titlebar.is_some() && crate::titlebar::linux::choose(event_loop) { attrs = attrs.with_decorations(false); }
+        let own_frame = crate::titlebar::linux::choose(event_loop, self.titlebar);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if own_frame { attrs = attrs.with_decorations(false); }
         let chrome = frame_chrome(self.chrome, self.titlebar, self.app.rt().titlebar_set());
         #[cfg(target_os = "macos")]
         let attrs = self.macos_window.apply_attributes(attrs, self.options.borderless, chrome.full_size_content);
@@ -113,8 +175,14 @@ impl Host {
             effective_theme,
             chrome,
             focus,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos", x11))]
             open_as,
+            #[cfg(target_os = "macos")]
+            defer_show,
+            #[cfg(x11)]
+            x11_defer_show,
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            own_frame,
             center_on_create,
         }
     }

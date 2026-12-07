@@ -67,6 +67,14 @@ async fn checks_are_detached_deduplicated_and_supported_at_revision_zero() {
             json!([{"block_id": "block:detached", "placement": "detached", "label": "shell"}]),
             Blocks::Present,
         ),
+        (32, json!([]), Blocks::Empty),
+        (
+            36,
+            json!([{"block_id": "block:placed", "placement": "placed", "label": "shell",
+                "window_id": "window:1", "layer_id": "layer:1"}]),
+            Blocks::Present,
+        ),
+        (37, json!([]), Blocks::Empty),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -95,7 +103,9 @@ async fn checks_are_detached_deduplicated_and_supported_at_revision_zero() {
             let close = next(&mut ws).await;
             assert_eq!(close["method"], "session.destroy");
             let mut payload = json!({"session_id": SESSION});
-            if revision >= 20 {
+            if revision >= UNDO_CLOSE_SECS_MIN_API_REVISION {
+                payload["undoable_for_secs"] = json!(DEFAULT_UNDO_CLOSE_SECS);
+            } else if revision >= UNDO_CLOSE_MIN_API_REVISION {
                 payload["undoable"] = json!(true);
             }
             assert_eq!(close["payload"], payload);

@@ -28,7 +28,7 @@ enum Offer {
     /// Selectable text reaching rows a virtual list hasn't built, read when asked for.
     Selection,
     /// An app's own selection (`Tx::offer_primary_selection`).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     App(PrimaryProvider),
 }
 
@@ -71,6 +71,9 @@ impl RuntimeCore {
     pub(crate) fn primary_selection_lost(&mut self) {
         self.edit.primary.claimed = None;
         self.edit.primary.source = None;
+        self.edit.primary.claim = false;
+        self.edit.primary.wanted = false;
+        self.edit.primary.served = None;
     }
 
     /// Once per frame, after pointer releases and keyboard selection updates have landed:
@@ -88,7 +91,9 @@ impl RuntimeCore {
     /// by its hash, or for selectable text reaching rows a virtual list hasn't built, its ends
     /// (`primary_selection_key`), read when asked for. `None` when empty or secret.
     fn primary_offer(&mut self, app: &mut dyn AppDriver) -> Option<(u64, Offer)> {
-        if self.focused_input().is_none() && self.selection_spans_unmounted() {
+        if self.focused_input().is_none()
+            && (self.selection_spans_unmounted() || self.has_virtual_document_copy_selection())
+        {
             return self.primary_selection_key(app).map(|key| (key, Offer::Selection));
         }
         let text = self.primary_selection_text(app)?;
@@ -96,15 +101,59 @@ impl RuntimeCore {
         Some((key, Offer::Text(text.into())))
     }
 
+    /// Plain text for a selectable-text primary selection offer: uses `El::virtual_document_copy`
+    /// when one covers the selection (without building intermediate virtual rows), falling back to
+    /// drawn text otherwise.
+    fn primary_selectable_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        if let Some(text) = self.try_virtual_document_copy() {
+            return (!text.is_empty()).then_some(text);
+        }
+        self.selected_text(app)
+    }
+
     /// Claims the primary selection for an app's own selection, read by `provider` when asked for.
     /// What's selected here now keeps its key, so the click that ended the app's selection (or
     /// any other that leaves this one as it was) doesn't take the primary selection back; a new
     /// selection does.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(in crate::runtime) fn offer_primary(&mut self, app: &mut dyn AppDriver, provider: PrimaryProvider) {
         self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
         self.edit.primary.offer = Offer::App(provider);
         self.edit.primary.claim = true;
+    }
+
+    /// Whether this runtime currently holds an active in-process primary selection (either an
+    /// unflushed claim or a live Wayland `zwp_primary_selection_v1` source that has not been
+    /// cancelled by another client).
+    pub(in crate::runtime) fn owns_in_process_primary(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.edit.primary.source.is_some() {
+            if crate::platform::wayland::primary_selection::wire::dispatch_pending() {
+                self.primary_selection_lost();
+            } else if crate::platform::wayland::primary_selection::wire::needs_wake_on_read() {
+                return true;
+            }
+        }
+        #[cfg(all(test, not(target_os = "linux")))]
+        if self.edit.primary.source.is_some() {
+            return true;
+        }
+        self.edit.primary.claim || self.edit.primary.wanted || self.edit.primary.served.is_some()
+    }
+
+    /// Evaluates this runtime's currently offered primary selection text without touching the OS
+    /// backend, returning `None` when empty.
+    pub(in crate::runtime) fn owned_primary_text(&mut self, app: &mut dyn AppDriver) -> Option<String> {
+        if let Some(served) = &self.edit.primary.served {
+            return (!served.is_empty()).then(|| served.clone());
+        }
+        let text = match self.edit.primary.offer.clone() {
+            Offer::None => None,
+            Offer::Text(text) => Some(text.to_string()),
+            Offer::Selection => self.primary_selectable_text(app),
+            Offer::App(provider) => provider.text(app.states()),
+        };
+        text.filter(|t| !t.is_empty())
     }
 
     /// The backend's `source` was asked for its text: true when it's this runtime's claim,
@@ -123,7 +172,7 @@ impl RuntimeCore {
             Offer::None => None,
             Offer::Text(text) => Some(text.to_string()),
             // The selection, though focus has moved since (a middle click into a field).
-            Offer::Selection => self.selected_text(app),
+            Offer::Selection => self.primary_selectable_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         self.edit.primary.served = Some(text.unwrap_or_default());
@@ -156,7 +205,15 @@ impl RuntimeCore {
         }
         let s = self.edit.selectable.phase.selection()?;
         if s.anchor == s.focus && s.far.is_none() { return None; }
-        Some(hasher.hash_one(("text", &s.path, s.anchor, s.focus, s.far.as_ref().map(|f| &f.path), s.between)))
+        Some(hasher.hash_one((
+            "text",
+            &s.path,
+            s.anchor,
+            s.focus,
+            s.far.as_ref().map(|f| &f.path),
+            s.between,
+            self.virtual_document_copy_revision(),
+        )))
     }
 
     /// What's selected, as the primary selection gives it: a field's selection (with its pills
@@ -187,7 +244,7 @@ impl RuntimeCore {
                 };
                 (!text.is_empty()).then_some(text)
             }
-            None => self.selected_text(app),
+            None => self.primary_selectable_text(app),
         }
     }
 

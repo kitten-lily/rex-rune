@@ -189,6 +189,10 @@ pub struct Tailscale {
     /// own, while built-in Tailscale is off, and by older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_url: Option<String>,
+    /// True if commands and apps on the server's machine may connect to tailnet devices through the
+    /// device. Left out when that's off, while built-in Tailscale is off, and by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
 }
 
 /// The device that has asked to pair and is waiting for an answer. Left out when no device is
@@ -604,10 +608,10 @@ pub struct CloseWindowResponse {
 ///
 /// - The server closes every block in the window, which ends the programs running in them. The
 ///   call returns once the blocks have closed.
-/// - If `undoable` is true and the caller is a client attached to the session, the server instead
-///   keeps the window's blocks running, out of every window, for about a minute, so that
-///   `client.undo_close` can put the window back. `block_closed` arrives for each block only once
-///   it is freed.
+/// - If `undoable_for_secs` is above zero and the caller is a client attached to the session, the
+///   server instead keeps the window's blocks running, out of every window, for that many
+///   seconds, 600 at most, so that `client.undo_close` can put the window back. `block_closed`
+///   arrives for each block only once it is freed.
 /// - If the window was active, the window after it becomes active, or the one before it if it was
 ///   last.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If `window_id` names
@@ -633,11 +637,12 @@ pub struct CloseWindow {
     /// The window to close. Leave it out to close the active window. Every block in it closes too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
-    /// If true, hold the window's blocks for about a minute so that the calling client can bring
-    /// the window back with client.undo_close. Send it when a person closed the window. It only has
-    /// an effect for a client attached to the session.
+    /// How many seconds to hold the window's blocks so that the calling client can bring the window
+    /// back with client.undo_close. Send it when a person closed the window. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undoable: Option<bool>,
+    pub undoable_for_secs: Option<i64>,
 }
 
 impl CloseWindow {
@@ -646,7 +651,7 @@ impl CloseWindow {
         Self {
             session_id: session_id.into(),
             window_id: Default::default(),
-            undoable: Default::default(),
+            undoable_for_secs: Default::default(),
         }
     }
 
@@ -656,11 +661,12 @@ impl CloseWindow {
         self
     }
 
-    /// If true, hold the window's blocks for about a minute so that the calling client can bring
-    /// the window back with client.undo_close. Send it when a person closed the window. It only has
-    /// an effect for a client attached to the session.
-    pub fn undoable(mut self, value: bool) -> Self {
-        self.undoable = Some(value);
+    /// How many seconds to hold the window's blocks so that the calling client can bring the window
+    /// back with client.undo_close. Send it when a person closed the window. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session.
+    pub fn undoable_for_secs(mut self, value: i64) -> Self {
+        self.undoable_for_secs = Some(value);
         self
     }
 }
@@ -855,6 +861,10 @@ pub struct Block {
     /// The window the block is in. Left out when the block is detached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// The layer the block is in, as session.view and session.set_layer_state name it. Left out
+    /// when the block is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
     /// The client that owns the block. Left out when the block has no owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -979,12 +989,19 @@ impl crate::api::Method for DescribeBlock {
 ///   program running in it, as closing a terminal window does.
 /// - The call returns once the session has closed. `session_destroyed` is the last event about
 ///   the session, though a `client_script_events_dropped` event for it can still follow.
-/// - If `undoable` is true, the caller is attached to the session with `session.attach` or
-///   `session.bootstrap`, and the session has a window, the server instead keeps the session for
-///   about a minute, hidden, with its blocks running, so that `client.undo_close` can bring it
-///   back. To every client it is destroyed all the same: every client is detached,
-///   `session_destroyed` goes out, and requests that name it fail with `session_not_found`. No
-///   `block_closed` events go out, then or when the server closes the session for good.
+/// - If `undoable_for_secs` is above zero, the caller is attached to the session with
+///   `session.attach` or `session.bootstrap`, and the session has a window, the server instead
+///   keeps the session for that many seconds, 600 at most, hidden, with its blocks running, so
+///   that `client.undo_close` can bring it back. To every client it is destroyed all the same:
+///   every client is detached, `session_destroyed` goes out, and requests that name it fail with
+///   `session_not_found`.
+/// - A session kept for undo sends no `block_closed` events, either when it is destroyed or later
+///   when the server closes it for good. `session_destroyed` is always the last event about a
+///   session, so a client that tracks blocks should treat it as the close of every block in the
+///   session.
+/// - If `client.undo_close` brings the session back, the server sends `session_created` for it
+///   but no `block_created` events. Call `session.list_blocks` or `session.attach` to learn its
+///   blocks.
 /// - The connection must be attached to the session, with `session.attach`, `session.bootstrap`,
 ///   or `session.attach_all`, or the call fails with `conflict`.
 /// - If `session_id` names no session, the call fails with `session_not_found`.
@@ -1003,11 +1020,13 @@ impl crate::api::Method for DescribeBlock {
 pub struct Destroy {
     /// The session to destroy. Every block in it closes.
     pub session_id: String,
-    /// If true, hold the session for about a minute, hidden, so that the calling client can bring
-    /// it back with client.undo_close. Send it when a person destroyed the session. It only has an
-    /// effect for a client attached to the session, and for a session that has a window.
+    /// How many seconds to hold the session, hidden, so that the calling client can bring it back
+    /// with client.undo_close. Send it when a person destroyed the session. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session, and for a session that has a
+    /// window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undoable: Option<bool>,
+    pub undoable_for_secs: Option<i64>,
 }
 
 impl Destroy {
@@ -1015,15 +1034,17 @@ impl Destroy {
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
-            undoable: Default::default(),
+            undoable_for_secs: Default::default(),
         }
     }
 
-    /// If true, hold the session for about a minute, hidden, so that the calling client can bring
-    /// it back with client.undo_close. Send it when a person destroyed the session. It only has an
-    /// effect for a client attached to the session, and for a session that has a window.
-    pub fn undoable(mut self, value: bool) -> Self {
-        self.undoable = Some(value);
+    /// How many seconds to hold the session, hidden, so that the calling client can bring it back
+    /// with client.undo_close. Send it when a person destroyed the session. Zero, or leaving it
+    /// out, closes at once. The server holds for at most 600 seconds, however many are asked for.
+    /// It only has an effect for a client attached to the session, and for a session that has a
+    /// window.
+    pub fn undoable_for_secs(mut self, value: i64) -> Self {
+        self.undoable_for_secs = Some(value);
         self
     }
 }
@@ -1786,6 +1807,10 @@ pub struct ListBlocksResponse {
 /// - Treat a `placement` you don't recognize like `detached`. The block exists and you can call
 ///   its methods, but don't assume where it is shown.
 /// - Blocks are sorted by `block_id`.
+/// - A placed block has a `window_id`, the window it is in, and a `layer_id`, the layer that
+///   holds it. A pane of the window's own layout is in the window's tiled layer. Pass `layer_id`
+///   to `session.set_layer_state` to hide or show a floating pane. A detached block has neither.
+///   Older servers leave `layer_id` out.
 /// - To see where each block sits in its window and which one has focus, call `session.view`.
 ///
 /// Wire method: `session.list_blocks`.
@@ -3444,10 +3469,10 @@ pub struct TransferWindowResponse {
 ///
 /// - The window keeps its ID, label, layout, focused block and zoom, and its blocks keep their
 ///   IDs and go on running. A terminal keeps its program and its scrollback.
-/// - The session the window leaves sends `window_closed` and a `block_closed` for each block, as
-///   if the window had closed. The destination sends a `block_created` for each block and then
-///   `window_created`. A client that is attached to both sees the same IDs close in one and open
-///   in the other.
+/// - The session the window leaves sends `window_closed` and a `block_closed` for each block,
+///   with `reason` set to `request`, as if the window had closed. The destination sends a
+///   `block_created` for each block and then `window_created`. A client that is attached to both
+///   sees the same IDs close in one and open in the other.
 /// - Streams opened on the window's blocks through the session it left end. Open them again
 ///   through the destination session.
 /// - The calling client becomes the owner of the blocks if it is attached to the destination

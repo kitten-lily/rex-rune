@@ -38,7 +38,7 @@ program so it can handle its own selection.
 | Ctrl Shift X | Enter Vim copy mode on the focused pane (local scrollback navigation, visual selection, `/` and `?` search, and yank) | `pane.copy_mode` |
 | Ctrl Shift F | Search the focused terminal's screen and scrollback | `client.search` |
 | Ctrl Shift R | Resume the focused terminal's data stream | `pane.reconnect` |
-| Shift PageUp / PageDown, wheel | Scroll local history | `pane.scroll`, `{"lines":-20}` / `{"lines":20}` (wheel is pointer input) |
+| Shift PageUp / PageDown, wheel, Shift+wheel | Scroll local history. Use plain wheel on the primary screen when mouse reporting is off, or Shift+wheel to keep scrolling locally on the alternate screen or while mouse reporting is on. | `pane.scroll`, `{"lines":-20}` / `{"lines":20}` (wheel is pointer input) |
 | Ctrl + / Ctrl − / Ctrl 0 | Enlarge / shrink / reset the whole interface | `client.zoom.in` / `client.zoom.out` / `client.zoom.reset` |
 
 These are the client defaults on Linux and Windows; [on macOS they are on the
@@ -77,7 +77,7 @@ The following actions have no default key binding:
 | `session.close` | None | Confirm closing the current session |
 | `client.sidebar.collapse_others` | None | Collapse every host in the sidebar except the current one |
 | `client.theme.choose` | None | Open the terminal theme list |
-| `client.font.increase` / `client.font.decrease` / `client.font.reset` | None | Step the terminal font size one point within 8–48 pt, or return it to 15 pt. It applies to every terminal and is saved as `font_size`; interface zoom is untouched. `Ctrl Alt =`, `Ctrl Alt -` and `Ctrl Alt 0` are free to bind, but then stop reaching terminal programs |
+| `client.font.increase` / `client.font.decrease` / `client.font.reset` | None | Step the terminal font size one point within 8–48 pt, or return it to the default (11 pt off macOS, 15 pt on macOS). It applies to every terminal and is saved as `font_size`; interface zoom is untouched. `Ctrl Alt =`, `Ctrl Alt -` and `Ctrl Alt 0` are free to bind, but then stop reaching terminal programs |
 | `client.about` | None | Open Settings → About |
 | `client.version.copy` | None | Copy the version info, as Settings → About does |
 | `client.debug.copy` | None | Copy the debug info, as Settings → About does |
@@ -389,6 +389,17 @@ server’s original prefix spellings. Action arguments are checked before dispat
 Keys accept modifier aliases, named keys, F1–F12, W3C physical codes and `>`
 sequences. Letters follow the keyboard layout, with physical US-position fallbacks
 on non-Latin layouts; Shift stays a modifier instead of being folded into the key.
+Caps Lock and Num Lock, as the layout reports them, are no shortcut's key: they
+run no binding, the recorder ignores them, and they leave a pending sequence
+waiting. A `[CapsLock]` binding names the physical key, so it runs only where the
+layout makes that key something else, such as Escape under `caps:swapescape`.
+From the main view, with no popup, pending sequence, copy mode
+or focused field in the way, they go to the focused terminal as `caps_lock` and
+`num_lock` press and release, named after what the key does: under
+`caps:swapescape` the Escape key sends `caps_lock`, never `escape`. Ghostty encodes
+them only for a program that turned on the kitty keyboard protocol's report-all-keys
+flag; every other program receives no bytes. The layout-switch keys stay the
+keyboard's.
 The shortcut recorder, key modes and pane-resize bindings are described above.
 Commands runs a server action with `client.action` (origin `palette`) for the
 session and pane on screen, once: a failure is a notice and is never retried.

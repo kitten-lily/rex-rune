@@ -406,6 +406,25 @@ fn interface(s: &Workspace) -> El {
             ])],
         ),
         section(
+            "Prompts",
+            [card([setting(
+                "Prompt cool-down",
+                "Wait 10 s before another question can open after you cancel one.",
+                Switch::new(s.settings.prompt_cancel_cooldown)
+                    .label("Prompt cool-down")
+                    .hide_label()
+                    .on_toggle(|s: &mut Workspace| {
+                        s.settings.prompt_cancel_cooldown = !s.settings.prompt_cancel_cooldown;
+                        if !s.settings.prompt_cancel_cooldown {
+                            s.prompts.cooldowns.clear();
+                        }
+                        s.save();
+                    })
+                    .build(k)
+                    .key("prompt-cool-down"),
+            )])],
+        ),
+        section(
             "Closing",
             [card([select_row_with_notes(
                 "close-confirm",

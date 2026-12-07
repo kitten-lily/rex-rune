@@ -27,3 +27,16 @@ pub fn restart(binary: std::path::PathBuf, args: &[std::ffi::OsString]) -> anyho
         )
     }
 }
+
+/// Ends the process at once with `code`, as Rune's fast exit does: no destructors and no
+/// `atexit` handlers, which would tear down the windows and the display connection Rune
+/// deliberately left alone. Flush what must be seen first.
+pub fn end_now(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: `_exit` ends the process without running anything of this process's.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    std::process::exit(code)
+}

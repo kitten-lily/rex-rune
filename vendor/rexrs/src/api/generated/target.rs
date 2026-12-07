@@ -17,6 +17,10 @@ pub struct Target {
     /// clients, and detached blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// The layer that holds the block, as session.view and session.set_layer_state name it. Left
+    /// out for everything but blocks, and for detached blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
     /// The block's ID. Set only for blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<String>,
@@ -250,6 +254,10 @@ pub struct ResolveResponseResultTarget {
     /// clients, and detached blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// The layer that holds the block, as session.view and session.set_layer_state name it. Left
+    /// out for everything but blocks, and for detached blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<String>,
     /// The block's ID. Set only for blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<String>,
@@ -347,10 +355,14 @@ pub struct ResolveResponse {
 /// - An empty block query selects `context.block_id` if that block is among those searched.
 ///   Otherwise it selects the focused block of the window an empty window query would choose.
 ///   With `scope.window`, it ignores `context.block_id` and selects that window's focused block.
+/// - A block candidate has a `layer_id`, the layer that holds the block. Pass it to
+///   `session.set_layer_state` to hide or show a floating pane you found by label, without
+///   reading `session.view`. A pane of the window's own layout is in the window's tiled layer.
+///   Older servers leave `layer_id` out.
 /// - Block searches include detached blocks, which are running but aren't placed in any window.
-///   `scope.window` leaves them out. A block's `where` reads `window 2` or `detached`. When
-///   several sessions are searched, it names the session too, as in `window 2 of work`, and a
-///   window's `where` reads `in work`.
+///   They have no `window_id` or `layer_id`. `scope.window` leaves them out. A block's `where`
+///   reads `window 2` or `detached`. When several sessions are searched, it names the session
+///   too, as in `window 2 of work`, and a window's `where` reads `in work`.
 /// - To look up a connected client, such as Rex.app, set `kinds` to `["client"]`. A client query
 ///   matches a full ID, a label, or the end of an ID, since clients have no positions. Every
 ///   connected client is searched, unless `scope.session` limits the search to clients attached

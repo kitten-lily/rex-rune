@@ -265,7 +265,7 @@ async fn local_echo_enter_reply_and_post_ack_data_allow_typing_again() {
 }
 
 #[tokio::test]
-async fn local_echo_off_skips_ack_allocation_rtt_measurement_and_active_screen() {
+async fn local_echo_off_skips_ack_allocation_and_rtt_measurement() {
     let (_, host, mut ws) = live_pane().await;
     key(&host, "s");
     let req = next(&mut ws, "client.key").await;
@@ -281,11 +281,8 @@ async fn local_echo_off_skips_ack_allocation_rtt_measurement_and_active_screen()
         assert_eq!(pane.rtt.ms(), None);
         assert!(pane.input_acks.slot.get().is_none());
         let mut f = (**pane.frame.as_ref().unwrap()).clone();
-        sample_echo_facts(&pane.rtt, &mut f, 123, 7, || -> Result<_> {
-            panic!("Off queried the active screen")
-        })
-        .unwrap();
-        assert!(f.alt_screen);
+        sample_echo_facts(&pane.rtt, &mut f, 123, 7);
+        assert!(!f.alt_screen);
         assert_eq!((f.output_position, f.acked_input), (0, 0));
     }
     close(host, &mut ws).await;

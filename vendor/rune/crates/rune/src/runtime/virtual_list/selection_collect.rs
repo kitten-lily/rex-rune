@@ -27,7 +27,7 @@ impl RuntimeCore {
         let f = self.focus_holder_end(h)?;
         let node_for = |e: EndRef| match e {
             EndRef::Mounted(i) => Some(i),
-            EndRef::Offscreen(vi, ti) => self.live(&self.offscreen_text(vi, ti).list_path),
+            EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (n0, n1) = (node_for(h)?, node_for(f)?);
         if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {
@@ -87,7 +87,11 @@ impl RuntimeCore {
         let already = v.selection.pins.has_text_row(&row_key);
         let (mut texts, mut providers) = (Vec::new(), Vec::new());
         if !already {
-            self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            let mut build = || self.build_unmounted_row(app, list_path, r, &mut texts, &mut providers);
+            match v.selection.pins.source().and_then(|s| s.rebuild()) {
+                Some(rows) => rows.record_row(r, build),
+                None => build(),
+            }
         }
         if let Some(v) = self.commit.virtuals.get_mut(list_path) {
             v.selection.pins.sync(PinsEvent::Pin { key: row_key, texts, providers });
@@ -214,7 +218,7 @@ impl RuntimeCore {
             let list_end = self.tree.subtree_end(list_node);
 
             for r in row_start..=row_end {
-                if v.range.contains(&r) {
+                if v.is_mounted(r) {
                     let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
                     let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
                     else { continue };
