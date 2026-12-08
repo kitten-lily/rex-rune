@@ -90,10 +90,10 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
             }
             SettingsSection::Notifications => "alerts sound bell desktop activity status working",
             SettingsSection::Hosts if ssh_available => {
-                "servers ssh agent 1password bitwarden secretive gpg yubikey custom socket identityagent tailscale tailnet endpoint remote control prompts script rex.ui shared host rex hosts sync"
+                "servers ssh agent 1password bitwarden secretive gpg yubikey custom socket identityagent tailscale tailnet endpoint remote control prompts script rex.ui shared host rex hosts sync share only in rune"
             }
             SettingsSection::Hosts => {
-                "servers ssh tailscale tailnet endpoint remote control prompts script rex.ui shared host rex hosts sync"
+                "servers ssh tailscale tailnet endpoint remote control prompts script rex.ui shared host rex hosts sync share only in rune"
             }
             SettingsSection::Updates => "upgrade version release",
             SettingsSection::About => "version build license licence credits",
