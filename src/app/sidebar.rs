@@ -5,7 +5,7 @@ use super::{
         TabActivity, activity_word, progress_bar, shown_progress, shown_word, shown_working,
         tab_activity, tab_name, tab_programs, working_dots,
     },
-    activity_list::{ActivityGroup, ActivityRow, TaskLine, activity_groups},
+    activity_list::{ActivityGroup, ActivityRow, RowTarget, TaskLine, activity_groups},
     keycaps::keycaps,
     panel::Intent,
     panes::divider_handle,
@@ -655,12 +655,13 @@ fn activity_row(index: usize, row_: &ActivityRow, joined: bool) -> El {
     let detail = if joined { &row_.brief } else { &row_.detail };
     let (word, tone) = activity_word(&row_.activity);
     let target = row_.target.clone();
+    let key = row_.target.key();
     let mut line = row()
         .gap(8.)
         .center_y()
         .child(
             text(row_.name.clone())
-                .key(format!("activity-name:{index}:{}", row_.target.block))
+                .key(format!("activity-name:{index}:{key}"))
                 .font(medium(12.5))
                 .color(rgb(ink()))
                 .truncate()
@@ -669,8 +670,13 @@ fn activity_row(index: usize, row_: &ActivityRow, joined: bool) -> El {
                 .min_w(0.),
         )
         .child(text(word.clone()).font(medium(10.5)).color(rgb(tone)));
-    if let Some(msg) = &row_.message {
-        line = line.help(msg.clone());
+    let help = match (&row_.message, &row_.from) {
+        (Some(msg), Some(from)) => Some(format!("{msg}\nShown by {from}")),
+        (None, Some(from)) => Some(format!("Shown by {from}")),
+        (msg, None) => msg.clone(),
+    };
+    if let Some(help) = help {
+        line = line.help(help);
     }
     let mut body = col().grow(1.).min_w(0.).gap(2.).child(line);
     if !detail.is_empty() {
@@ -683,39 +689,49 @@ fn activity_row(index: usize, row_: &ActivityRow, joined: bool) -> El {
         );
     }
     let mut entry = col()
-        .key(format!("activity-row:{index}:{}", row_.target.block))
-        .role("button")
+        .key(format!("activity-row:{index}:{key}"))
         .label(format!("{} · {word}", row_.name))
         .h(activity_row_height(row_))
         .radius(9.)
-        .continuous_corners()
-        .hover(tint(0.05))
-        .press(tint(0.09))
-        .cursor(Cursor::Pointer)
-        .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
-            s.open_pane(&target, tx);
-            tx.blur();
-        })
-        .child(
-            row()
-                .h(ACTIVITY_ROW)
-                .px(ACTIVITY_PAD)
-                .gap(ACTIVITY_GAP)
-                .center_y()
-                .child(program_glyph(row_.icon(), ACTIVITY_ICON, rgb(muted())))
-                .child(body),
-        );
+        .continuous_corners();
+    // A program's entry that takes no clicks is information only.
+    if !row_.inert {
+        entry = entry
+            .role("button")
+            .hover(tint(0.05))
+            .press(tint(0.09))
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                match &target {
+                    RowTarget::Pane(pane) => s.open_pane(pane, tx),
+                    RowTarget::Provided(key) => s.activate_provided(key),
+                }
+                tx.blur();
+            });
+    }
+    entry = entry.child(
+        row()
+            .h(ACTIVITY_ROW)
+            .px(ACTIVITY_PAD)
+            .gap(ACTIVITY_GAP)
+            .center_y()
+            .child(program_glyph(row_.icon(), ACTIVITY_ICON, rgb(muted())))
+            .child(body),
+    );
     for task in &row_.tasks {
-        entry = entry.child(task_line(index, &row_.target.block, task));
+        entry = entry.child(task_line(index, &key, task));
     }
     entry
 }
 
 /// Whether two rows are panes of the same tab.
 fn same_tab(a: &ActivityRow, b: &ActivityRow) -> bool {
-    let (a, b) = (&a.target, &b.target);
-    (a.host, &a.session, &a.window) == (b.host, &b.session, &b.window)
+    match (a.target.pane(), b.target.pane()) {
+        (Some(a), Some(b)) => (a.host, &a.session, &a.window) == (b.host, &b.session, &b.window),
+        // A program's entry is never in a tab.
+        _ => false,
+    }
 }
 
 /// What [`activity_tab`] is tall: the tab's line, its panes and a hairline between each two.
@@ -754,7 +770,10 @@ fn activity_tab(index: usize, rows: &[ActivityRow]) -> El {
         );
     }
     let mut entry = col()
-        .key(format!("activity-tab:{index}:{}", first.target.window))
+        .key(format!(
+            "activity-tab:{index}:{}",
+            first.target.pane().map_or("", |p| p.window.as_str())
+        ))
         .h(activity_tab_height(rows))
         .radius(9.)
         .continuous_corners()
@@ -763,7 +782,7 @@ fn activity_tab(index: usize, rows: &[ActivityRow]) -> El {
     for (n, row_) in rows.iter().enumerate() {
         if n > 0 {
             entry = entry.child(
-                el().key(format!("activity-pane-line:{index}:{}", row_.target.block))
+                el().key(format!("activity-pane-line:{index}:{}", row_.target.key()))
                     .role("separator")
                     .h(1.)
                     .mx(ACTIVITY_PAD)
@@ -793,7 +812,7 @@ fn activity_group(s: &Workspace, n: usize, group: &ActivityGroup) -> (El, f32) {
     // Neighbouring panes of one tab are one entry; a pane alone in its tab, or apart from
     // its tab's others in another priority section, is a row as before.
     for rows in group.rows.chunk_by(same_tab) {
-        let Some(index) = s.host_index(rows[0].target.host) else {
+        let Some(index) = s.host_index(rows[0].target.host()) else {
             continue;
         };
         if let [row_] = rows {
@@ -816,9 +835,11 @@ fn activity_list(s: &Workspace, empty_height: Option<f32>) -> (El, f32) {
         .zip(&s.settings.hosts)
         .map(|(h, config)| (h.id, config.label.as_str(), &h.model))
         .collect();
+    let provided = s.allowed_provided();
     let groups = activity_groups(
         &hosts,
         &s.unseen_panes,
+        &provided,
         s.settings.activity_grouping,
         s.settings.activity_show_idle,
         s.generated_titles(),

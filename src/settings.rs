@@ -512,6 +512,11 @@ pub struct Settings {
     /// Recently pasted paths on this computer, newest first per saved host endpoint.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub recent_paths: HashMap<String, Vec<recent_paths::RecentPath>>,
+    /// Saved host endpoints whose programs may publish Activity entries with
+    /// `client.activity.put` (#11). Off for every host until the person turns it on; a host
+    /// whose endpoint changes starts off again.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub activity_from_programs: std::collections::BTreeSet<String>,
     /// Shortcuts recorded in Settings → Shortcuts: a keymap layer above `shortcut_file`.
     #[serde(skip_serializing_if = "recorded::Recorded::is_empty")]
     pub recorded_shortcuts: recorded::Recorded,
@@ -630,6 +635,7 @@ impl Default for Settings {
             generated_titles: false,
             prompt_cancel_cooldown: true,
             muted_tabs: Vec::new(),
+            activity_from_programs: Default::default(),
             recent_paths: HashMap::new(),
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),

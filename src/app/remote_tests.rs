@@ -123,6 +123,10 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
             if enabled && matches!(spec.remote(), Remote::View { .. }) {
                 continue;
             }
+            // Allowed by Activity from programs instead: provided_tests.rs.
+            if spec.remote() == Remote::Activity {
+                continue;
+            }
             ws.remote_perform(0, pending(spec.name, Value::Null), &mut rune::Tx::default());
             let commands: Vec<_> = rx.try_iter().collect();
             assert_eq!(commands.len(), 1, "{} must send only a reply", spec.name);
@@ -135,6 +139,7 @@ fn remote_default_off_and_all_hazards_are_denied_without_side_effects() {
                 Remote::OpenUrl if enabled && !URL_SUPPORTED => "not_supported",
                 Remote::TabState | Remote::OpenUrl if enabled => "bad_request",
                 Remote::View { .. } | Remote::TabState | Remote::OpenUrl => "refused",
+                Remote::Activity => unreachable!(),
             };
             code(outcome, expected);
             assert!(ws.panel.is_none());

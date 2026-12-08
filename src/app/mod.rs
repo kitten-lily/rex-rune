@@ -46,6 +46,7 @@ mod ports;
 mod program_icons;
 mod program_resume;
 mod prompts;
+mod provided;
 mod recorder;
 mod remote;
 mod select_copy;
@@ -336,6 +337,13 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     }
     if s.expire_notices() {
         changed = true;
+    }
+    // Provided Activity entries leave when their lease ends, even on a quiet host.
+    if s.expire_provided(now) {
+        changed = true;
+    }
+    if let Some(at) = s.provided.next_expiry() {
+        tx.wake_after(at.saturating_duration_since(now));
     }
     let saving_size = s.resized.is_some();
     if let Some(next) = s.save_window_size() {

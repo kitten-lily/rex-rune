@@ -103,7 +103,7 @@ async fn connect(
                         return;
                     }
                     Some(Ask::Close(reply)) => {
-                        let _ = client.close();
+                        let _ = client.close().await;
                         let _ = reply.send(());
                         return;
                     }

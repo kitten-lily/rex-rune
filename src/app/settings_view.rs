@@ -848,6 +848,16 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
             .key(format!("remote-control:{i}")),
     ));
     rows.push(setting(
+        "Activity from programs",
+        "Let programs on this host, such as Axel, add entries to the Activity list. Clicking one asks that program to open it.",
+        Switch::new(s.activity_from_programs(i))
+            .label(format!("Activity from programs for {}", host.label))
+            .hide_label()
+            .on_toggle(move |s: &mut Workspace| s.toggle_activity_from_programs(i))
+            .build(palette().kit())
+            .key(format!("activity-from-programs:{i}")),
+    ));
+    rows.push(setting(
         "Allow script prompts",
         "Let Lua scripts and rex.ui actions on this host ask questions in this window.",
         Switch::new(host.prompts)

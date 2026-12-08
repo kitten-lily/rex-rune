@@ -38,6 +38,7 @@ enum MuteTarget {
 }
 
 const TYPING: Duration = Duration::from_millis(1500);
+pub(super) const REMOTE_OFF_ACTIVITY: &str = "Activity from programs is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was shown.";
 const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
 const MAX_URL_BYTES: usize = 8192;
 const HOST_URL_LIMIT: usize = 5;
@@ -343,6 +344,20 @@ impl Workspace {
         if pending.epoch != self.hosts[host].model.connection_epoch {
             return;
         }
+        let action = pending.request.action.as_str();
+        if action == super::provided::PUT || action == super::provided::WITHDRAW {
+            // Allowed by Activity from programs, not Remote control; silent when it works,
+            // since programs put their entries again every few minutes.
+            let outcome = match self.provided_gate(host, &pending) {
+                Err(outcome) => outcome,
+                Ok(publisher) if action == super::provided::PUT => {
+                    self.provided_put(host, &pending, publisher)
+                }
+                Ok(publisher) => self.provided_withdraw(host, &pending, publisher),
+            };
+            self.remote_reply_with_notice(host, pending, outcome, None);
+            return;
+        }
         let navigation = match self.remote_gate(host, &pending) {
             Err(outcome) => {
                 self.remote_reply(host, pending, outcome);
@@ -359,6 +374,7 @@ impl Workspace {
             }
             Ok(Remote::View { navigation }) => navigation,
             Ok(Remote::Never(_)) => unreachable!("remote_gate refused this action"),
+            Ok(Remote::Activity) => unreachable!("Activity entries are handled above"),
         };
         // Rune supplies Tx focus for input handlers, but not AppHandle::update.
         // Remote requests arrive through the latter, so inspect mounted search editors too.

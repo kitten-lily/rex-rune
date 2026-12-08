@@ -56,6 +56,8 @@ enum Handler {
     StopServer,
     SelectSession,
     OpenUrl,
+    ActivityPut,
+    ActivityWithdraw,
     NewSession,
     Split,
     ZoomPane,
@@ -258,8 +260,20 @@ static OPEN_URL_SPEC: Spec = Spec {
     handler: Handler::OpenUrl,
 };
 
+// Programs publish Activity entries with these (#11); there is nothing to do locally.
+static ACTIVITY_PUT_SPEC: Spec = Spec {
+    name: super::provided::PUT,
+    handler: Handler::ActivityPut,
+};
+static ACTIVITY_WITHDRAW_SPEC: Spec = Spec {
+    name: super::provided::WITHDRAW,
+    handler: Handler::ActivityWithdraw,
+};
+
 pub(super) fn offered_specs() -> impl Iterator<Item = &'static Spec> {
-    SPECS.iter().chain([&OPEN_URL_SPEC])
+    SPECS
+        .iter()
+        .chain([&OPEN_URL_SPEC, &ACTIVITY_PUT_SPEC, &ACTIVITY_WITHDRAW_SPEC])
 }
 
 /// Exhaustive by handler: new actions require an explicit remote decision.
@@ -272,6 +286,9 @@ pub enum Remote {
     TabState,
     /// Hand a validated HTTP(S) URL to the desktop.
     OpenUrl,
+    /// Publish or withdraw an Activity entry: allowed per host by Activity from programs,
+    /// not by Remote control, and kept apart per publishing client.
+    Activity,
     Never(&'static str),
 }
 
@@ -289,6 +306,7 @@ impl Spec {
             Sidebar | ViewActivity | ToggleActivity | ActivityBySession | ActivityByPriority
             | ZoomPane | Scroll => Remote::View { navigation: false },
             OpenUrl => Remote::OpenUrl,
+            ActivityPut | ActivityWithdraw => Remote::Activity,
             Paste => Remote::Never(
                 "Use rex send instead; remote actions cannot read this computer's clipboard.",
             ),
@@ -493,6 +511,8 @@ impl Spec {
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
             Handler::OpenUrl => "Open URL",
+            Handler::ActivityPut => "Show Activity entry",
+            Handler::ActivityWithdraw => "Withdraw Activity entry",
             Handler::NewSession => "New session",
             Handler::Split => "Split pane",
             Handler::ZoomPane => "Zoom pane",
@@ -567,6 +587,8 @@ impl Spec {
             | Handler::PaneHeaders
             | Handler::Toolbar
             | Handler::OpenUrl
+            | Handler::ActivityPut
+            | Handler::ActivityWithdraw
             | Handler::Help
             | Handler::CollapseOtherHosts
             | Handler::ChooseTheme
@@ -653,6 +675,11 @@ impl Spec {
                 "additionalProperties": false
             }));
         }
+        match self.handler {
+            Handler::ActivityPut => return Some(super::provided::put_schema()),
+            Handler::ActivityWithdraw => return Some(super::provided::withdraw_schema()),
+            _ => {}
+        }
         if matches!(self.handler, Handler::SelectSession) {
             return Some(
                 json!({"type":"object","properties":{"session_id":{"type":"string","minLength":1},"window_id":{"type":"string","minLength":1}},"required":["session_id"],"additionalProperties":false}),
@@ -700,6 +727,11 @@ impl Spec {
     pub fn accepts(&self, args: &Value) -> bool {
         if matches!(self.handler, Handler::Compatibility) {
             return super::compatibility::accepts(self.name, args);
+        }
+        match self.handler {
+            Handler::ActivityPut => return super::provided::put_args(args).is_some(),
+            Handler::ActivityWithdraw => return super::provided::withdraw_args(args).is_some(),
+            _ => {}
         }
         let Some(object) = args.as_object() else {
             return args.is_null()
@@ -796,7 +828,9 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         s.clear_focus_history_walk();
     }
     match spec.handler {
-        Handler::OpenUrl => unreachable!("remote-only actions are not in the local registry"),
+        Handler::OpenUrl | Handler::ActivityPut | Handler::ActivityWithdraw => {
+            unreachable!("remote-only actions are not in the local registry")
+        }
         Handler::Compatibility => super::compatibility::run(s, name, args, tx),
         Handler::Palette => s.picker(false),
         Handler::Settings => s.perform(Intent::Settings, tx),
@@ -1186,6 +1220,12 @@ pub fn declarations() -> Vec<rexrs::api::client::InspectResponseAction> {
                 Remote::OpenUrl => {
                     action.description = Some(
                         "Open an HTTP or HTTPS URL in this computer's default browser. Requires Remote control for the requesting host."
+                            .into(),
+                    );
+                }
+                Remote::Activity => {
+                    action.description = Some(
+                        "For programs: show, update or withdraw an entry in this client's Activity list. Requires Activity from programs for the requesting host. Entries last ttl_s seconds unless put again."
                             .into(),
                     );
                 }

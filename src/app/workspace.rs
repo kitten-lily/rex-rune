@@ -34,7 +34,7 @@ use std::{
 
 /// A host's identity for this run. Indices shift when a host is removed; ids never repeat,
 /// so a late wake or a stored terminal can't land on another host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostId(pub u64);
 
 pub struct HostState {
@@ -121,6 +121,10 @@ pub struct Workspace {
     /// not move doesn't count as use.
     pub last_pointer: Option<(f32, f32)>,
     pub remote_off_notices: HashSet<HostId>,
+    /// Hosts whose programs were told Activity from programs is off, told once each.
+    pub activity_off_notices: HashSet<HostId>,
+    /// Activity entries programs published (#11).
+    pub provided: super::provided::ProvidedState,
     pub remote_navigation: Option<super::remote::Navigation>,
     pub remote_mutes: Vec<super::remote::PendingMute>,
     pub next_fetch_id: u64,
@@ -414,6 +418,8 @@ impl Workspace {
             last_input: std::time::Instant::now(),
             last_pointer: None,
             remote_off_notices: HashSet::new(),
+            activity_off_notices: HashSet::new(),
+            provided: Default::default(),
             remote_navigation: None,
             remote_mutes: Vec::new(),
             next_fetch_id: 0,
@@ -635,6 +641,8 @@ impl Workspace {
         self.unseen_panes.retain(|(host, _)| *host != id);
         self.unseen_done.retain(|(host, _)| *host != id);
         self.unseen_bells.retain(|(host, _)| *host != id);
+        self.forget_provided(id);
+        self.activity_off_notices.remove(&id);
         self.activity_epochs.remove(&id);
         self.update_badge();
         self.shared_hosts.last_reconciled.remove(&id);
@@ -786,6 +794,7 @@ impl Workspace {
             view_fetches,
             session_close_checks,
             claim_failures,
+            activations,
         ) = {
             let mut shared = self.hosts[index]
                 .connection
@@ -810,6 +819,7 @@ impl Workspace {
             let view_fetches = std::mem::take(&mut shared.view_fetches);
             let session_close_checks = std::mem::take(&mut shared.session_close_checks);
             let claim_failures = std::mem::take(&mut shared.claim_failures);
+            let activations = std::mem::take(&mut shared.activations);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -824,6 +834,7 @@ impl Workspace {
                 view_fetches,
                 session_close_checks,
                 claim_failures,
+                activations,
             )
         };
         model.view_fetches = view_fetches;
@@ -943,6 +954,7 @@ impl Workspace {
         for pending in performs {
             self.remote_perform(index, pending, tx);
         }
+        self.finish_activations(index, activations, tx);
         let action_context = (
             self.active,
             self.model().selected.clone(),

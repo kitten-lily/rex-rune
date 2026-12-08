@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod activate;
 mod active_tab;
 pub mod activity;
 mod batch;
@@ -425,6 +426,9 @@ pub struct HostModel {
     pub focus_history_result: Option<FocusHistoryResult>,
     /// Completed on-demand read-only session view fetches, drained once by the UI.
     pub view_fetches: Vec<(u64, ViewFetchOutcome)>,
+    /// Answers to clicks on Activity entries a program published, by click id, drained once
+    /// by the UI.
+    pub activations: Vec<(u64, activate::Outcome)>,
     /// Completed block inventory checks for a person's session close, drained once by the UI.
     pub session_close_checks: Vec<session_close::Reply>,
     /// Most recent read-only directory reply; only its browser/request may consume it.
@@ -890,6 +894,9 @@ pub enum HostCommand {
         deadline: Instant,
         session: String,
     },
+    /// Tell the program that published an Activity entry that it was clicked: a detached
+    /// `client.perform` on this connection epoch only, never replayed.
+    Activate(activate::Request),
     /// A new session: the server picks a unique label when `label` is none; `shell` starts
     /// its first terminal.
     CreateSession {
@@ -2554,6 +2561,7 @@ async fn run_host(
     let mut hosts_reads = hosts::Reader::default();
     let mut directory_reads = directory::Reader::default();
     let mut view_fetches = view_fetch::Reader::default();
+    let mut activations = activate::Waits::default();
     // An ssh:// host is reached through a forward of its Rex socket; every attempt opens a
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
@@ -2609,6 +2617,7 @@ async fn run_host(
                 m.prompt_events.clear();
                 m.actions_in_flight = 0;
                 m.view_fetches.clear();
+                m.activations.clear();
                 m.focus_history_result = None;
                 m.client_id = identity.id.clone();
                 m.protocol.api_revision = Some(control.welcome().api_revision);
@@ -2747,6 +2756,7 @@ async fn run_host(
             prefetch.reset();
             probes.reset();
             view_fetches.reset();
+            activations.clear();
             let mut session_close_checks = session_close::Reader::default();
             let mut pace = tokio::time::interval(prefetch::PACE);
             pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2901,6 +2911,7 @@ async fn run_host(
                     reply = hosts_reads.finished(), if !exclusive && hosts_reads.in_flight() => hosts::record(shared, reply),
                     _ = directory_reads.finished(shared), if !exclusive && directory_reads.in_flight() => {}
                     _ = session_close_checks.finished(shared), if session_close_checks.in_flight() => {}
+                    _ = activations.finished(shared), if activations.in_flight() => {}
                     fetched = view_fetches.finished(), if !exclusive && view_fetches.in_flight() => {
                         match fetched {
                             view_fetch::Event::Reply { session, ids, result: Ok((seq, view)) } => {
@@ -3187,6 +3198,18 @@ async fn run_host(
                                 tailscale_call(&mut control, shared, &mut state, &call).await?;
                             } else {
                                 shared.update(|m| m.tailscale_problem = Some(tailscale::UNSUPPORTED.into()));
+                            }
+                            continue;
+                        }
+                        if let HostCommand::Activate(request) = command {
+                            let live_epoch = shared.model.lock().expect("host model").connection_epoch;
+                            if request.epoch == live_epoch {
+                                activations.start(&mut control, shared, &request).await?;
+                            } else {
+                                activate::record(shared, request.id, activate::Outcome::Failed {
+                                    code: None,
+                                    message: "The host reconnected; nothing was sent.".into(),
+                                });
                             }
                             continue;
                         }
@@ -3481,6 +3504,14 @@ async fn run_host(
                 }
                 HostCommand::Terminal { block, command, .. }
                     if forward_search(&workers, &block, &command) => {}
+                HostCommand::Activate(request) => activate::record(
+                    shared,
+                    request.id,
+                    activate::Outcome::Failed {
+                        code: None,
+                        message: "The host is not connected; nothing was sent.".into(),
+                    },
+                ),
                 HostCommand::ListDir(request) => {
                     directory::finish(shared, &request, Err(directory::Failure::Disconnected))
                 }
@@ -4359,6 +4390,7 @@ async fn handle_command(
         | HostCommand::ResizeLayer { .. }
         | HostCommand::PrefetchViews(_)
         | HostCommand::FetchView { .. }
+        | HostCommand::Activate(_)
         | HostCommand::Keymap(_)
         | HostCommand::KeepTailscale(_)
         | HostCommand::Tailscale(_)

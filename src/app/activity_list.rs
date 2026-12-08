@@ -3,6 +3,7 @@
 use super::{
     activity::{self, TabActivity},
     program_icons::{ProgramIcon, program_icon},
+    provided::{Entry, EntryKey},
     workspace::HostId,
 };
 use rex_rune::connection::{
@@ -30,9 +31,47 @@ pub struct TaskLine {
     pub record: StatusRecord,
 }
 
+/// What a row is: a pane, or an entry a program published (#11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowTarget {
+    Pane(PaneRef),
+    Provided(EntryKey),
+}
+
+impl RowTarget {
+    pub fn host(&self) -> HostId {
+        match self {
+            Self::Pane(pane) => pane.host,
+            Self::Provided(key) => key.host,
+        }
+    }
+
+    /// A stable key for the row's elements: the pane's block, or the entry's identity.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Pane(pane) => pane.block.clone(),
+            Self::Provided(key) => {
+                format!("provided:{}:{}:{}", key.publisher, key.provider, key.id)
+            }
+        }
+    }
+
+    pub fn pane(&self) -> Option<&PaneRef> {
+        match self {
+            Self::Pane(pane) => Some(pane),
+            Self::Provided(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivityRow {
-    pub target: PaneRef,
+    pub target: RowTarget,
+    /// A provided row that runs nothing when pressed: its program takes no clicks.
+    pub inert: bool,
+    /// For a provided row, the client that published it as Rex identified it, so a program's
+    /// own name for itself is never the only word on who sent it.
+    pub from: Option<String>,
     pub name: String,
     /// The program's identity, shown first in `detail` only beside a label the user chose.
     pub program: Option<String>,
@@ -142,11 +181,13 @@ struct Draft {
     group: String,
 }
 
-/// Rows for every connected host's panes, grouped by urgency or by session. `hosts` is in
-/// host order; `unseen` is the workspace's unseen Done panes, by host and block.
+/// Rows for every connected host's panes and for the entries its programs published, grouped
+/// by urgency or by session. `hosts` is in host order; `unseen` is the workspace's unseen Done
+/// panes, by host and block; `provided` holds only entries the person allows.
 pub fn activity_groups(
     hosts: &[(HostId, &str, &HostModel)],
     unseen: &HashSet<(HostId, String)>,
+    provided: &[(&EntryKey, &Entry)],
     grouping: ActivityGrouping,
     show_idle: bool,
     generated: bool,
@@ -225,12 +266,14 @@ pub fn activity_groups(
                     tasks.sort_by(|a, b| a.id.split('/').cmp(b.id.split('/')));
                     drafts.push(Draft {
                         row: ActivityRow {
-                            target: PaneRef {
+                            target: RowTarget::Pane(PaneRef {
                                 host: id,
                                 session: info.session_id.clone(),
                                 window: window_id.to_owned(),
                                 block: block_id.to_owned(),
-                            },
+                            }),
+                            inert: false,
+                            from: None,
                             name: activity::pane_name(model, block, generated),
                             program,
                             activity: a,
@@ -251,6 +294,7 @@ pub fn activity_groups(
             }
         }
     }
+    provided_drafts(hosts, provided, grouping, show_idle, &mut drafts);
     let with_cwd: Vec<&str> = drafts.iter().filter_map(|d| d.cwd.as_deref()).collect();
     let mut short = short_dirs(&with_cwd).into_iter();
     for draft in &mut drafts {
@@ -295,6 +339,90 @@ pub fn activity_groups(
         groups.sort_by_key(|(rank, host, session, _)| (*rank, *host, *session));
     }
     groups.into_iter().map(|(.., g)| g).collect()
+}
+
+/// Drafts for the entries programs published, after the panes' drafts. An entry about a pane
+/// that already has a row of its own is left out, so a thread shows once; an entry whose pane
+/// has no row, because it isn't open or the filters hide it, stays.
+fn provided_drafts(
+    hosts: &[(HostId, &str, &HostModel)],
+    provided: &[(&EntryKey, &Entry)],
+    grouping: ActivityGrouping,
+    show_idle: bool,
+    drafts: &mut Vec<Draft>,
+) {
+    let shown: HashSet<(HostId, String)> = drafts
+        .iter()
+        .filter_map(|d| d.row.target.pane().map(|p| (p.host, p.block.clone())))
+        .collect();
+    let mut entries: Vec<&(&EntryKey, &Entry)> = provided.iter().collect();
+    entries.sort_by_key(|(_, e)| e.order);
+    for (key, entry) in entries {
+        let Some((host, &(_, host_label, model))) = hosts
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _, _))| *id == key.host)
+        else {
+            continue;
+        };
+        if !model.connected
+            || entry
+                .block
+                .as_ref()
+                .is_some_and(|b| shown.contains(&(key.host, b.clone())))
+        {
+            continue;
+        }
+        let a = TabActivity {
+            state: entry.state,
+            msg: entry.detail.clone(),
+            live: true,
+            source: Some(key.provider.clone()),
+            ..TabActivity::default()
+        };
+        let Some(rank) = activity_rank(&a, true, entry.unseen_done) else {
+            continue;
+        };
+        if rank == 5 && !show_idle {
+            continue;
+        }
+        let session = entry
+            .session
+            .as_ref()
+            .and_then(|id| model.sessions.iter().position(|s| s.session_id == *id));
+        let session_label = session.map(|i| model.sessions[i].label.as_str());
+        let place = match grouping {
+            ActivityGrouping::Priority => join([session_label, Some(host_label)]),
+            ActivityGrouping::Session => String::new(),
+        };
+        let brief = join([Some(key.provider.as_str()), entry.detail.as_deref()]);
+        let detail = join([Some(brief.as_str()), Some(place.as_str())]);
+        drafts.push(Draft {
+            row: ActivityRow {
+                target: RowTarget::Provided((*key).clone()),
+                inert: !entry.activatable,
+                from: Some(entry.publisher_name.clone()),
+                name: entry.title.clone(),
+                program: None,
+                activity: a,
+                rank,
+                detail,
+                message: entry.detail.clone(),
+                tab: String::new(),
+                place,
+                brief,
+                tasks: Vec::new(),
+            },
+            cwd: None,
+            host,
+            // Entries outside a known session group after that host's sessions.
+            session: session.unwrap_or(usize::MAX),
+            group: match session_label {
+                Some(label) => format!("{label} · {host_label}"),
+                None => format!("Programs · {host_label}"),
+            },
+        });
+    }
 }
 
 fn join<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> String {
@@ -424,7 +552,7 @@ mod tests {
             .iter()
             .map(|(h, w)| (HostId(*h), w.to_string()))
             .collect();
-        activity_groups(&hosts, &unseen, grouping, show_idle, false)
+        activity_groups(&hosts, &unseen, &[], grouping, show_idle, false)
     }
 
     fn names(groups: &[ActivityGroup]) -> Vec<(&str, Vec<&str>)> {
@@ -487,7 +615,11 @@ mod tests {
             report(&mut m, b, ProgramState::Working);
         }
         let g = groups(&[("h", &m)], &[], ActivityGrouping::Priority, false);
-        let order: Vec<_> = g[0].rows.iter().map(|r| r.target.block.as_str()).collect();
+        let order: Vec<_> = g[0]
+            .rows
+            .iter()
+            .map(|r| r.target.pane().unwrap().block.as_str())
+            .collect();
         assert_eq!(order, ["right", "left"]);
     }
 
@@ -501,7 +633,7 @@ mod tests {
             assert_eq!(rows, usize::from(show));
             if show {
                 assert_eq!(g[0].title, "Idle");
-                assert_eq!(g[0].rows[0].target.block, "agent");
+                assert_eq!(g[0].rows[0].target.pane().unwrap().block, "agent");
             }
         }
     }
@@ -777,7 +909,7 @@ mod tests {
         let g = groups(&[("h", &m)], &[], ActivityGrouping::Priority, false);
         assert_eq!(names(&g).len(), 1);
         assert_eq!(g[0].rows.len(), 1);
-        assert_eq!(g[0].rows[0].target.block, "float");
+        assert_eq!(g[0].rows[0].target.pane().unwrap().block, "float");
         m.connected = false;
         assert!(groups(&[("h", &m)], &[], ActivityGrouping::Priority, false).is_empty());
     }
