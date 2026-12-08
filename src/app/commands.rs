@@ -969,6 +969,21 @@ impl Workspace {
         if let Some(reason) = &blocked {
             edit = edit.detail(reason.clone());
         }
+        let share = self.share_candidate(host).then(|| {
+            let reason = self.share_blocked(host);
+            let mut share = Command::new(
+                "host.share",
+                G,
+                format!("Share host {name} via rex hosts…"),
+                Intent::ShareHost(host),
+            )
+            .enabled(reason.is_none())
+            .keywords("shared publish cli rex hosts only in rune");
+            if let Some(reason) = reason {
+                share = share.detail(reason);
+            }
+            share
+        });
         let mut rows = vec![
             Command::action("host.switch", G, "Switch host…", "client.host.switch"),
             Command::new("host.add", G, "Add host…", Intent::AddHost)
@@ -996,6 +1011,10 @@ impl Workspace {
                 .blocked_by(self.undo_close_blocked())
                 .keywords("reopen restore pane tab window session"),
         ];
+        // Beside Edit host, so the two host-record commands stay together.
+        if let Some(share) = share {
+            rows.insert(3, share);
+        }
         if self.can_start_ssh(host) {
             rows.push(
                 Command::new(

@@ -2191,6 +2191,22 @@ impl Workspace {
                     panel.opened_shared_id = opened_shared_id;
                 }
             }
+            Intent::ShareHost(host) => {
+                if host >= self.settings.hosts.len() {
+                    return;
+                }
+                let label = self.settings.hosts[host].label.clone();
+                if let Some(reason) = self.share_blocked(host) {
+                    self.inform(format!("{label} cannot be shared via rex hosts: {reason}."));
+                    return;
+                }
+                let id = self.hosts[host].id;
+                self.open_panel(
+                    PanelKind::Form(Form::ShareHost(id)),
+                    &format!("Share {label} via rex hosts"),
+                    &[("Name in rex hosts", "my-host", &label)],
+                );
+            }
             Intent::RemoveHost(host) => {
                 if self.settings.hosts.len() <= 1 || host >= self.settings.hosts.len() {
                     return;
@@ -2854,6 +2870,32 @@ impl Workspace {
 
     /// The Settings panel a form or confirmation was opened from, to return to after it,
     /// also through the Add host list.
+    /// Send the Share form's write. The form stays open, marked as sharing, until the server
+    /// answers; a second submit while it waits does nothing.
+    fn submit_share(&mut self, id: HostId, label: &str) {
+        let Some(panel) = self.panel.as_ref() else {
+            return;
+        };
+        if panel.share_write.is_some() {
+            return;
+        }
+        let index = self.hosts.iter().position(|h| h.id == id);
+        let error = match index {
+            None => Some("This host is no longer in the workspace.".to_owned()),
+            Some(_) if label.is_empty() => Some("Enter a name".to_owned()),
+            Some(index) => match self.start_shared_share(index, label.to_owned()) {
+                Ok(write) => {
+                    let panel = self.panel.as_mut().expect("share form");
+                    panel.share_write = Some(write);
+                    panel.error = None;
+                    return;
+                }
+                Err(reason) => Some(reason),
+            },
+        };
+        self.panel.as_mut().expect("share form").error = error;
+    }
+
     pub(super) fn settings_back(&mut self) -> Option<Panel> {
         let mut back = self.panel.as_mut().and_then(|p| p.back.take());
         while let Some(panel) = back {
@@ -3092,6 +3134,7 @@ impl Workspace {
             return;
         }
         match kind {
+            PanelKind::Form(Form::ShareHost(id)) => self.submit_share(id, &values[0]),
             PanelKind::Form(form) => {
                 let error = if let Form::HostShell(_) = form {
                     // Empty clears it; the server takes one program name, never arguments.
@@ -3269,6 +3312,8 @@ impl Workspace {
                             json!({"block_id":id,"label":values[0]}),
                         ),
                     },
+                    // Submitted by `submit_share`, which keeps its form open.
+                    Form::ShareHost(_) => {}
                     Form::AddHost if save_shared => {
                         if let Err(reason) =
                             self.start_shared_add(values[0].clone(), values[1].clone())

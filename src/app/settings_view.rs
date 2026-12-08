@@ -733,6 +733,17 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
             move |s, tx| s.perform(Intent::EditHost(i), tx),
         )
     });
+    if s.share_candidate(i) {
+        actions = actions.child(match s.share_blocked(i) {
+            Some(reason) => unavailable(&format!("host-share:{i}"), "Share…", &reason),
+            None => button(
+                &format!("host-share:{i}"),
+                "Share…",
+                Pill::Neutral,
+                move |s, tx| s.perform(Intent::ShareHost(i), tx),
+            ),
+        });
+    }
     actions = actions.child(if let Some(reason) = &blocked {
         unavailable(&format!("host-remove:{i}"), "Remove…", reason)
     } else if last {
@@ -788,6 +799,14 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
                 .color(rgb(muted()))
                 .truncate()
                 .key(format!("host-shared:{i}")),
+        );
+    } else if s.share_candidate(i) {
+        header_info = header_info.child(
+            text("Only in Rune · rex hosts and the rex CLI can't see it")
+                .font(ui(11.))
+                .color(rgb(muted()))
+                .truncate()
+                .key(format!("host-local-only:{i}")),
         );
     }
     let mut rows = vec![

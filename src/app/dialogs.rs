@@ -121,6 +121,20 @@ fn form(s: &Workspace, form: &Form) -> El {
         };
         body = body.child(text(note).font(ui(12.)).color(rgb(muted())).wrap());
     }
+    if let Form::ShareHost(_) = form {
+        let note = if panel.share_write.is_some() {
+            "Sharing…"
+        } else {
+            "Adds this host to Rex's shared host list, so `rex -S <name>` and other clients on this machine can use it. Its shell, sessions and other settings here stay as they are."
+        };
+        body = body.child(
+            text(note)
+                .font(ui(12.))
+                .color(rgb(muted()))
+                .wrap()
+                .key("share-host-note"),
+        );
+    }
     if let Form::AddSsh(index) = form {
         body = body.child(
             text(s.machine_form_note(*index))

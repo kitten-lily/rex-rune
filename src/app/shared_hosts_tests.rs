@@ -2167,3 +2167,372 @@ fn long_shared_host_form_errors_wrap_inside_640x480_dialog() {
         "form-error overflows dialog horizontally at 640x480: {err_r:?} not in {dlg_r:?}"
     );
 }
+
+/// Two hosts: the shared source (0) and a local-only row (1) with every local preference set,
+/// and a loaded shared list holding `others`.
+fn share_fixture(others: Vec<SharedHost>) -> (Workspace, flume::Receiver<HostCommand>, String) {
+    let mut ws = workspace_hosts(2);
+    let source_ep = ws.settings.hosts[0].endpoint.clone();
+    ws.shared_hosts.source_override = Some(source_ep.clone());
+    let rx0 = stub_host(&mut ws, 0);
+    let _rx1 = stub_host(&mut ws, 1);
+    ws.hosts[0]
+        .connection
+        .model
+        .lock()
+        .unwrap()
+        .connection_epoch = 4;
+    let host = &mut ws.settings.hosts[1];
+    host.label = "adora".into();
+    host.endpoint = "https://rex-adora.tailnet.invalid".into();
+    host.shell = Some("/bin/zsh".into());
+    host.collapsed = true;
+    host.remote_control = true;
+    ws.settings.sessions.insert(
+        "https://rex-adora.tailnet.invalid".into(),
+        "session:keep".into(),
+    );
+    push_shared_state(
+        &mut ws,
+        0,
+        SharedHostState::Loaded(SharedHostList {
+            hash: "h1".into(),
+            hosts: others,
+            diagnostics: Vec::new(),
+        }),
+        None,
+    );
+    rx0.drain();
+    ws.notices.clear();
+    (ws, rx0, source_ep)
+}
+
+fn sent_put(rx: &flume::Receiver<HostCommand>) -> (u64, serde_json::Value) {
+    match rx.try_recv().expect("PutSharedHost sent") {
+        HostCommand::PutSharedHost { id, epoch, host } => {
+            assert_eq!(epoch, 4);
+            (id, host)
+        }
+        _ => panic!("expected PutSharedHost"),
+    }
+}
+
+fn put_reply(id: u64, record: SharedHost) -> WriteResult {
+    WriteResult {
+        id,
+        epoch: 4,
+        kind: WriteKind::Put,
+        outcome: WriteOutcome::Put {
+            host: record,
+            hash: "h2".into(),
+        },
+    }
+}
+
+fn conflict_reply(id: u64) -> WriteResult {
+    WriteResult {
+        id,
+        epoch: 4,
+        kind: WriteKind::Put,
+        outcome: WriteOutcome::Failed {
+            code: Some("conflict".into()),
+            message: "label already in use".into(),
+        },
+    }
+}
+
+fn submit_share(ws: &mut Workspace, label: &str) {
+    ws.panel.as_mut().unwrap().inputs[0].text = label.into();
+    ws.submit(&mut rune::Tx::default());
+}
+
+#[test]
+fn share_sends_one_put_keeps_form_until_reply_and_links_the_row_in_place() {
+    let (mut ws, rx0, source_ep) = share_fixture(Vec::new());
+    ws.active = 1;
+    let before = ws.settings.hosts[1].clone();
+
+    // Offered in the host menu and in Commands, and the Settings row says it's only here.
+    assert!(ws.share_candidate(1) && ws.share_blocked(1).is_none());
+    ws.open_panel(PanelKind::Host(1), "adora", &[]);
+    assert!(
+        ws.entries()
+            .iter()
+            .any(|e| e.enabled && matches!(e.action, Intent::ShareHost(1)))
+    );
+    ws.panel = None;
+    let share = ws
+        .commands()
+        .into_iter()
+        .find(|c| c.id == "host.share")
+        .expect("Share command for the active local host");
+    assert!(share.entry.enabled);
+
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+    let panel = ws.panel.as_ref().expect("share form");
+    assert_eq!(panel.inputs[0].text, "adora");
+
+    submit_share(&mut ws, "adora");
+    let (id, payload) = sent_put(&rx0);
+    assert_eq!(payload["label"], "adora");
+    assert_eq!(
+        payload["endpoints"],
+        json!(["https://rex-adora.tailnet.invalid"])
+    );
+    // Nothing local changes ahead of the reply; the form stays open and says so.
+    let now = &ws.settings.hosts[1];
+    assert!(now.shared.is_none() && now.label == before.label && now.endpoint == before.endpoint);
+    assert_eq!(ws.panel.as_ref().unwrap().share_write, Some(id));
+    assert!(
+        ws.share_blocked(1).is_some(),
+        "pending share blocks a second one"
+    );
+    // A second submit while waiting sends nothing.
+    submit_share(&mut ws, "adora");
+    assert!(rx0.is_empty());
+
+    let record = host_record(
+        "host:adora",
+        "adora",
+        &["https://rex-adora.tailnet.invalid"],
+        None,
+        None,
+    );
+    push_shared_write(&mut ws, 0, put_reply(id, record.clone()));
+    let host = &ws.settings.hosts[1];
+    assert_eq!(
+        host.shared,
+        Some(SharedLink {
+            id: "host:adora".into(),
+            from: source_ep.clone(),
+        })
+    );
+    assert_eq!(host.shell, before.shell);
+    assert_eq!(host.collapsed, before.collapsed);
+    assert_eq!(host.remote_control, before.remote_control);
+    assert_eq!(host.endpoint, before.endpoint);
+    assert_eq!(
+        ws.settings
+            .sessions
+            .get(&before.endpoint)
+            .map(String::as_str),
+        Some("session:keep")
+    );
+    assert_eq!(ws.active, 1);
+    assert!(ws.panel.is_none(), "the form closes on success");
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text == "Shared adora via rex hosts.")
+    );
+
+    // The refreshed list reconciles onto the same row: still one row, same prefs.
+    push_shared_state(
+        &mut ws,
+        0,
+        SharedHostState::Loaded(SharedHostList {
+            hash: "h2".into(),
+            hosts: vec![record],
+            diagnostics: Vec::new(),
+        }),
+        None,
+    );
+    assert_eq!(ws.settings.hosts.len(), 2);
+    assert_eq!(ws.settings.hosts[1].shell, before.shell);
+    assert!(!ws.share_candidate(1), "a shared row is no longer offered");
+    assert!(
+        !ws.commands().iter().any(|c| c.id == "host.share"),
+        "no Share command for a shared host"
+    );
+}
+
+#[test]
+fn share_label_conflicts_show_in_the_open_form_or_as_a_notice_once_it_is_gone() {
+    let (mut ws, rx0, _) = share_fixture(vec![host_record(
+        "host:other",
+        "Adora",
+        &["https://elsewhere.invalid"],
+        None,
+        None,
+    )]);
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+
+    // The cached list already has the name, ignoring case: nothing is sent.
+    submit_share(&mut ws, "adora");
+    assert!(rx0.is_empty());
+    let error = ws.panel.as_ref().unwrap().error.clone().unwrap();
+    assert!(error.contains("already a name in rex hosts"), "{error}");
+
+    // A name the cache doesn't know, refused by the server: the error lands in the form.
+    submit_share(&mut ws, "adora-2");
+    let (id, _) = sent_put(&rx0);
+    push_shared_write(&mut ws, 0, conflict_reply(id));
+    let panel = ws.panel.as_ref().expect("form stays open on conflict");
+    assert_eq!(panel.share_write, None);
+    assert!(
+        panel
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("adora-2 is already a name in rex hosts"))
+    );
+    assert!(ws.settings.hosts[1].shared.is_none());
+
+    // Retry, then dismiss the form before the answer: a notice, and nothing reopens.
+    submit_share(&mut ws, "adora-3");
+    let (id, _) = sent_put(&rx0);
+    ws.cancel_panel(&mut rune::Tx::default());
+    ws.notices.clear();
+    push_shared_write(&mut ws, 0, conflict_reply(id));
+    assert!(ws.panel.is_none());
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text.contains("adora-3 is already a name in rex hosts"))
+    );
+    assert!(ws.settings.hosts[1].shared.is_none());
+}
+
+#[test]
+fn share_reply_for_a_row_changed_meanwhile_reports_and_leaves_it_to_reconcile() {
+    let (mut ws, rx0, _) = share_fixture(Vec::new());
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+    submit_share(&mut ws, "adora");
+    let (id, _) = sent_put(&rx0);
+    ws.cancel_panel(&mut rune::Tx::default());
+    ws.edit_host(
+        1,
+        "adora".into(),
+        "https://moved.invalid".into(),
+        Some("/bin/zsh".into()),
+    );
+
+    push_shared_write(
+        &mut ws,
+        0,
+        put_reply(
+            id,
+            host_record(
+                "host:adora",
+                "adora",
+                &["https://rex-adora.tailnet.invalid"],
+                None,
+                None,
+            ),
+        ),
+    );
+    assert!(
+        ws.settings.hosts[1].shared.is_none(),
+        "an edited row is not linked to the old endpoint's record"
+    );
+    assert_eq!(ws.settings.hosts[1].endpoint, "https://moved.invalid");
+    assert!(
+        ws.notices
+            .iter()
+            .any(|n| n.text.contains("Shared adora via rex hosts.")
+                && n.text.contains("changed in this workspace"))
+    );
+
+    // A record that doesn't carry the shared endpoint never links the row either.
+    let (mut ws, rx0, _) = share_fixture(Vec::new());
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+    submit_share(&mut ws, "adora");
+    let (id, _) = sent_put(&rx0);
+    push_shared_write(
+        &mut ws,
+        0,
+        put_reply(
+            id,
+            host_record(
+                "host:adora",
+                "adora",
+                &["https://other.invalid"],
+                None,
+                None,
+            ),
+        ),
+    );
+    assert!(ws.settings.hosts[1].shared.is_none());
+}
+
+#[test]
+fn share_is_offered_only_for_local_rows_and_refused_when_unready_or_already_listed() {
+    // A secondary endpoint of a listed record already covers this host.
+    let (ws, _rx0, _) = share_fixture(vec![host_record(
+        "host:multi",
+        "multi",
+        &["https://first.invalid", "https://rex-adora.tailnet.invalid"],
+        None,
+        None,
+    )]);
+    // Reconcile links an unlinked row whose endpoint is listed; unlink it to test the guard.
+    let mut ws = ws;
+    ws.settings.hosts[1].shared = None;
+    assert!(ws.share_candidate(1));
+    assert_eq!(
+        ws.share_blocked(1).as_deref(),
+        Some("Its endpoint is already in rex hosts")
+    );
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+    assert!(ws.panel.is_none(), "a blocked host opens no form");
+
+    let (mut ws, rx0, _) = share_fixture(Vec::new());
+    // The shared list's own server is never offered.
+    assert!(!ws.share_candidate(0));
+    // Source not loaded: not offered, and refused with the reason if asked anyway.
+    push_shared_state(&mut ws, 0, SharedHostState::Unloaded, None);
+    assert!(!ws.share_candidate(1));
+    assert!(ws.share_blocked(1).is_some());
+    ws.perform(Intent::ShareHost(1), &mut rune::Tx::default());
+    assert!(ws.panel.is_none());
+    assert!(ws.start_shared_share(1, "adora".into()).is_err());
+    assert!(rx0.is_empty());
+    // Sync off: not offered at all.
+    ws.set_sync_shared_hosts(false, &mut rune::Tx::default());
+    assert!(!ws.share_candidate(1));
+    ws.open_panel(PanelKind::Host(1), "adora", &[]);
+    assert!(
+        !ws.entries()
+            .iter()
+            .any(|e| matches!(e.action, Intent::ShareHost(_)))
+    );
+}
+
+#[test]
+fn settings_marks_local_only_hosts_and_its_share_button_fits_640x480() {
+    let (mut ws, _rx0, _) = share_fixture(Vec::new());
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    ws.open_section(SettingsSection::Hosts);
+    for query in ["only in rune", "share"] {
+        ws.settings_nav.search.text = query.into();
+        ws.settings_search_changed();
+        assert!(
+            ws.settings_nav
+                .hits()
+                .iter()
+                .any(|hit| hit.page == SettingsSection::Hosts),
+            "search {query:?} missed Remote Hosts"
+        );
+    }
+    ws.clear_settings_search();
+    let mut rt = runtime_at(ws, (640., 480.));
+    settle(&mut rt);
+    let scroll = rect(&rt, "settings-scroll:hosts");
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("Only in Rune")),
+        "missing Only in Rune in {texts:?}"
+    );
+    for key in ["host-share:1", "host-remove:1", "host-local-only:1"] {
+        let r = rect(&rt, key);
+        assert!(
+            r[0] >= scroll[0] - 0.5 && r[0] + r[2] <= scroll[0] + scroll[2] + 0.5,
+            "{key} overflows 640x480 page: {r:?} not in {scroll:?}"
+        );
+    }
+    // The source row is neither marked nor offered.
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("host-share:0"))
+    );
+}

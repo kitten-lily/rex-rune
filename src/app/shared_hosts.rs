@@ -39,6 +39,14 @@ pub enum PendingSharedWrite {
         next_endpoint: String,
         ssh_review_endpoint: Option<String>,
     },
+    /// Publish an existing local-only row. `host` and `endpoint` identify the row as it was
+    /// when sent, so a reply never links a row that was edited or replaced meanwhile.
+    Share {
+        host: HostId,
+        label: String,
+        endpoint: String,
+        source_endpoint: String,
+    },
     Remove {
         shared_id: String,
         source_endpoint: String,
@@ -53,7 +61,7 @@ pub enum PendingSharedWrite {
 impl PendingSharedWrite {
     fn targets_shared_id(&self, id: &str) -> bool {
         match self {
-            Self::Add { .. } => false,
+            Self::Add { .. } | Self::Share { .. } => false,
             Self::Edit { shared_id, .. } | Self::Remove { shared_id, .. } => shared_id == id,
         }
     }
@@ -79,6 +87,13 @@ pub struct SharedHostsState {
     /// Shared host IDs whose removal this client initiated and the server confirmed, so a
     /// subsequent `hosts_changed` / `hosts.list` never fires Rule 5's unlink-and-keep notice.
     pub self_removed: HashSet<String>,
+}
+
+fn label_taken(label: &str) -> String {
+    format!(
+        "{} is already a name in rex hosts (names ignore case). Choose another name.",
+        label.trim()
+    )
 }
 
 impl Workspace {
@@ -191,6 +206,111 @@ impl Workspace {
             .any(|p| p.targets_shared_id(shared_id))
     }
 
+    /// Whether saved host `index` is a local-only row that Share applies to: the shared list
+    /// is loaded and writable, and the row is neither linked nor the list's own server.
+    /// [`Self::share_blocked`] says whether it can be shared right now.
+    pub fn share_candidate(&self, index: usize) -> bool {
+        self.can_save_shared_host()
+            && self
+                .settings
+                .hosts
+                .get(index)
+                .is_some_and(|h| h.shared.is_none())
+            && !self.is_shared_source(index)
+    }
+
+    /// Why saved host `index` cannot be shared via `rex hosts` now, or `None` when it can.
+    /// Every Share entry point and the send path ask this, so they always agree.
+    pub fn share_blocked(&self, index: usize) -> Option<String> {
+        let host = self.settings.hosts.get(index)?;
+        if !self.settings.sync_shared_hosts {
+            return Some("Shared host sync is off".into());
+        }
+        if host.shared.is_some() {
+            return Some("Already shared via rex hosts".into());
+        }
+        if self.is_shared_source(index) {
+            return Some("This is the server that keeps the shared host list".into());
+        }
+        if !self.can_save_shared_host() {
+            return Some("Local Rex server is not ready to save shared hosts".into());
+        }
+        let listed = self
+            .shared_source_index()
+            .and_then(|i| self.hosts.get(i))
+            .and_then(|h| h.model.shared.list())
+            .is_some_and(|list| {
+                list.hosts.iter().any(|r| {
+                    r.expanded_endpoints()
+                        .iter()
+                        .any(|ep| hosts::same_endpoint(ep, &host.endpoint))
+                })
+            });
+        if listed {
+            return Some("Its endpoint is already in rex hosts".into());
+        }
+        if self.has_pending_shared_write_endpoint(&host.endpoint, None) {
+            return Some("A shared host change for this endpoint is already in progress".into());
+        }
+        None
+    }
+
+    /// Whether `label` is already taken in the cached shared list. Rex compares labels
+    /// ignoring case.
+    pub fn shared_label_taken(&self, label: &str) -> bool {
+        let label = label.trim().to_lowercase();
+        self.shared_source_index()
+            .and_then(|i| self.hosts.get(i))
+            .and_then(|h| h.model.shared.list())
+            .is_some_and(|list| list.hosts.iter().any(|r| r.label.to_lowercase() == label))
+    }
+
+    /// Send an epoch-scoped `hosts.put` that publishes local-only row `index` under `label`.
+    /// Nothing local changes until the server confirms. Returns the write's id.
+    pub fn start_shared_share(&mut self, index: usize, label: String) -> Result<u64, String> {
+        if let Some(reason) = self.share_blocked(index) {
+            return Err(reason);
+        }
+        if self.shared_label_taken(&label) {
+            return Err(label_taken(&label));
+        }
+        let source_idx = self
+            .shared_source_index()
+            .ok_or_else(|| "No local Rex server configured for shared hosts.".to_owned())?;
+        let source_endpoint = self.settings.hosts[source_idx].endpoint.clone();
+        let epoch = self.hosts[source_idx].model.connection_epoch;
+        let endpoint = self.settings.hosts[index].endpoint.clone();
+        let client_label = self.settings.client_label();
+        let payload = hosts::build_put_create(&label, &endpoint, Some(&client_label));
+        let id = self.alloc_shared_write_id();
+        self.shared_hosts.pending_writes.insert(
+            id,
+            PendingSharedWrite::Share {
+                host: self.hosts[index].id,
+                label,
+                endpoint,
+                source_endpoint,
+            },
+        );
+        self.send(
+            source_idx,
+            HostCommand::PutSharedHost {
+                id,
+                epoch,
+                host: payload,
+            },
+        );
+        Ok(id)
+    }
+
+    /// The Share form for write `id`, if it is still the open panel.
+    fn share_form(&mut self, id: u64) -> Option<&mut super::panel::Panel> {
+        self.panel.as_mut().filter(|p| {
+            matches!(p.kind, PanelKind::Form(super::panel::Form::ShareHost(_)))
+                && p.share_write == Some(id)
+        })
+    }
+
     /// Whether an in-flight shared Add or Edit write already targets `endpoint` canonically
     /// (excluding writes for `excluding_shared_id`, e.g. when editing that same host).
     pub fn has_pending_shared_write_endpoint(
@@ -199,7 +319,8 @@ impl Workspace {
         excluding_shared_id: Option<&str>,
     ) -> bool {
         self.shared_hosts.pending_writes.values().any(|p| match p {
-            PendingSharedWrite::Add { endpoint: ep, .. } => hosts::same_endpoint(ep, endpoint),
+            PendingSharedWrite::Add { endpoint: ep, .. }
+            | PendingSharedWrite::Share { endpoint: ep, .. } => hosts::same_endpoint(ep, endpoint),
             PendingSharedWrite::Edit {
                 shared_id,
                 next_endpoint,
@@ -485,6 +606,67 @@ impl Workspace {
                         );
                     }
                     self.inform(format!("Added {added_label} to the shared Rex host list."));
+                }
+                (
+                    PendingSharedWrite::Share {
+                        host,
+                        endpoint,
+                        source_endpoint,
+                        ..
+                    },
+                    WriteOutcome::Put { host: record, .. },
+                ) => {
+                    let shared_label = record.label.clone();
+                    let confirmed = record
+                        .expanded_endpoints()
+                        .iter()
+                        .any(|ep| hosts::same_endpoint(ep, &endpoint));
+                    // The same row, still local and on the endpoint that was published.
+                    let row = self.hosts.iter().position(|h| h.id == host).filter(|&i| {
+                        let saved = &self.settings.hosts[i];
+                        confirmed
+                            && saved.shared.is_none()
+                            && hosts::same_endpoint(&saved.endpoint, &endpoint)
+                            && !hosts::same_endpoint(&saved.endpoint, &source_endpoint)
+                    });
+                    if let Some(i) = row {
+                        let saved = &mut self.settings.hosts[i];
+                        saved.label = record.label;
+                        saved.shared = Some(SharedLink {
+                            id: record.id,
+                            from: source_endpoint,
+                        });
+                        self.save();
+                        self.update_title(tx);
+                        self.inform(format!("Shared {shared_label} via rex hosts."));
+                    } else {
+                        // Published, but the row changed meanwhile: the next hosts.list
+                        // reconcile decides how it shows in this workspace.
+                        self.inform(format!(
+                            "Shared {shared_label} via rex hosts. The host changed in this workspace while it was being shared, so the shared list now decides how it shows here."
+                        ));
+                    }
+                    if self.share_form(result.id).is_some() {
+                        let back = self.settings_back();
+                        self.close_panel(tx);
+                        self.panel = back.or(self.panel.take());
+                    }
+                }
+                (
+                    PendingSharedWrite::Share { label, .. },
+                    WriteOutcome::Failed { code, message },
+                ) => {
+                    let error = if code.as_deref() == Some("conflict") {
+                        label_taken(&label)
+                    } else {
+                        format!("Could not share {label} via rex hosts: {message}")
+                    };
+                    if let Some(form) = self.share_form(result.id) {
+                        form.share_write = None;
+                        form.error = Some(error);
+                    } else {
+                        self.notify(error);
+                    }
                 }
                 (PendingSharedWrite::Add { label, .. }, WriteOutcome::Failed { message, .. }) => {
                     self.notify(format!("Could not add shared host {label}: {message}"));

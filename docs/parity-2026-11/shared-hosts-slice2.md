@@ -80,3 +80,18 @@ Observed against `/usr/bin/rex` (`rex 0.1.0-snapshot.2531`, commit `c67cc2d0c88e
 - `src/connection/hosts_tests.rs`: fake-WebSocket tests (loopback TCP, deterministic FIFO fences, zero sleep polling) for `PutSharedHost` and `RemoveSharedHost` success + refresh deduplication, stale epoch local refusal, disconnected refusal without replay on reconnect, `conflict`/`not_supported`/drop preservation of cached `SharedHostState::Loaded`.
 - `src/app/shared_hosts_tests.rs`: headless UI tests covering stored shared host edit (preserving `raw`, waiting for server, safety reset on endpoint change, failure preservation, shell-only local edit), `save_ssh_socket` routing through `PutSharedHost`, shared removal warning dialog + confirmation + no Rule 5 notice + Settings staying open, `Form::AddHost` shared toggle + duplicate check + local opt-out + zero duplicate rows on reconcile, declared `init.lua` read-only enforcement, offline/`Conflict`/`Unsupported`/stale-form refusals, `Skipped` vs `Unconnectable` chips, and 640×480 layout fit across Settings and all three dialogs.
 - Full verification under Rust 1.96.1 (`fmt`, `--no-default-features` check, `clippy -D warnings`, full `--all-features` test suite) and Rust 1.99.1 (`clippy -D warnings`).
+
+## Slice 3: Share an existing local-only host ([kitten-lily/rex-rune#12](https://github.com/kitten-lily/rex-rune/issues/12))
+
+Slice 2 never publishes a host the person added locally. Slice 3 lets them publish one explicitly, so the `rex` CLI on the same machine can use it by name.
+
+- **Where:** **Share via rex hosts…** in the sidebar host menu, **Share host <name> via rex hosts…** in Commands (`host.share`, for the active host), and a **Share…** button on the Settings → Remote Hosts row, whose provenance line reads **Only in Rune · rex hosts and the rex CLI can't see it**. All of them appear only for a candidate (`Workspace::share_candidate`): sync on, the local source connected and `Loaded`, and a row that is neither linked nor the source itself.
+- **Eligibility:** one check, `Workspace::share_blocked`, is used by every entry point and by the send path. It refuses a row whose canonical endpoint any record in the cached list already has, primary or secondary (`SharedHost::expanded_endpoints`), and a row whose endpoint an Add, Edit or Share write already in flight targets. A blocked candidate shows the reason and stays disabled.
+- **Form (`Form::ShareHost(HostId)`):** it is always opened, prefilled with the row's name. A name taken in the cached list (ignoring case) blocks the submit with an inline error, and the person can rename and try again. The form is bound to the row's stable `HostId`, not its index.
+- **Write:** `PendingSharedWrite::Share { host, label, endpoint, source_endpoint }` sends one epoch-scoped `hosts.put` (`build_put_create`). Nothing local changes until the reply. The form stays open showing **Sharing…** (`Panel::share_write`), and a second submit does nothing.
+- **Reply:**
+  - A `Put` whose record has the shared endpoint links the same row in place. Only `label` and `shared` change; shell, remote control, collapsed state and sessions stay, and the active host does not change. The form closes, and the person sees **Shared <name> via rex hosts.**
+  - If the row was edited, replaced or removed meanwhile, or the record lacks the endpoint, the publication is reported and the next `hosts.list` reconcile decides the rows.
+  - `Failed { code: "conflict" }` shows the name error in the form if it is still open. Otherwise it becomes a notice, and nothing reopens over other work. Other failures are reported the same way.
+- **Out of scope:** offering to share every local-only host at once. Publishing stays one deliberate host at a time.
+
