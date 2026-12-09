@@ -7,7 +7,7 @@ use crate::{App, AppSpec, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollS
 
 fn headless_rt<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> Runtime<S> {
     let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
-    rt.motion.enable_motion_needs_cause();
+    rt.core_mut().enable_motion_needs_cause();
     rt
 }
 
@@ -590,7 +590,7 @@ fn should_settle_frame_matches_captured_frames_for_video_out_strip_and_frames() 
         let tl = super::super::Timeline::of(&args, &[]).unwrap();
         let has_video = args.video.is_some();
         (0..=tl.last_frame)
-            .filter(|&k| super::should_settle_frame(k, tl.start_frame, tl.frames, tl.snap_frame, &tl.tree_frames, &args, has_video))
+            .filter(|&k| super::should_settle_frame(k, tl.start_frame, tl.frames, tl.snap_frame, &tl.tree_frames, &args, has_video, false))
             .collect()
     };
 

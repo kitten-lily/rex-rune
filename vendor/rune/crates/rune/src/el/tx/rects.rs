@@ -27,14 +27,14 @@ impl Tx {
     /// wait until the next frame.
     ///
     /// ```
-    /// use rune::{Color, Cx, El, Env, Runtime, col, el};
+    /// use rune::{Color, Cx, El, Env, Runtime, Tx, col, el};
     ///
     /// #[derive(Default)]
     /// struct State { rows: Vec<u32>, from: Option<[f32; 4]> }
     ///
     /// fn view(s: &State, _: &mut Cx<State>) -> El {
     ///     col().children(s.rows.iter().map(|&n| {
-    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press_tx(move |s: &mut State, tx| {
+    ///         el().key(format!("row-{n}")).size(100.0, 20.0).fill(Color::WHITE).on_press(move |s: &mut State, tx: &mut Tx| {
     ///             s.rows.retain(|&r| r != n);
     ///             tx.read_layout(format!("row-{n}"), |s: &mut State, rect, _| s.from = rect);
     ///         })
@@ -154,6 +154,19 @@ impl Tx {
         f: impl FnOnce(&mut S, HighlightLayoutBatch, &mut Tx) + 'static,
     ) {
         self.read_highlights_after_layout_with(HighlightLayoutQuery::new(viewport, keys), f);
+    }
+
+    /// [`Self::read_highlights_after_layout`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can inspect post-layout highlight batches without naming `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped.
+    pub fn read_highlights_after_layout_erased<K: Into<String>>(
+        &mut self,
+        viewport: impl Into<String>,
+        keys: impl IntoIterator<Item = K>,
+        f: impl FnOnce(StateAccess<'_>, HighlightLayoutBatch, &mut Tx) + 'static,
+    ) {
+        self.read_highlights_after_layout_with_erased(HighlightLayoutQuery::new(viewport, keys), f);
     }
 
     /// [`Self::read_highlights_after_layout`] using a [`HighlightLayoutQuery`], allowing an

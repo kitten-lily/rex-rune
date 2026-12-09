@@ -231,6 +231,68 @@ fn forward_wins_over_local_and_sequence_echoes_original_prefix_with_release() {
 }
 
 #[test]
+fn terminal_control_chords_follow_the_layout_on_every_edge() {
+    let (mut ws, _) = tabbed_workspace("single");
+    let (sender, sent) = flume::unbounded();
+    live_terminal(&mut ws, "block:a", &sender);
+    let mut rt = runtime(ws);
+    // Off macOS nothing holds focus here, so no `on_physical_input` sees these keys: the
+    // character comes from the logical key alone.
+    assert!(focused(&rt).is_none());
+    // As Rune reports Control off macOS.
+    let control = Mods {
+        ctrl: true,
+        cmd: true,
+        ..Mods::default()
+    };
+    let ctrl_shift = Mods {
+        shift: true,
+        ..control
+    };
+    // (physical key, logical key, mods, base, layout text, wire name, text sent)
+    for (code, logical, mods, base, typed, name, expected) in [
+        (Code::KeyU, 'l', control, 'l', "l", "key_u", "l"),
+        (Code::KeyX, 'c', control, 'c', "c", "key_x", "c"),
+        (Code::Minus, '_', ctrl_shift, '-', "_", "minus", "_"),
+        (Code::Digit1, '!', ctrl_shift, '1', "!", "digit_1", "!"),
+        // Russian Ctrl+С right after: Rune's US stand-in carries no layout text.
+        (Code::KeyC, 'c', control, 'с', "с", "key_c", ""),
+    ] {
+        let event = KeyEvent {
+            key: Key::Command(logical),
+            mods,
+        };
+        for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+            rt.physical_key_input(
+                PhysicalInput::Key {
+                    key: code,
+                    mods,
+                    pressed,
+                    repeat,
+                    text: pressed.then(|| typed.to_owned()),
+                    consumed_mods: Mods::default(),
+                },
+                event.clone(),
+                Some(base),
+            );
+            rt.frame(1. / 60.);
+        }
+        let keys = sent_keys(&sent);
+        assert_eq!(keys.len(), 3, "{name}");
+        for (key, (action, text)) in
+            keys.iter()
+                .zip([("press", expected), ("repeat", expected), ("release", "")])
+        {
+            assert_eq!(key["key"], name);
+            assert_eq!(key["action"], action, "{name}");
+            assert_eq!(key["text"], text, "{name} {action}");
+            assert_eq!(key["consumed_mods"], "", "{name} {action}");
+            assert_eq!(key["unshifted_codepoint"], base as u32, "{name} {action}");
+        }
+    }
+}
+
+#[test]
 fn result_actions_are_classified_and_absent_args_are_omitted() {
     use rexrs::api::client::{Binding, InspectResponseAction};
     let (mut ws, rx) = tabbed_workspace("single");

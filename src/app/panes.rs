@@ -131,7 +131,7 @@ fn header(
         } else {
             h
         };
-        h.on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        h.on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.clear_focus_history_walk();
             if s.focused_block().as_deref() != Some(id.as_str()) {
                 s.exit_copy_mode();
@@ -673,7 +673,7 @@ fn pane_card(
                     let w = p.window();
                     s.pane_menu(menu_block.clone(), Some((w.x, w.y)));
                 })
-                .on_wheel(move |s: &mut Workspace, e: WheelEvent, _| {
+                .on_wheel(move |s: &mut Workspace, e: WheelEvent, tx| {
                     let scale = if e.precise { s.ui_scale() } else { 1. };
                     let cell = s.metrics().cell;
                     let in_copy = s.copy_mode_on(&k3);
@@ -688,14 +688,23 @@ fn pane_card(
                         }
                         lines
                     };
+                    // Whether this turn changed what the view draws. A turn that only
+                    // accumulates a sub-line delta, or forwards to the program, draws
+                    // nothing new: its frame arrives with the program's output.
+                    let mut visible = in_copy && lines != 0.;
                     if lines != 0. {
                         s.clear_focus_history_walk();
                         if in_copy {
                             s.copy_mode_scroll(lines as i32);
                         } else if let Some(t) = s.terminals.get_mut(&k3) {
                             let at = t.cell_at(e.x, e.y, cell);
+                            let notice = t.notice.clone();
                             t.scroll_wheel(at, lines as i32, e.mods.shift);
+                            visible = t.notice != notice;
                         }
+                    }
+                    if !visible {
+                        tx.live_only();
                     }
                     true
                 })

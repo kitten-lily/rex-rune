@@ -282,7 +282,7 @@ fn button(key: String, icon: &'static Icon, label: &str, help: String, run: Opti
     b.cursor(Cursor::Pointer)
         .hover(tint(0.09))
         .press(tint(0.13))
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| run(s, tx))
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| run(s, tx))
         .child(glyph(icon, ICON, rgb(muted())).group_color(rgb(ink())))
 }
 

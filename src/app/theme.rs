@@ -72,6 +72,15 @@ pub struct Palette {
     /// `MUTED` for a sidebar row's second line: nudged toward `INK` where it misses 4.5:1 on
     /// the sidebar, on a hovered row or on the selected row's fill.
     pub muted_on_rail: u32,
+    /// `MUTED` for a word on a resting popover row: nudged toward `INK` where it misses 4.5:1
+    /// on `POPOVER`.
+    pub muted_on_popover: u32,
+    /// `MUTED` for a word on a keyboard-selected popover row: nudged toward `INK` where it
+    /// misses 4.5:1 on the `SELECTION` fill.
+    pub muted_on_selected: u32,
+    /// `ACCENT` for the sidebar's active host filter: nudged toward `INK` where it misses
+    /// 3:1 as an icon on the filter button's resting or hovered neutral tint.
+    pub filter_ink: u32,
 }
 impl std::ops::Deref for Palette {
     type Target = PaletteSpec;
@@ -110,22 +119,27 @@ impl Palette {
             spec.popover,
             SELECTION_FILL * selection_strength,
         );
+        let overlay = rail_tint(&spec);
         // The sidebar's own fill, or a classic palette's faint tint over the ground.
         let rail = if spec.sidebar == spec.ground {
-            over(rail_tint(&spec), spec.ground, 0.025)
+            over(overlay, spec.ground, 0.025)
         } else {
             spec.sidebar
         };
         // The selected row's fill is the weakest ground in light and dark palettes alike.
-        let muted_on_rail = readable(
-            spec.muted,
-            over(rail_tint(&spec), rail, 0.11),
-            spec.ink,
-            4.5,
-        );
+        let muted_on_rail = readable(spec.muted, over(overlay, rail, 0.11), spec.ink, 4.5);
+        let muted_on_popover = readable(spec.muted, spec.popover, spec.ink, 4.5);
+        let muted_on_selected = readable(spec.muted, selected, spec.ink, 4.5);
+        // The filter button's active neutral tint sits on the rail (resting 10%, hover 11%);
+        // an icon needs 3:1 on both.
+        let filter_surfaces = [over(overlay, rail, 0.10), over(overlay, rail, 0.11)];
+        let filter_ink = readable_on_all(spec.accent, &filter_surfaces, spec.ink, overlay, 3.);
         Self {
             selection_strength,
             muted_on_rail,
+            muted_on_popover,
+            muted_on_selected,
+            filter_ink,
             match_ink: readable(spec.accent, spec.popover, spec.ink, 4.55),
             match_ink_selected: readable(spec.accent, selected, spec.ink, 4.55),
             match_danger: readable(spec.danger, spec.popover, spec.ink, 4.55),
@@ -176,6 +190,32 @@ pub fn muted() -> u32 {
 }
 pub fn muted_on_rail() -> u32 {
     palette().muted_on_rail
+}
+pub fn muted_on_popover() -> u32 {
+    palette().muted_on_popover
+}
+pub fn muted_on_selected() -> u32 {
+    palette().muted_on_selected
+}
+pub fn filter_ink() -> u32 {
+    palette().filter_ink
+}
+
+fn readable_on_all(ink: u32, surfaces: &[u32], toward: u32, extreme: u32, floor: f32) -> u32 {
+    let meets = |c: u32| {
+        surfaces
+            .iter()
+            .all(|&bg| rex_rune::color::contrast(c, bg) >= floor)
+    };
+    (0..=32)
+        .map(|i| rex_rune::color::blend(ink, toward, i as f32 / 32.))
+        .find(|&c| meets(c))
+        .or_else(|| {
+            (1..=32)
+                .map(|i| rex_rune::color::blend(toward, extreme, i as f32 / 32.))
+                .find(|&c| meets(c))
+        })
+        .unwrap_or(extreme)
 }
 pub fn accent() -> u32 {
     palette().accent
@@ -477,6 +517,14 @@ icon!(
     r#"circle cx="9" cy="9" r="5""#,
     r#"path d="m13 13 3.5 3.5""#
 );
+// A funnel: the sidebar's host filter, narrowing the list.
+icon!(
+    FILTER,
+    "rex-filter",
+    r#"path d="M4 6h12""#,
+    r#"path d="M6.5 10h7""#,
+    r#"path d="M8.5 14h3""#
+);
 // Insert path's field: a path on the terminal's machine, not a search.
 icon!(
     FOLDER,
@@ -687,6 +735,32 @@ mod tests {
             assert!(
                 contrast(p.muted, selected) < 4.5 || p.muted_on_rail == p.muted,
                 "{name}: MUTED itself where it reads"
+            );
+            // The active host filter is an icon, not a word: 3:1 on both its resting
+            // (10%) and hovered (11%) neutral tints.
+            for alpha in [0.10, 0.11] {
+                assert!(
+                    contrast(p.filter_ink, over(overlay, rail, alpha)) >= 3.,
+                    "{name}: host filter icon at {alpha}"
+                );
+            }
+            // A muted activity word on a popover row reads at rest and on `SELECTION`.
+            let popover_selected = over(p.accent, p.popover, selection(false).0.a);
+            assert!(
+                contrast(p.muted_on_popover, p.popover) >= 4.5,
+                "{name}: popover muted word"
+            );
+            assert!(
+                contrast(p.muted, p.popover) < 4.5 || p.muted_on_popover == p.muted,
+                "{name}: popover MUTED itself where it reads"
+            );
+            assert!(
+                contrast(p.muted_on_selected, popover_selected) >= 4.5,
+                "{name}: selected popover muted word"
+            );
+            assert!(
+                contrast(p.muted, popover_selected) < 4.5 || p.muted_on_selected == p.muted,
+                "{name}: selected popover MUTED itself where it reads"
             );
             let field = p
                 .surface_raised

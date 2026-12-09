@@ -71,7 +71,7 @@ fn modal_layer_with(s: &Workspace, surface: El, under: bool, top: f32, scrim_dis
         // frame while terminals stream behind it.
         .fill(scrim());
     scrim = if scrim_dismiss {
-        scrim.on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.cancel_panel(tx))
+        scrim.on_press(|s: &mut Workspace, tx: &mut Tx| s.cancel_panel(tx))
     } else {
         scrim
             .preserve_focus_on_press(true)

@@ -16,7 +16,7 @@ use super::{
     WheelHandler, merge_chain_flags, take_chain_flags,
 };
 
-fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
+pub(super) fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
     match slot.take() {
         Some(prev) => {
             *slot = Some(Rc::new(move |mut s, tx| {
@@ -127,60 +127,6 @@ fn chain_a11y_action_fn(slot: &mut Option<A11yActionFn>, next: A11yActionFn) {
 
 impl El {
     // ── TxHandler slots ──────────────────────────────────────────────────────────────────────────
-
-    /// [`El::on_press_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc` allocation.
-    ///
-    /// Preserves default `"group"` to `"button"` role promotion and activation semantics.
-    #[inline]
-    pub fn on_press_handler(mut self, handler: TxHandler) -> Self {
-        self.set_on_press_handler(handler);
-        self
-    }
-
-    /// [`El::on_press_handler`] in place.
-    #[inline]
-    pub fn set_on_press_handler(&mut self, handler: TxHandler) -> &mut Self {
-        self.handlers.on_press = Some(handler.0);
-        if self.role == RoleTag::GROUP {
-            self.role = RoleTag::BUTTON;
-        }
-        self
-    }
-
-    /// [`El::chain_on_press_tx`] accepting a pre-erased [`TxHandler`].
-    ///
-    /// When no press handler is installed yet, moves `handler`'s `Rc` directly into the slot with
-    /// zero allocation and promotes a default `"group"` role to `"button"`. Otherwise chains after
-    /// the previously installed handler, reborrowing state and meeting `Tx::live_only` /
-    /// `Tx::local_only` flags while leaving the current role intact.
-    pub fn chain_on_press_handler(mut self, handler: TxHandler) -> Self {
-        let promote = chain_press_fn(&mut self.handlers.on_press, handler.0);
-        if promote && self.role == RoleTag::GROUP {
-            self.role = RoleTag::BUTTON;
-        }
-        self
-    }
-
-    /// [`El::on_background_press_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-    #[inline]
-    pub fn on_background_press_handler(mut self, handler: TxHandler) -> Self {
-        self.handlers.on_press = Some(handler.0);
-        self.focusable(false)
-    }
-
-    /// [`El::on_double_press_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-    #[inline]
-    pub fn on_double_press_handler(mut self, handler: TxHandler) -> Self {
-        self.handlers.on_double_press = Some(handler.0);
-        self
-    }
-
-    /// [`El::on_middle_press`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-    #[inline]
-    pub fn on_middle_press_handler(mut self, handler: TxHandler) -> Self {
-        self.handlers.on_middle_press = Some(handler.0);
-        self
-    }
 
     /// [`El::on_hover`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     #[track_caller]
@@ -641,7 +587,7 @@ impl El {
         self
     }
 
-    /// [`El::on_edit`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
+    /// [`El::on_edit`] / [`El::on_edit_opt`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
     #[inline]
     pub fn on_edit_handler(mut self, lens: EditLens) -> Self {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
@@ -776,6 +722,15 @@ impl El {
     /// the previous handler first, short-circuiting on `true` (retracting declined flags).
     pub fn chain_on_a11y_action_handler(mut self, handler: A11yActionHandler) -> Self {
         chain_a11y_action_fn(&mut self.handlers.on_a11y_action, handler.0);
+        self
+    }
+
+    /// Receives window-wide menu bar activation keys when this element is mounted and reachable
+    /// (not inert or behind an active modal): lone Alt release, plain `F10`, and unconsumed
+    /// `Alt+<char>` mnemonic chords. Unlike [`El::key_layer`], this never scopes `Tab` or blocks
+    /// other popups' key layers.
+    pub fn on_menu_bar_key<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.menu_bar_key = Some(Rc::new(move |s, key, tx| f(crate::el::downcast::<S>(s), key, tx)));
         self
     }
 }

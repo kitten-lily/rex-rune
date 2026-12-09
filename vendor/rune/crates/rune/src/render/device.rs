@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod policy;
 pub use policy::{
-    prewarm_gpu, prewarm_gpu_on, set_gpu_limits, set_gpu_memory_policy, set_gpu_power_preference,
+    prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    set_gpu_memory_policy, set_gpu_power_preference,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
@@ -26,6 +27,9 @@ pub struct Gpu {
     /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) backend: wgpu::Backend,
+    /// Static reason when this adapter forces whole frames (no partial damage / `Present1` rects).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) whole_frames_reason: Option<&'static str>,
     /// Shared device-lost and uncaptured-error callback state (`gpu_loss`).
     pub(super) callbacks: super::gpu_loss::GpuCallbacks,
     /// D3D12 removes a device before wgpu hears of it (`Gpu::is_lost`).
@@ -124,7 +128,22 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_picked_once(mut instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+    fn try_picked_once(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+        let mut pending = Vec::new();
+        let result = Self::try_picked_once_locked(instance, surface, wanted, translucent, presented, &mut pending);
+        emit_device_fallbacks(pending);
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_picked_once_locked(
+        mut instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        wanted: wgpu::Features,
+        translucent: bool,
+        presented: bool,
+        pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
+    ) -> Result<Gpu, String> {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
@@ -173,10 +192,12 @@ impl Gpu {
                         Ok((device, queue)) => {
                             let info = adapters[index].get_info();
                             let first_error = state.first_error().unwrap_or("");
-                            eprintln!(
-                                "rune: {} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
+                            let msg = format!(
+                                "{} ({:?}) made no device ({first_error}); falling back to {} ({:?}, {:?})",
                                 first_info.name, first_info.backend, info.name, info.backend, info.device_type
                             );
+                            eprintln!("rune: {msg}");
+                            pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
                             crate::native_surface::note_device(&device, draws_surfaces);
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
@@ -190,7 +211,9 @@ impl Gpu {
                         if surface.is_none() && !widened && policy == Policy::Automatic && Self::is_direct_driver_instance(&instance) {
                             widened = true;
                             Self::mark_direct_vulkan_bypassed();
-                            eprintln!("rune: direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
+                            let msg = format!("direct Vulkan driver made no device ({error}); retrying with all installed Vulkan drivers");
+                            eprintln!("rune: {msg}");
+                            pending.push((rune_core::diagnostic::DiagnosticCode::GpuDirectVulkanFallback, msg));
                             // Already holding `GPU_INIT`; build/fetch the unlimited instance directly.
                             instance = Self::wgpu_instance_on(Self::default_backends(), true);
                             let ordered;
@@ -343,15 +366,17 @@ impl Gpu {
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
-        let required_features = adapter.features() & optional_features;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let optional_features = optional_features | wgpu::Features::PIPELINE_CACHE;
+        let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), optional_features);
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
         let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
             required_limits,
-            experimental_features: Default::default(),
-            // Defaults to `MemoryUsage` (4..16 MiB device, 4..8 MiB host blocks via `Manual`,
+            experimental_features,
+            // Defaults to `MemoryUsage` (4..8 MiB device, 4..4 MiB host blocks via `Manual`,
             // tighter than wgpu's 8..64 MiB / 4..32 MiB preset and `Performance`'s 128..256 MiB /
             // 64..128 MiB blocks). Callers can override at startup via `App::gpu_memory_policy`
             // or `set_gpu_memory_policy`.
@@ -371,6 +396,28 @@ impl Gpu {
         Err("synchronous GPU initialization is unsupported on web; use App::run".into())
     }
 
+
+    /// Returns a clone of Rune's persistent per-device Vulkan `wgpu::PipelineCache` when
+    /// available (Android and Linux desktop Vulkan devices with `wgpu::Features::PIPELINE_CACHE`),
+    /// so companion renderers such as `rune-fx` can share it. Call [`Self::note_pipeline_compiled`]
+    /// or [`Self::flush_pipeline_cache`] after companion pipelines compile into it.
+    pub fn pipeline_cache(&self) -> Option<wgpu::PipelineCache> {
+        super::pipelines::cache::wgpu_pipeline_cache(&self.device)
+    }
+
+    /// Marks this device's persistent `wgpu::PipelineCache` dirty so the next post-present flush
+    /// (or [`Self::flush_pipeline_cache`]) persists newly compiled companion pipelines.
+    pub fn note_pipeline_compiled(&self) {
+        super::pipelines::cache::note_pipeline_compiled(&self.device);
+    }
+
+    /// Marks this device's persistent `wgpu::PipelineCache` dirty and schedules an asynchronous
+    /// single-flight save (skipped automatically when the serialized payload's BLAKE3 hash matches
+    /// the last loaded or saved cache). No-op when pipeline caching is inactive.
+    pub fn flush_pipeline_cache(&self) {
+        self.note_pipeline_compiled();
+        super::pipelines::cache::flush_pipeline_cache_async(&self.device);
+    }
 
     pub fn headless() -> Gpu {
         Self::new(Self::instance(), None)
@@ -689,6 +736,19 @@ impl Gpu {
     pub(super) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn emit_device_fallbacks(pending: Vec<(rune_core::diagnostic::DiagnosticCode, String)>) {
+    for (code, message) in pending {
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Gpu,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            code,
+            None,
+            &message,
+        );
     }
 }
 

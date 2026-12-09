@@ -372,12 +372,13 @@ impl Workspace {
         self.navigation.cursor = cursor;
     }
 
-    /// The sessions `cycle_session` moves through: every connected host's, in sidebar order.
+    /// The sessions `cycle_session` moves through: every visible connected host's, in sidebar order.
     fn session_stops(&self) -> Vec<Visit> {
         self.hosts
             .iter()
-            .filter(|host| host.model.connected)
-            .flat_map(|host| {
+            .enumerate()
+            .filter(|(index, host)| host.model.connected && self.host_visible_in_sidebar(*index))
+            .flat_map(|(_, host)| {
                 host.model.sessions.iter().map(|session| Visit {
                     host: host.id,
                     session: session.session_id.clone(),
@@ -446,7 +447,12 @@ impl Workspace {
                 v
             });
         let mut tabs = Vec::new();
-        for host in self.hosts.iter().filter(|h| h.model.connected) {
+        for (_, host) in self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(index, h)| h.model.connected && self.host_visible_in_sidebar(*index))
+        {
             for session in &host.model.sessions {
                 if let Some(view) = host.model.views.get(&session.session_id) {
                     tabs.extend(view.windows.iter().filter_map(|window| {

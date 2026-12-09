@@ -48,7 +48,7 @@ impl Input<'_> {
     }
 }
 
-fn us_character(code: Code) -> Option<char> {
+pub(super) fn us_character(code: Code) -> Option<char> {
     let name = format!("{code:?}");
     if let Some(letter) = name.strip_prefix("Key").filter(|s| s.len() == 1) {
         return letter.chars().next().map(|c| c.to_ascii_lowercase());

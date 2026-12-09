@@ -14,7 +14,7 @@ use super::{WakeEvent, Windows};
 use super::Factory;
 
 /// Process-level settings extracted from `App` or `RunOptions` before building the event loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct LaunchConfig {
     accessory: bool,
@@ -23,29 +23,34 @@ struct LaunchConfig {
     prewarm: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     cpu_first: crate::CpuFirst,
+    #[cfg(not(target_arch = "wasm32"))]
+    service_messages: Vec<String>,
 }
 
 impl LaunchConfig {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
-    fn for_app<S>(app: &App<S>) -> Self {
+    fn for_app<S: 'static>(app: &App<S>) -> Self {
         Self {
             accessory: app.accessory,
             open_inactive: app.open_inactive,
             single_instance_dbus: app.single_instance_dbus,
             prewarm: app.gpu.is_none(),
             cpu_first: app.cpu_first,
+            service_messages: app.collect_service_messages(),
         }
     }
 
     #[cfg(not(target_os = "android"))]
-    const fn for_windows(options: crate::RunOptions) -> Self {
+    fn for_windows(options: crate::RunOptions) -> Self {
         Self {
             accessory: options.accessory,
             open_inactive: false,
             single_instance_dbus: true,
             prewarm: true,
             cpu_first: crate::CpuFirst::Auto,
+            #[cfg(not(target_arch = "wasm32"))]
+            service_messages: Vec::new(),
         }
     }
 }
@@ -60,7 +65,10 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (args, options);
+        if args.inspect_socket.is_some() {
+            return Err("--inspect-socket is not supported on Android".to_owned());
+        }
+        let _ = options;
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
@@ -152,9 +160,12 @@ pub(crate) fn exit_action(
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn mark_wayland_display_dead(ptr: usize) {
-    crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-    crate::platform::wayland::drop::mark_display_dead(ptr);
-    crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+    crate::platform::wayland::teardown::mark_display_dead(ptr);
+    if std::thread::panicking() {
+        crate::platform::wayland::transient::shutdown();
+        #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+        crate::platform::wayland::foreign::wire::shutdown();
+    }
 }
 
 /// Runs `on_drop` once with `display_ptr` on scope exit (normal return or panic unwind).
@@ -200,6 +211,9 @@ fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
 #[allow(unsafe_code)]
 fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
+    if args.inspect_socket.is_some() {
+        crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+    }
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -298,8 +312,23 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
+    let inspect = if let Some(path) = args.inspect_socket.as_deref() {
+        let wake_proxy = proxy.clone();
+        let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
+            wake_proxy.send_event(WakeEvent::InspectSocket).ok();
+        });
+        let server = crate::tooling::inspect_socket::transport::InspectServer::bind(
+            path,
+            crate::tooling::dev_tooling_enabled(),
+            wake,
+        )?;
+        Some(super::host::inspect::InspectBridge::new(server, args.window.clone()))
+    } else {
+        None
+    };
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
+        retired_gpus: super::retire::RetireSet::default(),
         any_shown: false, startup_error: None,
         #[cfg(target_os = "macos")]
         panic: super::panic_trap::PanicTrap::default(),
@@ -309,14 +338,19 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
+        clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
         quit_cleanup: crate::quit::cleanup::CleanupDriver::for_process(),
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        deferred_flash_quit: Default::default(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
+        inspect,
     };
     crate::open_url::incoming::prepare();
+    crate::app::service::prepare(&config.service_messages);
     crate::open_url::instance::start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
@@ -328,6 +362,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // Declared after `windows` so on panic unwind out of `run_app` (after winit drops
     // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
     // `windows` drops.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(ptr) = wayland_display_ptr {
+        crate::platform::wayland::popup::wire::register_display_thread(ptr);
+    }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
@@ -346,14 +384,11 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let warm_shutdown = crate::render::shutdown_prewarm();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        crate::platform::wayland::primary_selection::wire::shutdown();
-        crate::platform::wayland::drop::shutdown();
+        crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
         crate::platform::x11::drag_source::shutdown();
-        crate::platform::wayland::backdrop::shutdown();
-        crate::platform::wayland::presentation::shutdown();
-        crate::platform::wayland::serial::wire::shutdown();
     }
+    crate::app::service::shutdown();
     crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.
     crate::platform::ready_signal::clear();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

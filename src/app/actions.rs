@@ -1114,19 +1114,21 @@ pub(super) fn covers_context(
 
 /// Bindings that can actually win, including prefix-vs-key conflicts. Parsed chords,
 /// not display strings, decide equality. Mode bindings compete only within their mode.
-pub fn effective<'a>(
-    map: &'a rex_rune::keymap::Resolved,
+/// Indices into `map.bindings`, for a consumer that caches the answer by index.
+pub fn effective_indices(
+    map: &rex_rune::keymap::Resolved,
     server: &[rexrs::api::client::InspectResponseAction],
-) -> Vec<&'a rex_rune::keymap::ResolvedBinding> {
-    let mut result: Vec<&rex_rune::keymap::ResolvedBinding> = Vec::new();
-    for candidate in &map.bindings {
+) -> Vec<usize> {
+    let mut result: Vec<usize> = Vec::new();
+    for (index, candidate) in map.bindings.iter().enumerate() {
         let Some(chords) = candidate.chords.as_ref() else {
             continue;
         };
         if matches!(classify(&candidate.binding, server), Kind::Skip) {
             continue;
         }
-        if result.iter().any(|higher| {
+        if result.iter().any(|&higher| {
+            let higher = &map.bindings[higher];
             if !covers_context(&higher.binding, &candidate.binding) {
                 return false;
             }
@@ -1135,9 +1137,21 @@ pub fn effective<'a>(
         }) {
             continue;
         }
-        result.push(candidate);
+        result.push(index);
     }
     result
+}
+
+/// [`effective_indices`] as borrows. Tests compare a cached answer against it.
+#[cfg(test)]
+pub fn effective<'a>(
+    map: &'a rex_rune::keymap::Resolved,
+    server: &[rexrs::api::client::InspectResponseAction],
+) -> Vec<&'a rex_rune::keymap::ResolvedBinding> {
+    effective_indices(map, server)
+        .into_iter()
+        .map(|index| &map.bindings[index])
+        .collect()
 }
 
 /// What a binding runs, as Commands and the menus name it: an action that takes a direction

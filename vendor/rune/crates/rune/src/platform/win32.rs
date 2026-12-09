@@ -20,6 +20,7 @@ mod cloak;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
 pub(crate) mod dib;
+pub(crate) mod direct_manipulation;
 mod dpi_drag;
 pub(crate) mod drop_target;
 mod frame;
@@ -27,6 +28,7 @@ mod hide_now;
 pub(crate) mod jump_list;
 pub(crate) mod layered;
 pub(crate) mod occlusion;
+pub(crate) mod opacity;
 mod placement;
 pub(crate) mod press_point;
 mod pointer;
@@ -36,6 +38,7 @@ pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 mod window_options;
+pub(crate) mod winrt;
 
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::{Cloak, set_cloaked};
@@ -461,6 +464,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
         })
     } else {
+        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
+            crate::platform::accent::on_windows_setting_change();
+        }
         // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }

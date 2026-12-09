@@ -725,8 +725,15 @@ impl Workspace {
                             }
                             host.remote_control = false;
                             let old = std::mem::replace(&mut host.endpoint, target_endpoint);
+                            let new_endpoint = self.settings.hosts[row_idx].endpoint.clone();
                             self.settings.sessions.remove(&old);
                             self.settings.recent_paths.remove(&old);
+                            self.settings
+                                .sidebar_host_filter
+                                .replace_endpoint(&old, &new_endpoint);
+                            self.settings
+                                .sidebar_host_filter
+                                .prune(&self.settings.hosts);
                             let state = self.spawn_host(row_idx, false);
                             let old_state = std::mem::replace(&mut self.hosts[row_idx], state);
                             self.forget_host(old_state);
@@ -843,6 +850,9 @@ impl Workspace {
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
+        self.settings
+            .sidebar_host_filter
+            .prune(&self.settings.hosts);
         // Removing a host shifts every higher `host: usize` index; clear every non-Settings panel
         // (matching `remove_host`) so no dialog, menu, download, or form targets a shifted index.
         if self
@@ -959,16 +969,22 @@ impl Workspace {
                 );
                 self.shared_hosts.unconnectable = plan.unconnectable;
                 let mut dirty = false;
+                let mut endpoint_changed = false;
 
                 for upd in plan.updates {
                     if upd.endpoint_changed {
+                        endpoint_changed = true;
                         self.stop_install_for_host(upd.index);
                         let host = &mut self.settings.hosts[upd.index];
                         host.label = upd.label;
                         host.remote_control = false;
                         let old = std::mem::replace(&mut host.endpoint, upd.endpoint);
+                        let new_endpoint = self.settings.hosts[upd.index].endpoint.clone();
                         self.settings.sessions.remove(&old);
                         self.settings.recent_paths.remove(&old);
+                        self.settings
+                            .sidebar_host_filter
+                            .replace_endpoint(&old, &new_endpoint);
                         let state = self.spawn_host(upd.index, false);
                         let old_state = std::mem::replace(&mut self.hosts[upd.index], state);
                         self.forget_host(old_state);
@@ -976,11 +992,19 @@ impl Workspace {
                             self.drag = None;
                             self.layer_drag = None;
                         }
+                        self.settings
+                            .sidebar_host_filter
+                            .prune(&self.settings.hosts);
                         self.update_visibility();
                     } else {
                         self.settings.hosts[upd.index].label = upd.label;
                     }
                     dirty = true;
+                }
+                if endpoint_changed {
+                    self.settings
+                        .sidebar_host_filter
+                        .prune(&self.settings.hosts);
                 }
 
                 for link in plan.links {

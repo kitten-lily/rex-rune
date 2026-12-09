@@ -436,14 +436,14 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
 
     let live_id = rt.tree.nodes[0].id;
     let live_path = rt.tree.nodes[0].path.clone();
-    rt.motion.bloat_for_rest_test(live_id, live_path.clone(), dead_id);
+    rt.motion.bloat_for_rest_test(live_id, live_path.to_string(), dead_id);
     rt.paint.reserve_element_shaders_for_test(512);
     rt.paint.edge_top.reserve(512);
     rt.paint.edge_top.insert(live_id, 12.0);
     rt.paint.edge_top.insert(dead_id, 24.0);
     for k in 0..300 {
         rt.paint.unresolved_anchor_warnings.insert((format!("dead/overlay/{k}"), "missing".to_owned()));
-        rt.paint.unresolved_anchor_warnings.insert((live_path.clone(), format!("k-{k}")));
+        rt.paint.unresolved_anchor_warnings.insert((live_path.to_string(), format!("k-{k}")));
     }
     rt.rest();
 
@@ -562,4 +562,144 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.
     assert!(rt.frame(1.0 / 120.0), "spinner loop still animating after trim_unused");
     assert_eq!(rt.stats.commits, commits_before, "next animated frame needs no rebuild");
+}
+
+#[test]
+fn rest_shrinks_auxiliary_tree_scroll_edit_and_event_buffers() {
+    let mut rt = Runtime::new(State { large: false, tick: 0 }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.tree.versioned_shape_nodes.reserve(512);
+    rt.scroll.fold_sections.reserve(512);
+    rt.edit.input_scroll.reserve(512);
+    rt.events.reserve(512);
+
+    rt.rest();
+
+    assert!(rt.tree.versioned_shape_nodes.capacity() <= 32);
+    assert!(rt.scroll.fold_sections.capacity() < 128);
+    assert!(rt.edit.input_scroll.capacity() < 128);
+    assert!(rt.events.capacity() <= 64);
+}
+
+#[test]
+fn companion_store_isolates_rests_drops_and_gates_thread_rest_hooks() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::{Rc, Weak};
+
+    #[derive(Default)]
+    struct ProbeSlot {
+        tag: u64,
+        last_rest_gen: Option<u64>,
+        rest_count: usize,
+    }
+
+    fn rest_probe(slot: &mut ProbeSlot, commit_gen: u64) {
+        slot.last_rest_gen = Some(commit_gen);
+        slot.rest_count += 1;
+    }
+
+    thread_local! {
+        static SHARED_RESTS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn shared_rest_hook() {
+        SHARED_RESTS.set(SHARED_RESTS.get() + 1);
+    }
+
+    type Captured = Option<(Weak<RefCell<ProbeSlot>>, u64, u64)>;
+
+    struct ProbeState {
+        tag: u64,
+        out: Rc<RefCell<Captured>>,
+    }
+
+    fn probe_view(s: &ProbeState, _: &mut Cx<ProbeState>) -> El {
+        let rc = crate::runtime_slot(ProbeSlot::default, Some(rest_probe));
+        rc.borrow_mut().tag = s.tag;
+        *s.out.borrow_mut() = Some((
+            Rc::downgrade(&rc),
+            crate::runtime_commit_generation(),
+            crate::commit_generation(),
+        ));
+        el()
+    }
+
+    std::thread::spawn(|| {
+        crate::register_thread_rest_hook(shared_rest_hook);
+        SHARED_RESTS.set(0);
+
+        let cap_a: Rc<RefCell<Captured>> = Rc::new(RefCell::new(None));
+        let cap_b: Rc<RefCell<Captured>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = Runtime::new(
+            ProbeState { tag: 1, out: Rc::clone(&cap_a) },
+            probe_view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        let mut rt_b = Runtime::new(
+            ProbeState { tag: 2, out: Rc::clone(&cap_b) },
+            probe_view,
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        let (weak_a, rt_gen_a1, global_a1) = cap_a.borrow().clone().unwrap();
+        assert_eq!(rt_gen_a1, 1);
+
+        rt_b.frame(0.0);
+        let (weak_b, rt_gen_b1, global_b1) = cap_b.borrow().clone().unwrap();
+        assert_eq!(rt_gen_b1, 1);
+        assert_ne!(global_a1, global_b1);
+        assert!(!Rc::ptr_eq(&weak_a.upgrade().unwrap(), &weak_b.upgrade().unwrap()));
+        assert_eq!(weak_a.upgrade().unwrap().borrow().tag, 1);
+        assert_eq!(weak_b.upgrade().unwrap().borrow().tag, 2);
+
+        // Advance rt_b a second time; rt_b's per-runtime gen is 2 while rt_a stays at 1.
+        rt_b.update(|s, _| s.tag = 22);
+        rt_b.frame(0.0);
+        let (_, rt_gen_b2, global_b2) = cap_b.borrow().clone().unwrap();
+        assert_eq!(rt_gen_b2, 2);
+
+        // Resting rt_b while rt_a is still active rests ONLY rt_b's slot, not rt_a or shared hooks.
+        rt_b.rest();
+        assert_eq!(weak_b.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(weak_b.upgrade().unwrap().borrow().last_rest_gen, Some(2));
+        assert_eq!(weak_a.upgrade().unwrap().borrow().rest_count, 0);
+        assert_eq!(
+            SHARED_RESTS.get(),
+            0,
+            "resting window B must not fire thread-shared rest hooks while window A is active"
+        );
+
+        // Resting rt_a now puts all live runtimes at rest: rt_a's slot and shared hooks both run.
+        rt_a.rest();
+        assert_eq!(weak_a.upgrade().unwrap().borrow().rest_count, 1);
+        assert_eq!(weak_a.upgrade().unwrap().borrow().last_rest_gen, Some(1));
+        assert_eq!(SHARED_RESTS.get(), 1, "shared rest hooks fire once every live runtime rests");
+
+        // Both live runtimes' latest commits stay live; rt_b's superseded first commit is stale.
+        assert!(crate::is_live_commit(global_a1));
+        assert!(crate::is_live_commit(global_b2));
+        assert!(!crate::is_live_commit(global_b1));
+
+        // Dropping rt_a immediately releases its companion slot and removes its commit stamp.
+        drop(rt_a);
+        assert!(weak_a.upgrade().is_none(), "companion slot must drop with its Runtime");
+        assert!(weak_b.upgrade().is_some(), "sibling companion slot stays live");
+        assert!(!crate::is_live_commit(global_a1));
+        assert!(crate::is_live_commit(global_b2));
+
+        // Re-committing and resting rt_b alone fires shared rest hooks cleanly.
+        rt_b.update(|s, _| s.tag = 23);
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(SHARED_RESTS.get(), 2);
+
+        drop(rt_b);
+        assert!(weak_b.upgrade().is_none());
+    })
+    .join()
+    .unwrap();
 }

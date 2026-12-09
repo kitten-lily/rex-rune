@@ -272,6 +272,8 @@ pub struct InputSpec {
     pub(crate) decoration_double_underlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::overline`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
+    /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
+    pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
@@ -302,6 +304,8 @@ pub struct InputSpec {
     pub(crate) spellcheck: bool,
     /// [`El::reveal_caret_on_focus`]: scroll enclosing viewports to the caret when this field gains focus.
     pub(crate) reveal_caret_on_focus: bool,
+    /// [`El::select_all_on_focus`]: select all text on keyboard, autofocus, or programmatic focus.
+    pub(crate) select_all_on_focus: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
@@ -355,16 +359,17 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let mut edit = edit.clone();
     edit.set_single_line(false);
     edit.sync_invariants();
-    let (content, _) = edit.display();
-    let mut e = text(content).font(style);
+    let direct = edit.is_direct_display();
+    let mut e = text(if direct { String::new() } else { edit.display().0 }).font(style);
     e.role = RoleTag::TEXTBOX;
     e.cold_mut().a11y.secure = edit.is_secure();
     if let Some(t) = &mut e.text {
         t.wrap = true;
-        t.wrap_anywhere = edit.is_secure();
+        t.set_wrap_anywhere(edit.is_secure());
         t.redacted = edit.is_secure();
+        t.set_input_plain_content(direct);
         if edit.is_byte_order() {
-            t.dir = TextDir::ByteOrder;
+            t.set_dir(TextDir::ByteOrder);
         }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
@@ -394,6 +399,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_double_strikes: Vec::new(),
         decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
+        decoration_lines: Vec::new(),
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),
@@ -418,6 +424,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         field_menu_disabled: false,
         spellcheck: false,
         reveal_caret_on_focus: false,
+        select_all_on_focus: false,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -511,7 +518,7 @@ impl El {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
-                    text.wrap_anywhere = true;
+                    text.set_wrap_anywhere(true);
                 }
             }
             if !dropped.is_empty() {
@@ -522,7 +529,7 @@ impl El {
         } else if let Some(text) = &mut self.text {
             text.redacted = true;
             if text.selectable {
-                text.selectable = false;
+                text.selectable = false; text.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false);
                 if self.handlers.cursor == Some(Cursor::Text) {
                     self.handlers.cursor = None;
                 }
@@ -540,7 +547,7 @@ impl El {
             input.edit.set_revealed(revealed);
             input.revealed_override = Some(revealed);
             if let Some(text) = &mut self.text {
-                text.replace_content(input.edit.display().0);
+                text.sync_input_content(&input.edit);
             }
             self.sync_input_pills();
             self.sync_input_rich();
@@ -600,6 +607,12 @@ impl El {
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.reveal_caret_on_focus = on;
         }
+        self
+    }
+    /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
+    /// Pointer clicks still place the caret where clicked.
+    pub fn select_all_on_focus(mut self, on: bool) -> Self {
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { input.select_all_on_focus = on; }
         self
     }
     /// Called after a focused field's text changes, with the updated model available.

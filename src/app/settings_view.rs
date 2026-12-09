@@ -999,7 +999,7 @@ fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
         .h_full()
         .pointer_buttons([PointerButton::Back, PointerButton::Forward])
         .preserve_focus_on_press(true)
-        .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+        .on_press(|s: &mut Workspace, tx: &mut Tx| {
             let direction = match tx.button() {
                 PointerButton::Back => -1,
                 PointerButton::Forward => 1,

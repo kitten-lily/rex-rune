@@ -500,11 +500,9 @@ impl Workspace {
 
     /// Another host's sessions are listed in the sidebar and could be folded away.
     fn other_hosts_expanded(&self) -> bool {
-        self.settings
-            .hosts
-            .iter()
-            .enumerate()
-            .any(|(index, host)| index != self.active && !host.collapsed)
+        self.settings.hosts.iter().enumerate().any(|(index, host)| {
+            index != self.active && !host.collapsed && self.host_visible_in_sidebar(index)
+        })
     }
 
     /// Fold every host in the sidebar but the one on screen. Each opens again from its
@@ -1065,6 +1063,14 @@ impl Workspace {
             );
         }
         rows.extend([
+            Command::new(
+                "host.filter",
+                G,
+                "Filter sidebar hosts…",
+                Intent::OpenHostFilter,
+            )
+            .enabled(self.hosts.len() > 1)
+            .keywords("online hosts hide show sidebar"),
             Command::action(
                 "host.collapse_others",
                 G,

@@ -141,7 +141,7 @@ fn fallback_row(s: &Workspace, index: usize, family: &str, count: usize) -> El {
         let button = IconButton::new(icon)
             .label(format!("{label} {family}"))
             .disabled(disabled)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| act(s, &name, tx))
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| act(s, &name, tx))
             .build(k)
             .key(key);
         if disabled {

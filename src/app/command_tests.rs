@@ -99,6 +99,7 @@ const IDS: &[&str] = &[
     "host.remote_control",
     "host.reconnect",
     "client.undo_close",
+    "host.filter",
     "host.collapse_others",
     "host.stop_server",
     "host.remove",

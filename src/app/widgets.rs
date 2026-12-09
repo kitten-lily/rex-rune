@@ -75,7 +75,7 @@ pub fn chrome_button(
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .help(help.to_owned())
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             f(s, tx);
             tx.blur();
         })
@@ -140,7 +140,7 @@ pub fn pill(
         .cursor(Cursor::Pointer)
         .focusable(true)
         .focus_ring(2., 2., rgb(accent()))
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| on_press(s, tx))
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| on_press(s, tx))
         .child(
             text(label.to_owned())
                 .font(medium(if height < 28. { 11.5 } else { 13. }))
@@ -337,7 +337,7 @@ pub fn list_row(
                     p.row = None;
                 }
             })
-            .on_press_tx(on_press);
+            .on_press(on_press);
     }
     if let Some(current) = r.check {
         e = e.child(el().w(14.).center().child(if current {
@@ -463,7 +463,7 @@ pub fn row_action(
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(glyph(icon, 13., rgb(ink()).alpha(0.75)))
 }
 

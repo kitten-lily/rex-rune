@@ -46,7 +46,7 @@ pub(super) fn tab_actions(
     );
     e.preserve_focus_on_press(true)
         .pointer_buttons([PointerButton::Middle])
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             if tx.button() == PointerButton::Middle {
                 if let Some(target) = s.tab_target(host, &close.0, &close.1) {
                     s.perform(Intent::Window(target, TabAction::Close), tx);
@@ -56,7 +56,7 @@ pub(super) fn tab_actions(
                 tx.blur();
             }
         })
-        .on_double_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_double_press(move |s: &mut Workspace, tx: &mut Tx| {
             if let Some(target) = s.tab_target(host, &rename.0, &rename.1) {
                 s.perform(Intent::Window(target, TabAction::Rename), tx);
             }
@@ -241,7 +241,7 @@ fn identity(s: &Workspace) -> El {
                 "{session} · {host} · {}",
                 s.shortcut_help("Switch session", "session.switch")
             ))
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.picker(true);
                 tx.blur();
             })
@@ -534,7 +534,7 @@ pub(super) fn bar_button(
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .help(help.to_owned())
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             f(s, tx);
             tx.blur();
         })
@@ -583,7 +583,7 @@ pub(super) fn download_chip(s: &Workspace) -> Option<El> {
             .hover(tint(0.08))
             .help(format!("{spoken} · click for the list"))
             .on_layout(|s: &mut Workspace, r| s.downloads.chip = r)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.open_downloads_from_chip(tx);
                 tx.blur();
             })

@@ -18,7 +18,7 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, NoticePosition, SessionList, Settings, SidebarMode, TerminalThemeChoice,
+        Host, HostFilter, NoticePosition, SessionList, Settings, SidebarMode, TerminalThemeChoice,
         endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
         validate_host,
     },
@@ -28,8 +28,9 @@ use rexrs::api::terminal::SetTheme;
 use rune::{AppHandle, TextEdit, Tx};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 /// A host's identity for this run. Indices shift when a host is removed; ids never repeat,
@@ -107,6 +108,8 @@ pub struct Workspace {
     pub bindings: super::bindings::State,
     pub local_keymap: rex_rune::keymap::Resolved,
     pub keymap_generation: u64,
+    /// Shortcut hints derived from one effective keymap, rebuilt when its identity changes.
+    shortcut_cache: std::cell::RefCell<Option<super::keycaps::Cache>>,
     pub navigation: super::navigation::History,
     pub focus_history: super::focus_history::State,
     pub last_keypress: Option<std::time::Instant>,
@@ -407,6 +410,7 @@ impl Workspace {
             bindings: Default::default(),
             local_keymap,
             keymap_generation: 0,
+            shortcut_cache: Default::default(),
             navigation: Default::default(),
             focus_history: Default::default(),
             last_keypress: None,
@@ -672,6 +676,9 @@ impl Workspace {
         let host = self.settings.hosts.remove(index);
         self.settings.sessions.remove(&host.endpoint);
         self.settings.recent_paths.remove(&host.endpoint);
+        self.settings
+            .sidebar_host_filter
+            .prune(&self.settings.hosts);
         // Menus and drags name hosts by position, which just shifted.
         drop(self.take_panel());
         self.drag = None;
@@ -728,9 +735,18 @@ impl Workspace {
             host.keep_tailscale = false;
             host.tailscale_name = None;
             let old = std::mem::replace(&mut host.endpoint, endpoint);
+            let new_endpoint = self.settings.hosts[index].endpoint.clone();
             self.settings.sessions.remove(&old);
             // An endpoint edit means another machine, not a history migration.
             self.settings.recent_paths.remove(&old);
+            // Follow this host row's new endpoint in the sidebar filter so editing a
+            // selected host does not make it vanish from the sidebar.
+            self.settings
+                .sidebar_host_filter
+                .replace_endpoint(&old, &new_endpoint);
+            self.settings
+                .sidebar_host_filter
+                .prune(&self.settings.hosts);
             self.unlink_orphaned_shared_hosts();
             let state = self.spawn_host(index, false);
             let old = std::mem::replace(&mut self.hosts[index], state);
@@ -1185,17 +1201,53 @@ impl Workspace {
             .filter(|k| self.model().connected && k.generation == self.keymap_generation)
     }
 
+    /// The effective bindings in try order. Production paths ask for the hint of one
+    /// action instead; tests compare the cache against this whole list.
+    #[cfg(test)]
     pub fn effective_bindings(&self) -> Vec<&rex_rune::keymap::ResolvedBinding> {
-        super::actions::effective(
-            self.effective_keymap(),
-            self.keymap_snapshot()
-                .map(|k| k.reply.actions.as_slice())
-                .unwrap_or(&[]),
-        )
+        let map = self.effective_keymap();
+        let cache = self.shortcut_hints();
+        cache
+            .effective()
+            .iter()
+            .map(|&index| &map.bindings[index])
+            .collect()
     }
 
-    pub fn shortcut_detail(&self, action: &str, args: &Value) -> String {
-        super::keycaps::spell(&self.shortcut_chords(action, args))
+    /// The shortcut hint cache for the effective keymap as it is now, rebuilt when the
+    /// host, connection, keymap identity or server revision behind it changes.
+    pub(super) fn shortcut_hints(&self) -> std::cell::Ref<'_, super::keycaps::Cache> {
+        let model = self.model();
+        let snapshot = model
+            .keymap
+            .clone()
+            .filter(|snapshot| model.connected && snapshot.generation == self.keymap_generation);
+        let key = super::keycaps::Key {
+            host: self.hosts[self.active].id,
+            connected: model.connected,
+            generation: self.keymap_generation,
+            revision: model.keymap_revision,
+            resolved: self.effective_keymap().id(),
+            // Holding the snapshot below keeps this pointer unique for as long as the
+            // cache lives, so a replaced snapshot can never land on the same address.
+            snapshot: snapshot
+                .as_ref()
+                .map_or(0, |snapshot| Arc::as_ptr(snapshot) as usize),
+        };
+        let current = {
+            let cached = self.shortcut_cache.borrow();
+            cached.as_ref().is_some_and(|cache| cache.key() == &key)
+        };
+        if !current {
+            let server = snapshot
+                .as_ref()
+                .map_or_else(Vec::new, |snapshot| snapshot.reply.actions.clone());
+            let cache = super::keycaps::Cache::new(key, self.effective_keymap(), &server, snapshot);
+            *self.shortcut_cache.borrow_mut() = Some(cache);
+        }
+        std::cell::Ref::map(self.shortcut_cache.borrow(), |cached| {
+            cached.as_ref().expect("shortcut cache built")
+        })
     }
 
     fn announce_keymap_problems(&mut self, index: usize) {
@@ -1523,7 +1575,9 @@ impl Workspace {
             || (self.sidebar.is_open() && self.settings.sidebar_mode == SidebarMode::Activity);
         for index in 0..self.hosts.len() {
             let eligible = (every && self.hosts[index].model.connected)
-                || (listing && (flat || !self.settings.hosts[index].collapsed));
+                || (listing
+                    && (flat || !self.settings.hosts[index].collapsed)
+                    && self.host_visible_in_sidebar(index));
             let wanted: HashSet<String> = if eligible {
                 let sessions = &self.hosts[index].model.sessions;
                 sessions.iter().map(|s| s.session_id.clone()).collect()
@@ -1830,6 +1884,87 @@ impl Workspace {
         self.show_activity();
     }
 
+    /// Whether the sidebar lists saved host `index` under the current host filter. The active
+    /// host is always listed, so the sidebar never hides where the person is; a hidden host
+    /// keeps reconnecting in the background and comes back as soon as it is online.
+    pub fn host_visible_in_sidebar(&self, index: usize) -> bool {
+        if index == self.active {
+            return true;
+        }
+        match &self.settings.sidebar_host_filter {
+            HostFilter::All => true,
+            HostFilter::Online => self.hosts[index].model.connected,
+            HostFilter::Selected(_) => self
+                .settings
+                .sidebar_host_filter
+                .includes(&self.settings.hosts[index].endpoint),
+        }
+    }
+
+    /// Open the sidebar's host filter list against its button.
+    pub fn open_host_filter(&mut self, tx: &mut Tx) {
+        self.open_panel(PanelKind::HostFilter, "Filter hosts", &[]);
+        let entries = self.entries();
+        let current = entries.iter().position(|entry| entry.current);
+        if let Some(panel) = self.panel.as_mut().filter(|p| p.is_list()) {
+            panel.anchor_to = Some("sidebar-host-filter".to_owned());
+            if let Some(current) = current {
+                panel.selected = current;
+                panel.reveal = current != 0;
+                panel.row = entries[current]
+                    .id
+                    .as_deref()
+                    .map(|id| (current, id.to_owned()));
+            }
+        }
+        tx.instant();
+    }
+
+    /// Apply a host filter, save it, and leave the list. The sidebar updates on this frame.
+    pub fn set_host_filter(&mut self, filter: HostFilter, tx: &mut Tx) {
+        if self.settings.sidebar_host_filter != filter {
+            self.settings.sidebar_host_filter = filter;
+            self.sync_prefetch();
+            self.save();
+        }
+        if self.panel.is_some() {
+            self.close_panel(tx);
+        } else {
+            tx.instant();
+        }
+    }
+
+    /// Check or uncheck one saved host in an open filter list, keeping the list open. From
+    /// All or Online, the first check starts a selection of that host alone.
+    pub fn toggle_host_filter(&mut self, host: usize) {
+        if host >= self.settings.hosts.len() {
+            return;
+        }
+        let endpoint = self.settings.hosts[host].endpoint.clone();
+        let mut set = match &self.settings.sidebar_host_filter {
+            HostFilter::Selected(set) => set.clone(),
+            HostFilter::All | HostFilter::Online => BTreeSet::new(),
+        };
+        if set
+            .iter()
+            .any(|saved| rex_rune::hosts::same_endpoint(saved, &endpoint))
+        {
+            set.retain(|saved| !rex_rune::hosts::same_endpoint(saved, &endpoint));
+        } else {
+            set.insert(endpoint);
+        }
+        let filter = if set.is_empty() {
+            HostFilter::All
+        } else {
+            HostFilter::Selected(set)
+        };
+        if self.settings.sidebar_host_filter != filter {
+            self.settings.sidebar_host_filter = filter;
+            self.sync_prefetch();
+            self.save();
+        }
+    }
+
     pub fn set_vertical_tabs(&mut self, vertical: bool) {
         self.cancel_rearrange();
         self.settings.vertical_tabs = vertical;
@@ -1870,6 +2005,7 @@ impl Workspace {
                     | Intent::Choose(_)
                     | Intent::Shortcuts(_)
                     | Intent::Font(_)
+                    | Intent::HostFilterToggle(_)
             )
             && self.panel.is_some()
         {
@@ -1921,6 +2057,19 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::OpenHostFilter => self.open_host_filter(tx),
+            Intent::HostFilterAll => self.set_host_filter(HostFilter::All, tx),
+            Intent::HostFilterOnline => self.set_host_filter(HostFilter::Online, tx),
+            Intent::HostFilterSolo(host) => {
+                if let Some(host) = self.settings.hosts.get(host) {
+                    let filter = HostFilter::Selected(BTreeSet::from([host.endpoint.clone()]));
+                    self.set_host_filter(filter, tx);
+                }
+            }
+            Intent::HostFilterToggle(host) => {
+                self.toggle_host_filter(host);
+                tx.instant();
+            }
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
                 self.open_panel(

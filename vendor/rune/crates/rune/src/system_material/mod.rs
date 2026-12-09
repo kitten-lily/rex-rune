@@ -220,7 +220,7 @@ pub(crate) fn fallback_notice(fallen: usize, total: usize, limit: usize) -> Stri
 /// On macOS Rune hosts a native material view for each of these. Elsewhere Rune draws the
 /// element's fallback fill and nothing more, but the rects are still collected, so an app can
 /// drive its own backdrop (a companion window or composition visual) under them with
-/// [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials) or
+/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) or
 /// [`Runtime::system_materials`](crate::Runtime::system_materials). Only elements within the
 /// window's native material limit ([`App::max_native_materials`](crate::App::max_native_materials))
 /// are listed. Read-only: Rune builds these, apps don't.
@@ -261,7 +261,7 @@ impl MaterialDraw {
 }
 
 /// One presented frame's [`MaterialDraw`]s and the window scale they are measured at, as
-/// [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials) hears it.
+/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) hears it.
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialFrame<'a> {
     draws: &'a [MaterialDraw],
@@ -285,7 +285,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// built frame, in paint order and physical pixels ([`MaterialDraw`]), for an app that
     /// drives its own backdrop under them where Rune hosts no native material. A window can
     /// read them from `App::on_frame_drawn`; an overlay hears each frame's just before it
-    /// presents through [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials).
+    /// presents through [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
     ///
     /// ```
     /// # use rune::{Env, Runtime, SystemMaterial, el};
@@ -295,7 +295,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// let draw = rt.system_materials()[0];
     /// assert_eq!(draw.points(rt.window_scale()), ([0.0, 0.0, 100.0, 40.0], 20.0));
     /// ```
-    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().paint.materials() }
+    pub fn system_materials(&self) -> &[MaterialDraw] { self.core().system_materials() }
 }
 
 /// The native material draws and window backing scale to hand to the platform material host.
@@ -303,7 +303,7 @@ impl<S: 'static> crate::Runtime<S> {
 /// sit in window points, so this uses `window_scale()` rather than `env.scale` (`window_scale * zoom`).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[MaterialDraw], f32) {
-    (rt.paint.materials(), rt.window_scale())
+    (rt.system_materials(), rt.window_scale())
 }
 
 /// Non-opaque material draws for Windows 11 Acrylic visuals (excludes elements whose resolved
@@ -314,11 +314,11 @@ pub(crate) fn windows_present_draws(rt: &crate::runtime::RuntimeCore) -> &[Mater
     rt.paint.windows_material_draws()
 }
 
-/// Callback registered by [`ConfiguredOverlay::on_materials`](crate::ConfiguredOverlay::on_materials).
+/// Callback registered by [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) type OnMaterials = Box<dyn FnMut(MaterialFrame<'_>)>;
 
-/// Hands a frame about to present to `ConfiguredOverlay::on_materials`, when one is set.
+/// Hands a frame about to present to `OverlaySpec::on_materials`, when one is set.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn announce(hook: &mut Option<OnMaterials>, rt: &crate::runtime::RuntimeCore) {
     if let Some(hook) = hook {
@@ -468,6 +468,7 @@ pub(crate) fn materials_require_sync(
 pub(crate) struct PresentFlag {
     moving: bool,
     materials: bool,
+    native_views: bool,
     live: bool,
     launch: bool,
     written: bool,
@@ -492,6 +493,12 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Hosted `El::native_view` containers synced with the drawable switched on or off.
+    pub(crate) fn native_views(&mut self, on: bool) -> Option<bool> {
+        self.native_views = on;
+        self.write()
+    }
+
     /// The user started or stopped dragging the window's edge. The value to write, when it changed.
     pub(crate) fn live(&mut self, on: bool) -> Option<bool> {
         self.live = on;
@@ -506,7 +513,7 @@ impl PresentFlag {
     }
 
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.live || self.launch;
+        let on = self.moving || self.materials || self.native_views || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

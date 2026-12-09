@@ -499,10 +499,15 @@ impl types::TreeState {
     /// `El::origin` and `El::rotate`.
     pub(super) fn static_layout(&self, i: usize) -> [f32; 4] {
         let t = self.nodes[i].target;
-        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent)
+        let (k, turn) = std::iter::successors(Some(i), |&p| self.nodes[p].parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
                 let [ox, oy] = self.nodes[p].vis.origin.unwrap_or([0.5, 0.5]);
-                (k * self.nodes[p].static_scale, a + self.nodes[p].vis.rotate + (ox - 0.5) + (oy - 0.5))
+                let af = self.nodes[p].vis.cold.get().and_then(|c| c.affine.as_deref()).map_or(0.0, |t| {
+                    let m = t.matrix.map_or(0.0, |m| m[0] + m[1] * 2.0 + m[2] * 3.0 + m[3] * 4.0 + m[4] * 5.0 + m[5] * 6.0);
+                    (t.scale_xy[0] - 1.0) * 7.0 + (t.scale_xy[1] - 1.0) * 11.0 + t.skew_xy[0] * 13.0 + t.skew_xy[1] * 17.0 + m
+                });
+                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.perspective * 0.001;
+                (k * self.nodes[p].static_scale * self.nodes[p].vis.uniform_scale_xy(), a + self.nodes[p].vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]
     }
@@ -520,16 +525,12 @@ impl RuntimeCore {
         let unscrolled;
         let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
         let t = nodes[i].target;
-        let (mut dx, mut dy) = (0.0, 0.0);
-        let mut up = nodes[i].parent.filter(|_| nodes[i].above.is_none() && scrolled);
-        while let Some(p) = up {
-            if let Some(st) = scrolls.get(&nodes[p].id) {
-                dy += st.offset as f32;
-                dx += st.x.shift() as f32;
-            }
-            up = nodes[p].parent.filter(|_| nodes[p].above.is_none());
-        }
-        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
+        let [mut sx, mut sy] = if scrolled {
+            scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i)
+        } else {
+            [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
+        };
+        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {
@@ -538,11 +539,11 @@ impl RuntimeCore {
             let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            dx -= ax - nodes[anc].target[0];
-            dy -= ay - nodes[anc].target[1];
+            sx += f64::from(ax - nodes[anc].target[0]);
+            sy += f64::from(ay - nodes[anc].target[1]);
         }
         // Layout's own size, not the edges' difference, which rounds differently where it sits.
-        [t[0] - dx, t[1] - dy, nodes[i].local.w, nodes[i].local.h]
+        [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
     }
 
     pub(super) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
@@ -723,7 +724,7 @@ impl RuntimeCore {
                 settled = true;
                 break;
             }
-            self.discard_measured(measured);
+            self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = self.measure(app, tx);
         }
         if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }

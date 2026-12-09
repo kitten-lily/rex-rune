@@ -201,7 +201,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         })
         .on_physical_input(input::on_physical_input)
         .pointer_buttons([rune::PointerButton::Back, rune::PointerButton::Forward])
-        .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+        .on_press(|s: &mut Workspace, tx: &mut Tx| {
             if s.panel.is_some()
                 || s.drag.is_some()
                 || s.layer_drag.is_some()
@@ -483,11 +483,11 @@ pub fn run(
         })
         .args(rune_args)
         .chrome(platform::chrome::FRAME)
-        .window_options(rune::WindowOptions {
-            borderless: platform::chrome::OWN_FRAME,
-            min_size: Some((640., 480.)),
-            ..Default::default()
-        })
+        .window_options(
+            rune::WindowOptions::default()
+                .borderless(platform::chrome::OWN_FRAME)
+                .min_size((640., 480.)),
+        )
         .on_ime(input::on_ime)
         .srgb_blend(true);
     if let Some(titlebar) = platform::chrome::TITLEBAR {

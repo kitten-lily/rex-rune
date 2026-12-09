@@ -1,5 +1,4 @@
 //! `Visual`: hot inline paint fields on `El` and `Node`, with rarely set extras behind `Cold`.
-use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -7,9 +6,115 @@ use rune_motion::{Anim, Transition};
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::{Outline, RadialGradient, Shadow};
+use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
-use crate::text::Icon;
+use crate::text::IconSource;
+
+/// Default element-local perspective distance in logical points when `El::perspective` is
+/// unset, non-positive, or non-finite.
+pub(crate) const DEFAULT_PERSPECTIVE_PT: f32 = 1000.0;
+
+/// Cold 2D affine subtree transform storage (`El::scale_xy`, `El::skew_xy`,
+/// `El::transform_matrix`). Composes in CSS order about `El::origin`:
+/// `translate * rotate * skew_xy * scale_xy * matrix`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SubtreeTransform {
+    /// Per-axis scale `[sx, sy]` about `origin`; negative values mirror/flip (default `[1.0, 1.0]`).
+    pub(crate) scale_xy: [f32; 2],
+    /// Skew tangents `[tan(ax), tan(ay)]` matching CSS `skew(ax, ay)` (default `[0.0, 0.0]`).
+    pub(crate) skew_xy: [f32; 2],
+    /// General 2×3 column-major CSS `matrix(a, b, c, d, tx, ty)` in logical points about `origin`.
+    pub(crate) matrix: Option<[f32; 6]>,
+}
+
+impl SubtreeTransform {
+    pub(crate) const IDENTITY: Self = Self {
+        scale_xy: [1.0, 1.0],
+        skew_xy: [0.0, 0.0],
+        matrix: None,
+    };
+
+    #[inline]
+    pub(crate) fn is_identity(&self) -> bool {
+        self.scale_xy == [1.0, 1.0] && self.skew_xy == [0.0, 0.0] && self.matrix.is_none()
+    }
+
+    /// Returns `Some(k)` when this transform reduces to a strictly positive uniform scale `k`,
+    /// which stays on the crisp vector/text `El::scale` path without allocating an isolated layer.
+    #[inline]
+    pub(crate) fn uniform_positive_scale(&self) -> Option<f32> {
+        let [sx, sy] = self.scale_xy;
+        (self.matrix.is_none() && self.skew_xy == [0.0, 0.0] && sx > 0.0 && sx == sy).then_some(sx)
+    }
+
+    #[inline]
+    pub(crate) fn needs_layer(&self) -> bool {
+        !self.is_identity() && self.uniform_positive_scale().is_none()
+    }
+
+    /// True when the local 2×2 linear part is definitely singular or zero-scale.
+    #[inline]
+    pub(crate) fn is_singular(&self) -> bool {
+        let [sx, sy] = self.scale_xy;
+        if sx == 0.0 || sy == 0.0 {
+            return true;
+        }
+        let [kx, ky] = self.skew_xy;
+        if (1.0 - f64::from(kx) * f64::from(ky)).abs() <= 1e-12 {
+            return true;
+        }
+        if let Some([a, b, c, d, _, _]) = self.matrix {
+            return crate::render::invert_affine_2x3([a, c, b, d, 0.0, 0.0]).is_none();
+        }
+        false
+    }
+}
+
+/// Which axes a rectangular [`VisualCold::clip`] constrains (`El::clip_soft`, `El::clip_fade`,
+/// `El::clip_x`, `El::clip_fade_x`, `El::clip_fade_x_edges`, `El::clip_fade_x_linear`,
+/// `El::clip_y`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClipAxes {
+    /// Clip both horizontal and vertical axes to the element's presented box.
+    #[default]
+    Both,
+    /// Clip only horizontally (`[x0, x1]`); inherit vertical bounds from the enclosing clip.
+    X,
+    /// Clip only vertically (`[y0, y1]`); inherit horizontal bounds from the enclosing clip.
+    Y,
+}
+
+impl ClipAxes {
+    #[inline(always)]
+    pub(crate) const fn x(self) -> bool {
+        !matches!(self, Self::Y)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn y(self) -> bool {
+        !matches!(self, Self::X)
+    }
+
+    /// Intersects `outer` with `rect` strictly along the axes selected by `self`.
+    #[inline(always)]
+    pub(crate) fn intersect(self, outer: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Both => crate::runtime::intersect(outer, rect),
+            Self::X => [outer[0].max(rect[0]), outer[1], outer[2].min(rect[2]), outer[3]],
+            Self::Y => [outer[0], outer[1].max(rect[1]), outer[2], outer[3].min(rect[3])],
+        }
+    }
+
+    /// Zeros fade widths on unclipped axes so `inherit_fade` never alters an open axis.
+    #[inline(always)]
+    pub(crate) fn mask_fade(self, fade: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Both => fade,
+            Self::X => [fade[0], 0.0, fade[2], 0.0],
+            Self::Y => [0.0, fade[1], 0.0, fade[3]],
+        }
+    }
+}
 
 /// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,143 +126,7 @@ pub(crate) enum PaintContain {
     SelfOrigin,
 }
 
-/// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PassiveShapeMode {
-    /// Main window paint pass: sample the current revision cell and recycle `cached` in place;
-    /// `finish_paint_frame` advances `last_painted_rev`.
-    #[default]
-    Live,
-    /// Quiet/speculative idle comparison: hold the last live-painted revision (falling back to the
-    /// current cell if never painted) so a pending bump never turns an `Unchanged` frame into `Drawn`.
-    Hold,
-    /// Off-screen pass (HTML export, subtree capture, drag preview): sample the current revision
-    /// cell (reusing `cached` on hit) without evicting a cached `last_painted_rev` entry or
-    /// advancing `last_painted_rev`.
-    Peek,
-}
-
-/// Paint-time [`Shape`] builder (`El::shape_with`, `El::shape_with_rev`, `canvas_with`), cached
-/// per `(size, scale, rev)` so scrolling or unrelated repaints do not re-invoke the closure.
-type ShapeCacheEntry = (([u32; 3], u64), Rc<Shape>);
-
-pub(crate) struct ShapeBuilder {
-    build: Box<dyn Fn([f32; 2], f32, Shape) -> Shape>,
-    rev: Option<Rc<Cell<u64>>>,
-    /// Last revision observed by a [`PassiveShapeMode::Live`] paint pass.
-    last_painted_rev: Cell<Option<u64>>,
-    cached: RefCell<Option<ShapeCacheEntry>>,
-}
-
-impl std::fmt::Debug for ShapeBuilder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ShapeBuilder(..)")
-    }
-}
-
-impl ShapeBuilder {
-    pub(crate) fn new(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
-        Self {
-            build: Box::new(move |size, scale, _| build(size, scale)),
-            rev: None,
-            last_painted_rev: Cell::new(None),
-            cached: RefCell::new(None),
-        }
-    }
-
-    pub(crate) fn new_rev(
-        rev: Rc<Cell<u64>>,
-        build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
-    ) -> Self {
-        Self {
-            build: Box::new(build),
-            rev: Some(rev),
-            last_painted_rev: Cell::new(None),
-            cached: RefCell::new(None),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_versioned(&self) -> bool {
-        self.rev.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn effective_rev(&self, mode: PassiveShapeMode) -> u64 {
-        let Some(cell) = &self.rev else { return 0 };
-        match mode {
-            PassiveShapeMode::Live | PassiveShapeMode::Peek => cell.get(),
-            PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| cell.get()),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.rev.as_ref().is_some_and(|cell| self.last_painted_rev.get() != Some(cell.get()))
-    }
-
-    #[inline]
-    pub(crate) fn mark_live_painted(&self) {
-        if let Some(cell) = &self.rev {
-            self.last_painted_rev.set(Some(cell.get()));
-        }
-    }
-
-    /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
-    /// to the same `Rc<Cell<u64>>`, so a quiet no-op rebuild does not drop the held revision.
-    #[inline]
-    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
-        if self.last_painted_rev.get().is_none()
-            && let (Some(new_rev), Some(old_rev)) = (&self.rev, &old.rev)
-            && Rc::ptr_eq(new_rev, old_rev)
-        {
-            self.last_painted_rev.set(old.last_painted_rev.get());
-        }
-    }
-
-    /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update
-    /// `last_painted_rev` so off-screen passes (HTML export, drag preview, subtree snapshots)
-    /// never clear the window's pending passive revision; `finish_paint_frame` is the sole writer.
-    pub(crate) fn resolve(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
-        let rev = self.effective_rev(mode);
-        let key = ([size[0].to_bits(), size[1].to_bits(), scale.to_bits()], rev);
-        let (prev, preserve_cached) = {
-            let mut cache = self.cached.borrow_mut();
-            if let Some((k, sh)) = cache.as_ref()
-                && *k == key
-            {
-                return (!sh.is_empty()).then(|| Rc::clone(sh));
-            }
-            // Off-screen Peek must not evict the cached last_painted_rev entry so a subsequent
-            // quiet Hold comparison still hits rev's frozen geometry instead of rebuilding live data.
-            let preserve = mode == PassiveShapeMode::Peek
-                && cache.as_ref().is_some_and(|((_, cached_rev), _)| self.last_painted_rev.get() == Some(*cached_rev));
-            if preserve { (None, true) } else { (cache.take(), false) }
-        };
-        // Borrow is dropped before invoking `self.build` (re-entrancy and unwind safe).
-        // Recycle both the `Rc` box and `Vec<Op>` allocation when uniquely owned.
-        let rc = match prev {
-            Some((_, mut prev_rc)) => match Rc::get_mut(&mut prev_rc) {
-                Some(sh_mut) => {
-                    sh_mut.clear();
-                    let recycled = std::mem::take(sh_mut);
-                    *sh_mut = (self.build)(size, scale, recycled);
-                    prev_rc
-                }
-                None => {
-                    drop(prev_rc);
-                    Rc::new((self.build)(size, scale, Shape::new()))
-                }
-            },
-            None => Rc::new((self.build)(size, scale, Shape::new())),
-        };
-        let out = (!rc.is_empty()).then(|| Rc::clone(&rc));
-        if !preserve_cached {
-            *self.cached.borrow_mut() = Some((key, rc));
-        }
-        out
-    }
-}
+pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder};
 
 /// Rarely set visual extras shared behind `Cold<VisualCold>` so common boxes and text pay 8 bytes.
 #[doc(hidden)]
@@ -177,10 +146,14 @@ pub struct VisualCold {
     /// Points into the dash pattern where it starts (`El::border_dash_phase`).
     pub border_dash_phase: f32,
     pub shadows: Vec<Shadow>,
+    /// Outer shadows leave this element's interior clear even with no fill (`El::shadow_outside`).
+    pub(crate) shadow_outside: bool,
     pub blur_motion: Option<Box<Anim>>,
     /// Soft clip of children to this rect: fade widths left, top, right, bottom. A negative
     /// width ramps linearly (`El::clip_fade_linear`).
     pub clip: Option<[f32; 4]>,
+    /// Axes constrained by `clip` (`Both` for `clip_soft`/`clip_fade`, `X` for `clip_x`/`clip_fade_x*`, `Y` for `clip_y`).
+    pub(crate) clip_axes: ClipAxes,
     /// Rounded clip of this element and its subtree, applied after subtree filters.
     pub clip_radius: Option<f32>,
     /// Per-corner clip radii override (`[tl, tr, br, bl]`, in points).
@@ -188,11 +161,14 @@ pub struct VisualCold {
     /// `El::clip_in_scroll`: clamps this element's rounded clip mask along the scrolling axes of
     /// its nearest scroll viewport ancestor.
     pub(crate) clip_in_scroll: bool,
+    /// `El::clip_fade_while_moving`: applies `clip`'s soft fade ramps only while a descendant in
+    /// this element's subtree animates `prop::OFFSET` or `prop::PRESENCE`.
+    pub(crate) clip_fade_while_moving: bool,
     /// Round holes through this element and its subtree (`El::cutout_circle`,
     /// `El::cutout_circles`): centre x and y from the element's top-left, and the radii clear
     /// within and whole from, in points.
     pub(crate) cutouts: Vec<[f32; 4]>,
-    pub icon: Option<(&'static Icon, Color)>,
+    pub icon: Option<(IconSource, Color)>,
     /// The icon's colour came from `El::color`; without it the icon takes the window's
     /// foreground (`Cx::foreground`) when the view sets one.
     pub(crate) icon_inked: bool,
@@ -278,10 +254,15 @@ pub struct VisualCold {
     pub(crate) origin: Option<[f32; 2]>,
     /// The curve `El::rotate` changes on.
     pub(crate) rotate_motion: Option<Box<Anim>>,
+    /// The curve `El::rotate_y` changes on.
+    pub(crate) rotate_y_motion: Option<Box<Anim>>,
     /// `El::child_exit`: how children removed in a commit leave, in place of their own.
     pub(crate) child_exit: Option<Box<Transition>>,
     /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
     pub(crate) child_exit_motion: Option<Box<Anim>>,
+    /// `El::child_exit_opacity_motion`: explicit exit effects curve override (`opacity` and `blur`)
+    /// for children removed in a commit.
+    pub(crate) child_exit_opacity_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
@@ -315,8 +296,17 @@ pub struct VisualCold {
     pub(crate) hover_brightness: Option<f32>,
     /// `El::press_brightness`: target brightness multiplier while pressed.
     pub(crate) press_brightness: Option<f32>,
+    /// `El::hover_scale`: target scale multiplier while hovered or keyboard-focused.
+    pub(crate) hover_scale: Option<f32>,
+    /// `El::group_scale`: target scale multiplier while the nearest ancestor hover group is lit.
+    pub(crate) group_scale: Option<f32>,
     /// `El::brightness_motion`: curve override for `El::brightness` changes.
     pub(crate) brightness_motion: Option<Box<Anim>>,
+    /// Cold 5×4 sRGB colour-matrix filter for this element and its subtree (`El::color_matrix`,
+    /// `grayscale`, `saturate`, `contrast`, `sepia`, `invert`, `hue_rotate`).
+    pub(crate) color_matrix: Option<Box<crate::color_matrix::ColorMatrix>>,
+    /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
+    pub(crate) blend_mode: crate::blend_mode::BlendMode,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -337,15 +327,28 @@ pub struct VisualCold {
     pub blur: f32,
     /// `El::rotate`, in radians clockwise.
     pub(crate) rotate: f32,
+    /// `El::rotate_y`, in radians right-handed about the vertical axis through `origin`.
+    pub(crate) rotate_y: f32,
+    /// `El::perspective` distance in logical points (`0.0` means default `1000.0` pt).
+    pub(crate) perspective: f32,
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
     /// edge right; `0.0` is upright.
     pub(crate) slant: f32,
+    /// Cold 2D affine subtree transform (`El::scale_xy`, `El::skew_xy`, `El::transform_matrix`).
+    pub(crate) affine: Option<Box<SubtreeTransform>>,
+    /// Cold linear-gradient alpha mask over the subtree (`El::mask_linear`, `mask_fade_x`, `mask_fade_y`).
+    pub(crate) mask: Option<Box<LinearMask>>,
+    /// Cold shutter motion-blur configuration (`El::motion_blur`, `live_motion_blur`).
+    pub(crate) motion_blur: Option<Box<crate::el::motion::MotionBlur>>,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
     pub(crate) mirror_rtl: bool,
     /// `El::paint_order`: where it paints among its siblings; 0 is tree order.
     pub(crate) paint_order: i16,
+    /// Per-element tri-state overrides for screen-unit scaling (`El::scale_mode`,
+    /// `El::live_scale_screen`, `El::non_scaling_strokes`, `El::screen_text`).
+    pub(crate) screen_units: crate::el::ScreenUnitOverride,
 }
 
 impl Empty for VisualCold {
@@ -358,11 +361,14 @@ impl Empty for VisualCold {
         border_dash: None,
         border_dash_phase: 0.0,
         shadows: Vec::new(),
+        shadow_outside: false,
         blur_motion: None,
         clip: None,
+        clip_axes: ClipAxes::Both,
         clip_radius: None,
         clip_corners: None,
         clip_in_scroll: false,
+        clip_fade_while_moving: false,
         cutouts: Vec::new(),
         icon: None,
         icon_inked: false,
@@ -405,8 +411,10 @@ impl Empty for VisualCold {
         scale_motion: None,
         origin: None,
         rotate_motion: None,
+        rotate_y_motion: None,
         child_exit: None,
         child_exit_motion: None,
+        child_exit_opacity_motion: None,
         enter_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
@@ -423,7 +431,11 @@ impl Empty for VisualCold {
         brightness: 1.0,
         hover_brightness: None,
         press_brightness: None,
+        hover_scale: None,
+        group_scale: None,
         brightness_motion: None,
+        color_matrix: None,
+        blend_mode: crate::blend_mode::BlendMode::Normal,
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
@@ -433,10 +445,16 @@ impl Empty for VisualCold {
         layer_opacity: 1.0,
         blur: 0.0,
         rotate: 0.0,
+        rotate_y: 0.0,
+        perspective: 0.0,
         slant: 0.0,
+        affine: None,
+        mask: None,
+        motion_blur: None,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,
+        screen_units: crate::el::ScreenUnitOverride::INHERIT,
     };
 }
 
@@ -555,6 +573,40 @@ impl Visual {
         }
     }
 
+    /// Composite [`BlendMode`](crate::BlendMode) configured via [`El::blend_mode`](crate::El::blend_mode).
+    #[inline]
+    pub(crate) fn blend_mode(&self) -> crate::blend_mode::BlendMode {
+        self.cold.get().map_or(crate::blend_mode::BlendMode::Normal, |c| c.blend_mode)
+    }
+
+    /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
+    /// `inherited`), returning `None` when the result is identity.
+    #[inline]
+    pub(crate) fn resolve_color_matrix(
+        &self,
+        inherited: Option<crate::color_matrix::ColorMatrix>,
+    ) -> Option<crate::color_matrix::ColorMatrix> {
+        let own = self.cold.get().and_then(|c| c.color_matrix.as_deref().copied());
+        match (own, inherited) {
+            (None, None) => None,
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (Some(child), Some(parent)) => {
+                let combined = child.then(parent);
+                (!combined.is_identity()).then_some(combined)
+            }
+        }
+    }
+
+    /// Resolves inherited [`ScreenScale`](crate::el::ScreenScale) flags against this element's
+    /// optional per-element overrides without allocating `VisualCold`.
+    #[inline]
+    pub(crate) fn resolve_screen_units(&self, inherited: crate::el::ScreenScale) -> crate::el::ScreenScale {
+        match self.cold.get() {
+            Some(c) => c.screen_units.resolve(inherited),
+            None => inherited,
+        }
+    }
+
     #[inline]
     pub(crate) fn has_shape(&self) -> bool {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())
@@ -639,6 +691,52 @@ impl Visual {
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
             || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
+    }
+
+    /// Whether hover or an ancestor hover group scales this element (`El::hover_scale` or
+    /// `El::group_scale`).
+    #[inline]
+    pub(crate) fn tracks_hover_scale(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.hover_scale.is_some() || c.group_scale.is_some())
+    }
+
+    /// Positive uniform scale factor from `El::scale_xy(k, k)` (when no skew/matrix is set),
+    /// or `1.0` otherwise.
+    #[inline]
+    pub(crate) fn uniform_scale_xy(&self) -> f32 {
+        self.cold.get()
+            .and_then(|c| c.affine.as_deref())
+            .and_then(SubtreeTransform::uniform_positive_scale)
+            .unwrap_or(1.0)
+    }
+
+    /// True when any non-identity `El::scale_xy`, `El::skew_xy`, or `El::transform_matrix` is set.
+    #[inline]
+    pub(crate) fn has_affine(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.affine.is_some())
+    }
+
+    /// Cold affine transform when it requires an isolated affine layer (non-uniform/signed/zero
+    /// `scale_xy`, non-zero `skew_xy`, or non-identity `transform_matrix`).
+    #[inline]
+    pub(crate) fn layer_affine(&self) -> Option<&SubtreeTransform> {
+        self.cold.get().and_then(|c| c.affine.as_deref()).filter(|a| a.needs_layer())
+    }
+
+    /// True when this element requires an isolated affine layer (excluding crisp uniform `scale_xy`).
+    #[inline]
+    pub(crate) fn has_layer_affine(&self) -> bool {
+        self.layer_affine().is_some()
+    }
+
+    /// Effective perspective distance in logical points for `El::rotate_y` / `El::live_rotate_y`
+    /// (defaulting to `1000.0` pt when unset, non-positive, or non-finite).
+    #[inline]
+    pub(crate) fn perspective_pt(&self) -> f32 {
+        self.cold.get()
+            .map(|c| c.perspective)
+            .filter(|&d| d.is_finite() && d > 0.0)
+            .unwrap_or(DEFAULT_PERSPECTIVE_PT)
     }
 
     /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,

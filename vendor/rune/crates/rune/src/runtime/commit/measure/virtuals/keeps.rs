@@ -119,14 +119,18 @@ pub(super) struct OuterKeepMeta<'a> {
 /// leaves every `VirtualList` untouched before `window_tree` expands and re-windows it.
 pub(super) struct NestedSnapshot {
     path: String,
-    raw_offset: f32,
+    raw_offset: f64,
     held: bool,
     range: std::ops::Range<usize>,
     before: f32,
     after: f32,
+    before_f64: f64,
+    after_f64: f64,
+    layout_origin: f64,
+    tail_omitted: f64,
     pinned_header: Option<usize>,
-    anchor: Option<(String, f32)>,
-    anchor_offset: Option<f32>,
+    anchor: Option<(String, f64)>,
+    anchor_offset: Option<f64>,
 }
 
 impl NestedSnapshot {
@@ -134,6 +138,10 @@ impl NestedSnapshot {
         v.range = self.range;
         v.before = self.before;
         v.after = self.after;
+        v.before_f64 = self.before_f64;
+        v.after_f64 = self.after_f64;
+        v.layout_origin = self.layout_origin;
+        v.tail_omitted = self.tail_omitted;
         v.pinned_header = self.pinned_header;
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
@@ -270,6 +278,10 @@ pub(super) fn verify_nested_lists(
             range: v.range.clone(),
             before: v.before,
             after: v.after,
+            before_f64: v.before_f64,
+            after_f64: v.after_f64,
+            layout_origin: v.layout_origin,
+            tail_omitted: v.tail_omitted,
             pinned_header: v.pinned_header,
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
@@ -299,14 +311,14 @@ fn precheck_nested(
     outer: &OuterKeepMeta<'_>,
     env: crate::el::virtual_list::VirtualParkEnv,
     tx: &super::Tx,
-) -> Option<(f32, bool)> {
+) -> Option<(f64, bool)> {
     if m.windowed.contains_key(inner_path) {
         return None;
     }
     let outer_idx = m.committed_node(outer.path)?;
     let outer_node = m.nodes.get(outer_idx)?;
     if outer_node.is_moved_stub()
-        || !outer_node.virtual_list
+        || !outer_node.virtual_list()
         || outer_node.path != outer.path
         || m.layout.mounted_node_index(outer_node.id.0) != Some(outer_idx)
     {
@@ -318,7 +330,7 @@ fn precheck_nested(
     }
     let inner_node = m.nodes.get(inner_idx)?;
     if inner_node.is_moved_stub()
-        || !inner_node.virtual_list
+        || !inner_node.virtual_list()
         || inner_node.path != inner_path
         || m.layout.mounted_node_index(inner_node.id.0) != Some(inner_idx)
     {
@@ -415,9 +427,9 @@ fn precheck_nested(
         && scroll_spec.stick_bottom
         && (tx.commit.pins_bottom() || (!kept_req && old_scroll.map_or(true, |s| s.pinned())));
     let raw_offset = if v.horizontal {
-        old_scroll.map_or(0.0, |s| s.x.offset as f32)
+        old_scroll.map_or(0.0, |s| s.x.offset)
     } else {
-        old_scroll.map_or(0.0, |s| s.offset as f32)
+        old_scroll.map_or(0.0, |s| s.offset)
     };
     if !raw_offset.is_finite() {
         return None;
@@ -448,10 +460,10 @@ fn ancestor_chain_valid(
         if steps > m.nodes.len() {
             return None;
         }
-        let p = m.nodes[child].parent?;
+        let p = m.nodes[child].parent()?;
         let pn = m.nodes.get(p)?;
         if pn.is_moved_stub()
-            || pn.virtual_items
+            || pn.virtual_items()
             || m.layout.mounted_node_index(pn.id.0) != Some(p)
         {
             return None;
@@ -461,9 +473,9 @@ fn ancestor_chain_valid(
         if first_scroll.is_none() && pn.scroll.is_some() {
             first_scroll = Some(p);
         }
-        if pn.virtual_list {
+        if pn.virtual_list() {
             let row_key = m.nodes[child].key.as_deref()?;
-            let pv = m.virtuals.get(&pn.path)?;
+            let pv = m.virtuals.get(pn.path.as_str())?;
             if !pv.shown.contains(row_key)
                 || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
                 || !pv.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|r| r.is_tracked())

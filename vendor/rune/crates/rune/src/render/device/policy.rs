@@ -1,5 +1,6 @@
-//! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`, `set_gpu_memory_policy`,
-//! `set_gpu_limits`, `set_gpu_power_preference`).
+//! Startup GPU prewarm and process-wide policy setters (`prewarm_gpu`,
+//! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
+//! `set_gpu_power_preference`).
 
 use super::super::prewarm;
 
@@ -70,7 +71,7 @@ pub(crate) fn choose_gpu_backend(backend: crate::GpuBackend) {
 ///
 /// ```no_run
 /// rune::set_gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
-///     block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+///     block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
 /// });
 /// ```
 pub fn set_gpu_memory_policy(policy: crate::GpuMemoryPolicy) {
@@ -190,8 +191,121 @@ pub(crate) fn shutdown_prewarm() -> super::super::warm_machine::ShutdownOutcome 
     prewarm::shutdown(super::super::warm_machine::SHUTDOWN_TIMEOUT)
 }
 
+/// Opts in (or back out) of forwarding wgpu's experimental features (`EXPERIMENTAL_*` flags in
+/// [`wgpu::Features::all_experimental_mask`], such as `EXPERIMENTAL_RAY_QUERY` and
+/// `EXPERIMENTAL_MESH_SHADER`) when creating GPU devices from now on, process-wide.
+///
+/// Defaults to [`wgpu::ExperimentalFeatures::disabled`]: without opting in, experimental bits
+/// returned from [`crate::Compositor::features`] (or passed to [`crate::render::Gpu::try_with_features`])
+/// are stripped from `required_features` so device creation still succeeds without them.
+/// Enabling requires passing a token created via `unsafe { wgpu::ExperimentalFeatures::enabled() }`,
+/// acknowledging wgpu's experimental feature safety contract (potential UB-containing bugs in
+/// experimental APIs). Even when enabled, an experimental feature is only requested when both the
+/// compositor asks for it and the adapter advertises it; pair with [`set_gpu_limits`] to raise
+/// feature-gated limits (such as `max_blas_primitive_count`).
+///
+/// Call before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`], or
+/// [`crate::App::run`] (or use [`crate::App::gpu_experimental_features`]). Changing the enabled
+/// state restarts (macOS) or discards (Windows/Linux) any prewarmed or parked GPU; live devices
+/// keep their existing features, while devices recreated after loss follow the active token.
+///
+/// # Example
+///
+/// ```no_run
+/// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
+/// rune::set_gpu_experimental_features(unsafe { rune::wgpu::ExperimentalFeatures::enabled() });
+/// ```
+pub fn set_gpu_experimental_features(features: wgpu::ExperimentalFeatures) {
+    apply_gpu_experimental_features(
+        features,
+        crate::gpu::experimental::choose,
+        invalidate_prewarm_for_policy,
+    );
+}
+
+/// Updates the experimental feature token before invalidating any prewarmed or parked GPU so a
+/// restarted thread always reads the new setting.
+pub(in crate::render) fn apply_gpu_experimental_features(
+    features: wgpu::ExperimentalFeatures,
+    choose: impl FnOnce(wgpu::ExperimentalFeatures) -> bool,
+    invalidate: impl FnOnce(),
+) {
+    if choose(features) {
+        invalidate();
+    }
+}
+
 /// Re-opens a cleanly drained warm-up slot when a new event loop starts in the same process.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reopen_prewarm() {
     prewarm::reopen();
 }
+
+impl super::Gpu {
+    /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
+    /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn whole_frames_reason(&self) -> Option<&'static str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.whole_frames_reason
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Whether this adapter forces whole-frame rendering and presentation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn forces_whole_frames(&self) -> bool {
+        self.whole_frames_reason().is_some()
+    }
+
+    /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
+    /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
+        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
+            std::sync::Mutex::new(Vec::new());
+        let backends = Self::default_backends();
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::gpu::health::cached_instance(
+            &mut made,
+            backends,
+            false,
+            crate::gpu::health::instance_is_current,
+            || {
+                let mut desc = Self::instance_descriptor(backends, false);
+                desc.backend_options.dx12.presentation_system =
+                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                (wgpu::Instance::new(desc), false)
+            },
+        )
+    }
+
+    /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
+    #[cfg(target_os = "windows")]
+    #[allow(unsafe_code)]
+    pub(crate) fn shares_dx12_instance(&self, other: &wgpu::Instance) -> bool {
+        use windows::core::Interface;
+        // SAFETY: borrows wgpu's DX12 HAL instance only to read its `IDXGIFactory4` pointer.
+        let a = unsafe { self.instance.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
+            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
+            unsafe { hal.raw_factory4() }.as_raw()
+        });
+        // SAFETY: borrows `other`'s DX12 HAL instance only to read its `IDXGIFactory4` pointer.
+        let b = unsafe { other.as_hal::<wgpu::hal::api::Dx12>() }.map(|hal| {
+            // SAFETY: `hal` is a live DX12 instance borrowed for the duration of this closure.
+            unsafe { hal.raw_factory4() }.as_raw()
+        });
+        matches!((a, b), (Some(pa), Some(pb)) if pa == pb)
+    }
+}
+
+#[cfg(test)]
+#[path = "experimental_tests.rs"]
+mod experimental_tests;

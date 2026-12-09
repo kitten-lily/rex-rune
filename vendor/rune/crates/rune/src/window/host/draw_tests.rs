@@ -17,7 +17,7 @@ use crate::runtime::{Env, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::window::surface::{Backoff, Missed, Presented};
-use crate::{Cx, El, FrameOutcome, Tx, el};
+use crate::{Cx, El, FrameOutcome, FrameSkip, Tx, el};
 
 #[derive(Default)]
 struct State {
@@ -72,7 +72,7 @@ struct MockWindowFrame {
 }
 
 impl MockWindowFrame {
-    fn new(now: Instant, outcomes: Rc<RefCell<Vec<FrameOutcome>>>) -> Self {
+    fn new(now: Instant, outcomes: Rc<RefCell<Vec<(FrameOutcome, Option<FrameSkip>)>>>) -> Self {
         let mut rt = Runtime::new(State::default(), view, (40.0, 20.0), Env::default());
         rt.poll = Some(poll);
         rt.wall_start = Some(now);
@@ -91,16 +91,16 @@ impl MockWindowFrame {
             on_frame_drawn: None,
             on_close_request: None,
             on_quit_request: None,
-            on_close: None,
-            on_rest: None,
+            on_open_failed: None, on_close: None,
+            on_rest: None, on_active_trim: None,
             on_quit: None,
             on_quit_cleanup: None,
             keep_visible_during_quit_cleanup: false,
             on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
             on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
             turn_scope: None, turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
@@ -108,7 +108,7 @@ impl MockWindowFrame {
             dev_state: None,
         };
         let reports = FrameReports::new(
-            Some(Box::new(move |f| outcomes.borrow_mut().push(f.outcome()))),
+            Some(Box::new(move |f| outcomes.borrow_mut().push((f.outcome(), f.skipped())))),
             Some("main"),
         );
         let clipboard_memory = crate::clipboard::memory();
@@ -172,6 +172,8 @@ impl FrameHost for MockWindowFrame {
             ReacquireReason::NativeMaterials => true,
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
+            #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
+            ReacquireReason::SurfaceUsage => true,
         }
     }
 
@@ -225,7 +227,7 @@ fn post_step_reblend_failure_runs_missed_frame_cleanup_without_double_stepping()
         Some("copied-before-reblend-miss"),
         "clipboard request from the stepped frame must reach the clipboard"
     );
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped], "failed reblend reports a skipped frame");
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))], "failed reblend reports a skipped frame");
 }
 
 #[test]
@@ -248,7 +250,7 @@ fn pre_step_reblend_failure_runs_covered_wake_once_and_schedules_backoff() {
         Some("copied-before-reblend-miss"),
         "clipboard request from covered_wake must reach the clipboard"
     );
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped]);
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
 }
 
 #[test]
@@ -316,16 +318,16 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
@@ -440,7 +442,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
     assert!(host.presented.is_none(), "a lost present clears cached presentation");
     assert!(idle, "a lost present stops immediate redraws until backoff lapses");
     assert_eq!(host.backoff.deadline(), Some(now + SURFACE_BACKOFF), "first loss backs off by SURFACE_BACKOFF");
-    assert_eq!(*outcomes.borrow(), [FrameOutcome::Skipped]);
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
     drop(lost_gpu);
 
     // 2. Consecutive lost presents walk Hardware (2 retries -> switch to Software on 3rd) ->
@@ -690,16 +692,16 @@ fn window_app_forwards_release_compositor_gpu() {
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
@@ -798,16 +800,16 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
-        on_close: None,
-        on_rest: None,
+        on_open_failed: None, on_close: None,
+        on_rest: None, on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,
         keep_visible_during_quit_cleanup: false,
         on_reopen: None,
-            on_power: None,
+            on_power: None, on_clipboard_change: None,
         on_open_args: None,
-        on_spotlight_open: None,
-        on_geometry: None, on_placement: None,
+        on_spotlight_open: None, on_services: Default::default(),
+        on_window_event: None, on_geometry: None, on_placement: None, on_edr: None,
         turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
@@ -974,6 +976,7 @@ fn window_frame_acquire_skips_minimized_syncs_stale_size_and_resumes_cleanly_on_
     assert_eq!(host_step::run(&mut host), Outcome::Missed);
     assert!(!host.inner.surface_ok);
     assert_eq!((host.configure_calls, host.acquire_calls), (2, 2));
+    assert_eq!(*outcomes.borrow(), [(FrameOutcome::Skipped, Some(FrameSkip::Covered)), (FrameOutcome::Skipped, Some(FrameSkip::Surface))]);
 }
 
 #[test]

@@ -159,7 +159,7 @@ fn session_button(s: &Workspace) -> El {
                 s.shortcut_help("Switch session", "session.switch")
             ))
             .on_layout(|s: &mut Workspace, r| s.title_session = r)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.picker(true);
                 tx.blur();
             })

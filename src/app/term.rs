@@ -34,6 +34,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+mod image_cache_tests;
 pub mod preview;
 #[cfg(test)]
 mod selection_tests;
@@ -71,13 +73,15 @@ pub struct Term {
     pub mouse: Option<MouseGesture>,
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
-    images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
+    images: HashMap<(i32, u32), CachedImage>,
+    /// Marks the images one `cache_images` pass kept, so the rest are evicted in one sweep.
+    image_stamp: u64,
     /// The current frame's images with their textures, in frame order.
-    shown_images: Vec<(TermImage, rune::Image)>,
-    /// The last frame's images whose textures were all ready. Textures upload off the UI
-    /// thread, so a program that replaces its image every frame (a browser drawing through
-    /// Kitty graphics) would otherwise flash an empty pane until each new one is ready.
-    held_images: Vec<(TermImage, rune::Image)>,
+    shown_images: Vec<ShownImage>,
+    /// The last frame's images whose textures were all ready. Large textures upload off the
+    /// UI thread, so a program that replaces its image every frame (a browser drawing
+    /// through Kitty graphics) would otherwise flash an empty pane until each new one is ready.
+    held_images: Vec<ShownImage>,
     /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
     pub link: Option<(usize, Link)>,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
@@ -297,6 +301,7 @@ impl Term {
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
+            image_stamp: 0,
             shown_images: Vec::new(),
             held_images: Vec::new(),
             link: None,
@@ -479,47 +484,111 @@ impl Term {
             return;
         };
         if frame.images.is_empty() {
+            self.images.clear();
             self.held_images.clear();
-        } else if !previous.is_empty() && previous.iter().all(|(_, texture)| texture.is_ready()) {
+            return;
+        }
+        if !previous.is_empty() && previous.iter().all(ShownImage::is_ready) {
             self.held_images = previous;
         }
+        self.image_stamp = self.image_stamp.wrapping_add(1);
+        let stamp = self.image_stamp;
         // Keeping the pixel Arc beside the texture prevents pointer reuse from making
         // a fresh snapshot look like the previous image with the same protocol id.
         for image in &frame.images {
             let pixels = &image.pixels;
-            self.images
-                .entry(Arc::as_ptr(pixels) as usize)
-                .or_insert_with(|| {
-                    (
-                        Arc::clone(pixels),
-                        cache.rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba)),
-                    )
-                });
+            if let Some(cached) = self.images.get_mut(&(pixels.screen, pixels.id)) {
+                if !Arc::ptr_eq(&cached.pixels, pixels) {
+                    let shared = shares_pixels(pixels);
+                    if cached.shared && shared {
+                        // A new frame of the same shared tile reuses its handle, atlas slot
+                        // and node identity; Rune uploads from the shared buffer.
+                        cached.texture.set_shared(
+                            pixels.width,
+                            pixels.height,
+                            Arc::clone(&pixels.rgba),
+                        );
+                    } else {
+                        // Large images borrow a content-addressed handle from Rune's
+                        // ImageCache: never overwrite it with set_shared or reuse it
+                        // across the shared/cached boundary.
+                        (cached.texture, cached.upload) = image_texture(cache, pixels);
+                        cached.shared = shared;
+                    }
+                    cached.pixels = Arc::clone(pixels);
+                }
+                cached.stamp = stamp;
+            }
         }
-        self.images.retain(|key, _| {
-            frame
-                .images
-                .iter()
-                .any(|image| Arc::as_ptr(&image.pixels) as usize == *key)
-        });
+        // Evicted shared tiles hand their slots to new shared tiles of the same size,
+        // so a scrolling tile stream does not fragment the atlas. Cached handles stay
+        // out of the pool because Rune's ImageCache owns and hashes them.
+        let mut recycled: HashMap<(u32, u32), Vec<rune::Pixels>> = HashMap::new();
+        let stale: Vec<(i32, u32)> = self
+            .images
+            .iter()
+            .filter(|(_, cached)| cached.stamp != stamp)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            if let Some(cached) = self.images.remove(&key)
+                && cached.shared
+            {
+                recycled
+                    .entry((cached.pixels.width, cached.pixels.height))
+                    .or_default()
+                    .push(cached.texture);
+            }
+        }
+        for image in &frame.images {
+            let pixels = &image.pixels;
+            if self.images.contains_key(&(pixels.screen, pixels.id)) {
+                continue;
+            }
+            let shared = shares_pixels(pixels);
+            let (texture, upload) = if shared {
+                match recycled
+                    .get_mut(&(pixels.width, pixels.height))
+                    .and_then(Vec::pop)
+                {
+                    Some(texture) => {
+                        texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+                        (texture, None)
+                    }
+                    None => image_texture(cache, pixels),
+                }
+            } else {
+                image_texture(cache, pixels)
+            };
+            self.images.insert(
+                (pixels.screen, pixels.id),
+                CachedImage {
+                    pixels: Arc::clone(pixels),
+                    texture,
+                    upload,
+                    shared,
+                    stamp,
+                },
+            );
+        }
         self.shown_images = frame
             .images
             .iter()
             .filter_map(|image| {
-                let (_, texture) = self.images.get(&(Arc::as_ptr(&image.pixels) as usize))?;
-                Some((image.clone(), texture.clone()))
+                let cached = self.images.get(&(image.pixels.screen, image.pixels.id))?;
+                Some(ShownImage {
+                    image: image.clone(),
+                    texture: cached.texture.clone(),
+                    upload: cached.upload.clone(),
+                })
             })
             .collect();
     }
 
     /// The images to draw: this frame's once all their textures are ready, and until then the
     /// last frame's that were, so replacing an image never shows the pane without one.
-    fn drawn_images(&self) -> &[(TermImage, rune::Image)] {
-        if self
-            .shown_images
-            .iter()
-            .all(|(_, texture)| texture.is_ready())
-        {
+    fn drawn_images(&self) -> &[ShownImage] {
+        if self.shown_images.iter().all(ShownImage::is_ready) {
             &self.shown_images
         } else {
             &self.held_images
@@ -1096,21 +1165,6 @@ pub enum CursorLook {
     Hollow,
 }
 
-fn hash_cell(cell: &Cell, h: &mut DefaultHasher) {
-    cell.text.hash(h);
-    (cell.fg, cell.bg, cell.underline_color, cell.spacer_tail).hash(h);
-    let s = &cell.style;
-    (
-        s.bold,
-        s.italic,
-        s.faint,
-        s.strikethrough,
-        s.underline,
-        s.overline,
-    )
-        .hash(h);
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct RunStyle {
     fg: u32,
@@ -1647,9 +1701,62 @@ fn decoration_shape(style: &RunStyle, width: f32, height: f32, px: f32) -> Shape
     shape
 }
 
+/// One Kitty image's pixels and the GPU handle they made. When `shared` is true
+/// (at most `SHARED_IMAGE_MAX` pixels a side), the handle is owned by this pane
+/// and updated in place so its atlas slot and Rune node identity survive new
+/// frames. Larger images borrow a content-addressed handle from Rune's
+/// `ImageCache`, which must never be mutated with `set_shared` or recycled.
+struct CachedImage {
+    pixels: Arc<ImagePixels>,
+    texture: rune::Pixels,
+    /// The cache's upload behind a large image's handle, which draws nothing until it is
+    /// ready; none for a shared handle, which is ready at once.
+    upload: Option<rune::Image>,
+    shared: bool,
+    stamp: u64,
+}
+
+/// One placement of a frame's image, with the handle that draws it.
+struct ShownImage {
+    image: TermImage,
+    texture: rune::Pixels,
+    upload: Option<rune::Image>,
+}
+
+impl ShownImage {
+    fn is_ready(&self) -> bool {
+        self.upload.as_ref().is_none_or(rune::Image::is_ready)
+    }
+}
+
+/// Kitty tiles are small enough for Rune's zero-copy shared path, which uploads
+/// straight-alpha pixels without hashing or a mip chain. A larger image takes the
+/// cache's off-thread premultiplied mips instead.
+const SHARED_IMAGE_MAX: u32 = 2048;
+
+/// Whether this image takes Rune's zero-copy shared path rather than the cache's mips.
+fn shares_pixels(pixels: &ImagePixels) -> bool {
+    pixels.width.max(pixels.height) <= SHARED_IMAGE_MAX
+}
+
+fn image_texture(
+    cache: &rune::ImageCache,
+    pixels: &ImagePixels,
+) -> (rune::Pixels, Option<rune::Image>) {
+    if shares_pixels(pixels) {
+        (
+            rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba)),
+            None,
+        )
+    } else {
+        let upload = cache.rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+        (upload.pixels().clone(), Some(upload))
+    }
+}
+
 fn image_el(
     image: &TermImage,
-    texture: &rune::Image,
+    texture: &rune::Pixels,
     frame: &Frame,
     m: &Metrics,
     start: usize,
@@ -1677,7 +1784,7 @@ fn image_el(
                 image.pixels.width as f32 * sx,
                 image.pixels.height as f32 * sy,
             )
-            .pixels(texture.pixels()),
+            .pixels(texture),
     )
 }
 
@@ -1821,9 +1928,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
                     .unwrap_or_default(),
             };
             let mut h = DefaultHasher::new();
-            for cell in cells {
-                hash_cell(cell, &mut h);
-            }
+            frame.row_hashes[y].hash(&mut h);
             (
                 &marks,
                 frame.bg,
@@ -1849,16 +1954,27 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         }
         grid
     };
+    // Stable node keys: the same image keeps its Rune node across scrolls, so a moving
+    // tile reuses one node instead of invalidating every tile's identity.
+    let mut occurrences: HashMap<u32, usize> = HashMap::new();
+    let placements: Vec<(String, &ShownImage)> = term
+        .drawn_images()
+        .iter()
+        .map(|shown| {
+            let id = shown.image.pixels.id;
+            let count = occurrences.entry(id).or_insert(0);
+            let node = format!("{key}/img:{id}:{count}");
+            *count += 1;
+            (node, shown)
+        })
+        .collect();
     let images = |mut grid: El, layer: i32| {
-        for (index, (image, texture)) in term
-            .drawn_images()
+        for (node, shown) in placements
             .iter()
-            .enumerate()
-            .filter(|(_, (image, _))| image.placement.layer == layer)
+            .filter(|(_, shown)| shown.image.placement.layer == layer)
         {
-            grid = grid.child(
-                image_el(image, texture, frame, m, start).key(format!("{key}/image:{index}")),
-            );
+            grid = grid
+                .child(image_el(&shown.image, &shown.texture, frame, m, start).key(node.clone()));
         }
         grid
     };
@@ -1868,13 +1984,22 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         .clip_rounded(0.)
         .instant_changes()
         .motion(STILL);
-    if frame.images.is_empty() {
+    if placements.is_empty() {
         grid = rows(grid, RowPass::All);
     } else {
+        // Only a layer-between-images split needs two row passes; otherwise one pass
+        // draws every row behind no image.
+        let split = placements
+            .iter()
+            .any(|(_, shown)| shown.image.placement.layer == 1);
         grid = images(grid, 0);
-        grid = rows(grid, RowPass::Background);
-        grid = images(grid, 1);
-        grid = rows(grid, RowPass::Text);
+        if split {
+            grid = rows(grid, RowPass::Background);
+            grid = images(grid, 1);
+            grid = rows(grid, RowPass::Text);
+        } else {
+            grid = rows(grid, RowPass::All);
+        }
         grid = images(grid, 2);
     }
     if let Some((_, link)) = &term.link {
@@ -2395,7 +2520,7 @@ mod tests {
         let frame = renderer.frame(&terminal).unwrap();
         let mut rt = Runtime::with_text(
             RowState {
-                cells: frame.cells[0].clone(),
+                cells: frame.cells[0].to_vec(),
             },
             view,
             (500., 50.),
@@ -2528,7 +2653,7 @@ mod tests {
                 .as_bytes(),
             );
             let frame = renderer.frame(&terminal).unwrap();
-            rt.update(|s, _| s.cells = frame.cells[0].clone());
+            rt.update(|s, _| s.cells = frame.cells[0].to_vec());
             rt.frame(1. / 60.);
             for e in rt.elements().into_iter().filter(|e| e.text.is_some()) {
                 assert!(
@@ -2702,7 +2827,7 @@ mod tests {
             .unwrap();
         let mut rt = Runtime::with_text(
             RowState {
-                cells: frame.cells[0].clone(),
+                cells: frame.cells[0].to_vec(),
             },
             scaled_view,
             (600., 100.),

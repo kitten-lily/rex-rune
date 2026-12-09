@@ -376,11 +376,16 @@ impl Workspace {
             Ok(Remote::Never(_)) => unreachable!("remote_gate refused this action"),
             Ok(Remote::Activity) => unreachable!("Activity entries are handled above"),
         };
-        // Rune supplies Tx focus for input handlers, but not AppHandle::update.
-        // Remote requests arrive through the latter, so inspect mounted search editors too.
-        let field_focused = tx
-            .focused()
-            .is_some_and(|key| key != super::input::TERMINAL_FOCUS)
+        // A dismissed prompt asks Rune to blur, which lands after this update. Focus it
+        // leaves in the prompt modal is no longer a field the person can type into, so a
+        // view action the answered script sends in the same turn may still run.
+        let dismissed_prompt_focus = !self.is_prompt_open() && tx.focus_within("prompt-modal");
+        // Remote requests arrive through AppHandle::update, so also inspect mounted
+        // search editors whose own model marks them focused.
+        let field_focused = (!dismissed_prompt_focus
+            && tx
+                .focused()
+                .is_some_and(|key| key != super::input::TERMINAL_FOCUS))
             || self.model().window().is_some_and(|window| {
                 rex_rune::layout::placements(window, None)
                     .0

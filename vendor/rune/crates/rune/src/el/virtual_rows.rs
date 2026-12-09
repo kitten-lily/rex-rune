@@ -11,6 +11,7 @@ use crate::el::ElFlags;
 use crate::states::downcast;
 
 mod erased;
+mod estimates;
 
 impl El {
     /// Window keyed rows of a growth stack inside a vertical scroll viewport.
@@ -296,6 +297,8 @@ impl El {
     ///   and scroll anchoring compensates accurately.
     /// - For [`El::virtual_grid`], each wrapped grid row takes the maximum known height among the
     ///   items in that row.
+    /// - For heuristic cold-open estimates that must never invalidate measured heights, use
+    ///   [`El::virtual_row_estimates`] instead.
     ///
     /// ```
     /// # use rune::{El, GrowthSpec, ScrollSpec, col, el};
@@ -630,6 +633,7 @@ pub(crate) struct RowSource {
     pub(crate) key: Box<KeyFn>,
     pub(crate) build: Box<BuildFn>,
     pub(crate) deps: Option<crate::memo::deferred::Deferred>,
+    pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
 }
 
@@ -659,7 +663,13 @@ impl RowSource {
     }
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
-        self.record_row(index, || (self.build)(state, index))
+        crate::runtime::with_provided(self.provided.as_ref(), || {
+            self.record_row(index, || (self.build)(state, index))
+        })
+    }
+
+    pub(crate) fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
+        crate::runtime::with_provided(self.provided.as_ref(), || (self.build)(state, index))
     }
 
     pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -694,6 +704,7 @@ impl RowSource {
             key,
             build,
             deps: crate::memo::deferred::Deferred::capture(),
+            provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
         }
     }
@@ -732,9 +743,7 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
 /// `v.before` padding and flex gaps remain unchanged.
 pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    if sticky.edge.is_none() {
-        sticky.edge = Some(crate::el::StickyEdge::Top);
-    }
+    sticky.ensure_top();
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)

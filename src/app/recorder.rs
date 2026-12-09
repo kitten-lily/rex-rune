@@ -681,7 +681,7 @@ fn slot(key: String, label: String, help: &str) -> El {
 /// Return presses a focused control as Space does: Settings has no default button.
 fn pressable(e: El, action: impl Fn(&mut Workspace, &mut Tx) + Clone + 'static) -> El {
     let on_return = action.clone();
-    e.on_press_tx(action)
+    e.on_press(action)
         .on_key(move |s: &mut Workspace, event: &KeyEvent, tx: &mut Tx| {
             (event.key == Key::Enter)
                 .then(|| on_return(s, tx))
@@ -762,7 +762,7 @@ fn icon_button(
         .press(tint(0.12))
         .focusable(false)
         .preserve_focus_on_press(true)
-        .on_press_tx(action)
+        .on_press(action)
         .child(glyph(icon, 15., rgb(tone)))
 }
 

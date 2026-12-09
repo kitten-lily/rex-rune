@@ -229,6 +229,17 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] {
+        self.display_features.as_deref().unwrap_or_else(|| crate::runtime::cx::display_features::default_display_features())
+    }
+
+    pub(super) fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) -> bool {
+        if !crate::runtime::cx::display_features::update_slot(&mut self.display_features, features) { return false; }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars {
         self.scroll_bars.state
     }
@@ -424,6 +435,13 @@ impl RuntimeCore {
         if self.host.set_window_backdrop(backdrop) { self.commit.dirty = true; }
     }
 
+    /// Whether `backdrop` is currently reported supported by [`Cx::window_backdrop_supported`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
+        backdrop.is_supported_in(self.host.window_backdrop_supported)
+    }
+
     /// Sets whether `backdrop` is reported supported by [`Cx::window_backdrop_supported`] for
     /// headless tests or hosts; a change re-runs the view and its memos. `WindowBackdrop::None` is
     /// always supported and ignores changes.
@@ -452,7 +470,10 @@ impl RuntimeCore {
     /// the GPU drops (`Backing::Gpu`), so a window that falls back to the CPU gets them again.
     #[inline]
     pub fn set_renderer_kind(&mut self, kind: crate::RendererKind) {
-        if self.host.set_renderer_kind(kind) { self.commit.dirty = true; }
+        if self.host.set_renderer_kind(kind) {
+            self.commit.dirty = true;
+            self.text.atlas.resident_caches.clear();
+        }
         self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
     }
 
@@ -503,11 +524,8 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::system_increased_contrast`] currently reports.
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn system_increased_contrast(&self) -> bool {
-        self.host.system_increased_contrast
-    }
+    pub(crate) fn system_increased_contrast(&self) -> bool { self.host.system_increased_contrast }
 
     /// What [`Cx::system_contrast`] reports. Native Windows windows set it from the system's
     /// contrast theme as they open and when it changes; headless runs keep None.
@@ -648,6 +666,13 @@ impl RuntimeCore {
     }
 
     #[inline]
+    pub(crate) fn display_features(&self) -> &[crate::DisplayFeature] { self.host.display_features() }
+
+    pub fn set_display_features(&mut self, features: impl IntoIterator<Item = crate::DisplayFeature>) {
+        if self.host.set_display_features(features) { self.commit.dirty = true; }
+    }
+
+    #[inline]
     pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars {
         self.host.system_scroll_bars_state()
     }
@@ -746,7 +771,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn sync_windows_tablet_mode(&mut self) -> bool {
         self.host.tablet_setting_gen = crate::platform::win32::touch_input::setting_generation();
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Re-samples Windows tablet/slate posture only when `WM_SETTINGCHANGE` bumped the generation.
@@ -758,7 +783,7 @@ impl RuntimeCore {
             return false;
         }
         self.host.tablet_setting_gen = current_gen;
-        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode())
+        self.sync_system_tablet_mode(crate::platform::win32::touch_input::system_tablet_mode()) | self.sync_windows_keyboard_cues()
     }
 
     /// Sets whether [`Cx::touch_controls`] (and [`Cx::hover_none`]) report coarse touch controls

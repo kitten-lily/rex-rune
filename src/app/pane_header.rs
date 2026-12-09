@@ -317,7 +317,7 @@ fn button(
         .press(press)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             if let Some(target) = s.target(&block) {
                 s.perform(Intent::Pane(target, action), tx);
             }

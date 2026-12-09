@@ -6,7 +6,7 @@ use super::{
         tab_activity, tab_name, tab_programs, working_dots,
     },
     activity_list::{ActivityGroup, ActivityRow, RowTarget, TaskLine, activity_groups},
-    keycaps::keycaps,
+    keycaps,
     panel::Intent,
     panes::divider_handle,
     tab_icons,
@@ -20,7 +20,7 @@ use rex_rune::{
         HostCommand,
         activity::{ProgramState, TerminalProgress},
     },
-    settings::{ActivityGrouping, SessionList, SidebarMode},
+    settings::{ActivityGrouping, HostFilter, SessionList, SidebarMode},
 };
 use rune::{Cursor, Cx, Edge, El, ScrollSpec, SpringPair, Transition, Tx, col, el, row, text};
 
@@ -67,7 +67,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .tab_index(-1)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.create_session(index, None, tx);
                 tx.blur();
             })
@@ -104,7 +104,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 } else {
                     "Collapse host"
                 })
-                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.clear_focus_history_walk();
                     s.settings.hosts[index].collapsed = !s.settings.hosts[index].collapsed;
                     s.save();
@@ -128,7 +128,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .preserve_focus_on_press(true)
-                .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.activate_host(index, tx);
                     tx.blur();
                 })
@@ -218,7 +218,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
         .continuous_corners()
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.select(index, target.clone(), tx);
             tx.blur();
         })
@@ -288,7 +288,11 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
             text(word)
                 .key(format!("session-word:{index}:{id}"))
                 .font(medium(10.5))
-                .color(rgb(tone)),
+                .color(rgb(if tone == muted() {
+                    muted_on_rail()
+                } else {
+                    tone
+                })),
         );
         if needing >= 2 {
             e = e.child(
@@ -443,11 +447,12 @@ fn window_row(
 }
 
 fn note(text_: &str, color: u32) -> El {
-    row()
-        .h(NOTE_ROW)
-        .px(12.)
-        .center_y()
-        .child(text(text_.to_owned()).font(ui(12.5)).color(rgb(color)))
+    row().h(NOTE_ROW).px(12.).center_y().child(
+        text(text_.to_owned())
+            .font(ui(12.5))
+            .color(rgb(color))
+            .truncate(),
+    )
 }
 
 fn new_session(s: &Workspace, index: usize) -> El {
@@ -470,7 +475,7 @@ fn new_session(s: &Workspace, index: usize) -> El {
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             s.perform(Intent::CreateOn(index, None), tx);
             tx.blur();
         })
@@ -481,6 +486,108 @@ fn new_session(s: &Workspace, index: usize) -> El {
                 .color(rgb(accent()))
                 .truncate(),
         )
+}
+
+/// The Find a session chip. Its shortcut shows only while it fits, so the words stay whole
+/// in a narrow sidebar: the keycaps are the first thing to go.
+fn session_search(s: &Workspace, width: f32) -> El {
+    const LABEL: &str = "Find a session";
+    let chords = s.shortcut_chords("session.switch", &serde_json::Value::Null);
+    // The chip's padding and gaps, the glyph, and the words.
+    let prose = 20. + 14. + 8. + rune::text::measure(LABEL, &[], ui(12.5), None).0;
+    let fit = !chords.is_empty() && prose + 8. + keycaps::width(&chords) <= width;
+    let mut find = chip(
+        row()
+            .key("session-search")
+            .role("button")
+            .label(LABEL)
+            .h(32.)
+            .px(10.)
+            .gap(8.)
+            .center_y()
+            .hover(tint(0.08))
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .on_press(|s: &mut Workspace, tx: &mut Tx| {
+                s.picker(true);
+                tx.blur();
+            })
+            .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
+            .child(
+                text(LABEL)
+                    .font(ui(12.5))
+                    .color(rgb(muted_on_rail()))
+                    .truncate()
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.),
+            ),
+    );
+    if fit {
+        find = find.child(keycaps::keycaps(&chords, false).key("session-search-keys"));
+    }
+    find
+}
+
+/// What the filter button says it filters by, in its label and tooltip.
+fn host_filter_label(s: &Workspace) -> String {
+    match &s.settings.sidebar_host_filter {
+        HostFilter::All => "Filter hosts · All Hosts".to_owned(),
+        HostFilter::Online => "Filter hosts · Online Hosts".to_owned(),
+        HostFilter::Selected(set) => format!("Filter hosts · {} selected", set.len()),
+    }
+}
+
+/// The sidebar header's filter button. Quiet on the rail while the filter is All and in
+/// `ACCENT` while it narrows the list.
+fn host_filter_button(s: &Workspace) -> El {
+    let active = !matches!(s.settings.sidebar_host_filter, HostFilter::All);
+    let label = host_filter_label(s);
+    let mut button = chip(
+        row()
+            .key("sidebar-host-filter")
+            .role("button")
+            .label(label.clone())
+            .help(label)
+            .size(32., 32.)
+            .center()
+            .radius(8.)
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .tab_index(-1)
+            .on_press(|s: &mut Workspace, tx: &mut Tx| s.open_host_filter(tx))
+            .child(glyph(
+                &FILTER,
+                16.,
+                rgb(if active {
+                    filter_ink()
+                } else {
+                    muted_on_rail()
+                }),
+            )),
+    );
+    if active {
+        button = button
+            .fill(tint(0.10))
+            .hover(tint(0.11))
+            .border(1., rgb(filter_ink()).alpha(0.55));
+    } else {
+        button = button.hover(tint(0.08));
+    }
+    button
+}
+
+/// The quiet line that says how many hosts the filter hides. No dot, no warning: the hosts
+/// are saved and reconnect in the background.
+fn hidden_hosts_note(s: &Workspace, hidden: usize) -> El {
+    let noun = if hidden == 1 { "host" } else { "hosts" };
+    let word = match s.settings.sidebar_host_filter {
+        HostFilter::Online => format!("{hidden} offline {noun} hidden"),
+        _ => format!("{hidden} {noun} hidden"),
+    };
+    note(&word, muted_on_rail())
+        .key("sidebar-hidden-hosts")
+        .label(word)
 }
 
 /// The tab pill's fill and hairline when `on`, else only a hover fill.
@@ -533,7 +640,7 @@ fn segment(
             None => label.to_owned(),
         })
         .focus_selected(active)
-        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             f(s);
             tx.blur();
         });
@@ -679,7 +786,7 @@ fn activity_row(index: usize, row_: &ActivityRow, joined: bool) -> El {
             .press(tint(0.09))
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 match &target {
                     RowTarget::Pane(pane) => s.open_pane(pane, tx),
                     RowTarget::Provided(key) => s.activate_provided(key),
@@ -861,7 +968,7 @@ fn activity_bar(s: &Workspace) -> El {
         .role("button")
         .label(action)
         .help(action)
-        .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
+        .on_press(|s: &mut Workspace, tx: &mut Tx| {
             s.settings.activity_show_idle = !s.settings.activity_show_idle;
             s.save();
             tx.blur();
@@ -934,12 +1041,12 @@ fn session_rows(s: &Workspace, index: usize, prefixed: bool, mut group: El) -> (
 }
 
 /// Every connected host's sessions in one list, in host order. Offline hosts are left out
-/// (the switcher and the identity menu still list them); with two or more connected, each
-/// row names its host.
+/// (the switcher and the identity menu still list them), and so are hosts the host filter
+/// hides; with two or more listed, each row names its host.
 fn flat_session_list(s: &Workspace) -> (El, f32) {
-    let connected: Vec<usize> = (0..s.hosts.len())
+    let (connected, filtered): (Vec<usize>, Vec<usize>) = (0..s.hosts.len())
         .filter(|&i| s.hosts[i].model.connected)
-        .collect();
+        .partition(|&i| s.host_visible_in_sidebar(i));
     let prefixed = connected.len() >= 2;
     let mut group = col().key("group:flat").gap(2.);
     let mut height = 0.;
@@ -963,13 +1070,16 @@ fn flat_session_list(s: &Workspace) -> (El, f32) {
             height += NOTE_ROW;
         }
     }
-    (
-        col()
-            .key("sidebar-content")
-            .px(8.)
-            .child(group.pb(GROUP_GAP)),
-        height + GROUP_GAP,
-    )
+    let mut list = col()
+        .key("sidebar-content")
+        .px(8.)
+        .child(group.pb(GROUP_GAP));
+    height += GROUP_GAP;
+    if !filtered.is_empty() {
+        list = list.child(hidden_hosts_note(s, filtered.len()).mb(GROUP_GAP));
+        height += NOTE_ROW + GROUP_GAP;
+    }
+    (list, height)
 }
 
 fn session_list(s: &Workspace) -> (El, f32) {
@@ -977,8 +1087,13 @@ fn session_list(s: &Workspace) -> (El, f32) {
         return flat_session_list(s);
     }
     let mut list = col().key("sidebar-content").px(8.);
+    let mut hidden = 0;
     let mut height = 0.;
     for (index, host) in s.hosts.iter().enumerate() {
+        if !s.host_visible_in_sidebar(index) {
+            hidden += 1;
+            continue;
+        }
         let config = &s.settings.hosts[index];
         let mut group = col()
             .key(format!("group:{index}"))
@@ -1009,7 +1124,7 @@ fn session_list(s: &Workspace) -> (El, f32) {
                         .cursor(Cursor::Pointer)
                         .preserve_focus_on_press(true)
                         .help(status)
-                        .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+                        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                             s.clear_focus_history_walk();
                             s.send(index, HostCommand::Reconnect);
                             tx.blur();
@@ -1020,6 +1135,11 @@ fn session_list(s: &Workspace) -> (El, f32) {
         }
         list = list.child(group.pb(GROUP_GAP));
         height += GROUP_GAP;
+    }
+    if hidden > 0 {
+        // Zero room when nothing is hidden: the line is only there when it says something.
+        list = list.child(hidden_hosts_note(s, hidden).mb(GROUP_GAP));
+        height += NOTE_ROW + GROUP_GAP;
     }
     (list, height)
 }
@@ -1063,41 +1183,24 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     if overflow {
         area = area.child(fx.thumb_el());
     }
-    let find = chip(
+    // One host keeps the quiet single-host default: no filter button, no filter. With more
+    // than one, the search chip and the filter button share the header.
+    let find = if s.hosts.len() > 1 {
+        let room = (width - MARGIN - 16.).max(0.);
         row()
-            .key("session-search")
-            .role("button")
-            .label("Find a session")
-            .h(32.)
             .mx(8.)
-            .px(10.)
-            .gap(8.)
+            .gap(6.)
             .center_y()
-            .hover(tint(0.08))
-            .cursor(Cursor::Pointer)
-            .preserve_focus_on_press(true)
-            .on_press_tx(|s: &mut Workspace, tx: &mut Tx| {
-                s.picker(true);
-                tx.blur();
-            })
-            .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
             .child(
-                text("Find a session")
-                    .font(ui(12.5))
-                    .color(rgb(muted_on_rail()))
-                    .truncate()
+                session_search(s, (room - 6. - 32.).max(0.))
                     .grow(1.)
-                    .shrink(),
+                    .shrink()
+                    .min_w(0.),
             )
-            // The switcher's shortcut as it is bound now; nothing when it is unbound.
-            .child(
-                keycaps(
-                    &s.shortcut_chords("session.switch", &serde_json::Value::Null),
-                    false,
-                )
-                .key("session-search-keys"),
-            ),
-    );
+            .child(host_filter_button(s))
+    } else {
+        session_search(s, (width - MARGIN - 16.).max(0.)).mx(8.)
+    };
     let p = palette();
     let classic_rail = p.sidebar == p.ground;
     let mut panel = col()
@@ -1163,7 +1266,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     .hover(tint(0.06))
                     .cursor(Cursor::Pointer)
                     .preserve_focus_on_press(true)
-                    .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.perform(Intent::AddHost, tx))
+                    .on_press(|s: &mut Workspace, tx: &mut Tx| s.perform(Intent::AddHost, tx))
                     .child(glyph(&PLUS, 14., rgb(muted_on_rail())))
                     .child(text("Add host").font(ui(12.)).color(rgb(muted_on_rail()))),
             )

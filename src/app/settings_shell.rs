@@ -295,7 +295,7 @@ fn results(s: &Workspace) -> El {
             .preserve_focus_on_press(true)
             .tab_index(-1)
             .on_hover(move |s: &mut Workspace| s.settings_nav.select(index))
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| s.open_settings_hit(index, tx))
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| s.open_settings_hit(index, tx))
             // The selection's slot is always there, so the row's content never moves.
             .child(if selected {
                 highlight("sel:settings-hits", 8., false)
@@ -375,7 +375,7 @@ fn history_button(s: &Workspace, direction: isize) -> El {
             .focusable(true)
             .focus_ring(2., 0., rgb(accent()))
             .help(format!("{label} · {keys}"))
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.settings_history(direction, tx);
             }),
         move |s, tx| {
@@ -418,7 +418,7 @@ pub fn header(s: &Workspace, page: super::settings_nav::Page) -> El {
         .child(
             IconButton::new(&CLOSE)
                 .label("Close")
-                .on_press_tx(|s: &mut Workspace, tx: &mut Tx| s.close_panel(tx))
+                .on_press(|s: &mut Workspace, tx: &mut Tx| s.close_panel(tx))
                 .build(palette().kit())
                 .key("close-settings"),
         )

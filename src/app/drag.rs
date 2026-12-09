@@ -289,7 +289,9 @@ impl Workspace {
         if !model.connected || g.epoch != model.connection_epoch {
             return None;
         }
-        let sidebar = self.sidebar.is_open() && !self.settings.hosts[host].collapsed;
+        let sidebar = self.sidebar.is_open()
+            && !self.settings.hosts[host].collapsed
+            && self.host_visible_in_sidebar(host);
         let session_exists = |id: &str| model.sessions.iter().any(|s| s.session_id == id);
         let valid =
             match &g.item {
@@ -334,6 +336,7 @@ impl Workspace {
         let sidebar = state.rect(Measure::Rail(Rail::Sidebar)).filter(|_| {
             self.sidebar.is_open()
                 && !self.settings.hosts[host].collapsed
+                && self.host_visible_in_sidebar(host)
                 && point[1] >= super::toolbar_reveal::shown_height(self) * scale
         });
         match &g.item {

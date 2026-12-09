@@ -17,6 +17,22 @@ impl<S: 'static> Runtime<S> {
         out
     }
 
+    /// Advances one frame identically to [`Self::frame`], returning the final resolved
+    /// pre-rasterization semantic [`FrameSnapshot`](crate::FrameSnapshot) in logical view points
+    /// without emitting GPU instances or rasterizing into the glyph / image atlases.
+    ///
+    /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
+    /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
+    #[inline(always)]
+    pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
+        self.drain_headless_handle_updates();
+        let out = self.with_scoped_driver(|core, app| core.frame_snapshot(app, dt));
+        self.drain_headless_shared_windows();
+        self.run_headless_on_ready();
+        self.poll_headless_quit_cleanup();
+        out
+    }
+
     #[inline(always)]
     pub(crate) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.drain_headless_handle_updates();
@@ -88,6 +104,34 @@ impl<S: 'static> Runtime<S> {
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { self.core().element_shaders() }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { self.core().layer_masks() }
+    /// Shutter motion-blur draws emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { self.core().layer_motion_blurs() }
+
+    /// Snapshot of per-window [`RetainedRegion`](crate::RetainedRegion) splice, fallback, and
+    /// live-subscription counters.
+    #[inline(always)]
+    pub fn retained_stats(&self) -> crate::memo::retained::RetainedStats {
+        self.core().commit.retained.snapshot_stats()
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn last_retained_splice_order(&self) -> &[u64] {
+        &self.core().commit.retained.last_splice_order
+    }
+
+    /// Opt-in debug staleness check across all mounted [`RetainedRegion`](crate::RetainedRegion)s.
+    ///
+    /// Re-runs each mounted region's builder under paused tracked reads without committing or
+    /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
+    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    pub fn verify_retained_regions(&mut self) -> Vec<String> {
+        self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
@@ -126,6 +170,33 @@ impl<S: 'static> Runtime<S> {
             Some(d) => Some(base.map_or(d, |b| b.min(d))),
             None => base,
         }
+    }
+
+    /// The unscaled logical clock `poll` receives and handlers read via
+    /// [`Tx::clock`](crate::Tx::clock), in seconds (the sum of every [`Self::frame`]'s `dt`).
+    #[inline(always)]
+    pub fn clock(&self) -> f64 { self.core().clock }
+
+    /// Time from [`Self::clock`] until the next wake `poll` or motion asked for, rounded to
+    /// nanoseconds but at least one nanosecond while a finite deadline is still ahead, and zero
+    /// once it is due; `None` while nothing asked (or when the deadline is non-finite). A headless
+    /// [`Self::frame`] runs `poll` at every wake inside its step, so a test can step past several
+    /// at once.
+    #[inline(always)]
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        let deadline = self.wake_deadline()?;
+        if !deadline.is_finite() {
+            return None;
+        }
+        let left = deadline - self.clock();
+        if !left.is_finite() {
+            return None;
+        }
+        if left <= 0.0 {
+            return Some(std::time::Duration::ZERO);
+        }
+        let wait = std::time::Duration::try_from_secs_f64(left).unwrap_or(std::time::Duration::MAX);
+        Some(wait.max(std::time::Duration::from_nanos(1)))
     }
 
     /// The native window or overlay's frame counts; `None` headless.
@@ -181,6 +252,43 @@ impl<S: 'static> Runtime<S> {
     /// The view's UI zoom from the last commit (`Cx::zoom`), 1 when unzoomed.
     #[inline(always)]
     pub fn zoom(&self) -> f32 { self.core().host.zoom() }
+
+    /// A copy of the view's current [`Env`] (`system_dark` and effective view `scale`, equal to
+    /// `window_scale() * zoom()`), matching [`Cx::env`](crate::Cx::env).
+    ///
+    /// Update `system_dark` through [`Self::set_system_dark`] and `scale` through
+    /// [`Self::set_viewport`] (or [`Cx::zoom`](crate::Cx::zoom)) so dirty flags, relayout, and
+    /// retained scene pixel scale stay synchronized. Because [`Env`] is `Copy`, copy it out
+    /// before taking a mutable borrow of `self.state` when both are needed in the same scope.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 2.0));
+    /// assert!(rt.env().system_dark);
+    /// assert_eq!(rt.env().scale, 2.0);
+    /// rt.set_system_dark(false);
+    /// assert!(!rt.env().system_dark);
+    /// ```
+    #[inline(always)]
+    pub fn env(&self) -> Env { self.core().env() }
+
+    /// The view's viewport in view points ([`Self::window_viewport`] divided by [`Self::zoom`]).
+    ///
+    /// Update it through [`Self::set_viewport`] so zoom, relayout, flight cancellation, layout
+    /// feedback, and retained scene pixel scale stay synchronized. Because the returned tuple is
+    /// `Copy`, copy it out before taking a mutable borrow of `self.state` when both are needed.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (320.0, 240.0), Env::default());
+    /// assert_eq!(rt.viewport(), (320.0, 240.0));
+    /// rt.set_viewport((640.0, 360.0), 2.0);
+    /// assert_eq!(rt.viewport(), (640.0, 360.0));
+    /// ```
+    #[inline(always)]
+    pub fn viewport(&self) -> (f32, f32) { self.core().viewport() }
 
     /// The window's size in its own points, before the view's zoom.
     #[inline(always)]
