@@ -277,6 +277,7 @@ async fn in_flight_reply_survives_the_offer_deadline() {
                     deadline: tokio::time::Instant::now() + REPLY_TIMEOUT,
                 }),
             }),
+            next: None,
         };
         state.expire(&shared);
         assert!(shared.model.lock().unwrap().prompt_events.is_empty());

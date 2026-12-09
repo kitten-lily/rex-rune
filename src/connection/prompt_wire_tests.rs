@@ -733,3 +733,52 @@ async fn prompt_offer_during_initial_bootstrap_is_accepted_when_spawned_enabled(
     drop(host);
     server.await.unwrap();
 }
+
+/// An action that asks twice: Rex can offer the second question before it answers the reply
+/// to the first. The answered question no longer holds the slot, so the second is shown here
+/// once that reply settles, never refused as if another prompt were open.
+#[tokio::test]
+async fn next_offer_before_the_answer_is_confirmed_waits_for_it_and_is_shown() {
+    let (listener, host) = fixture().await;
+    let server = tokio::spawn(async move {
+        let (mut ws, boot) = boot_req(&listener, 21).await;
+        boot_empty(&mut ws, &boot).await;
+        pass_barrier(&mut ws).await;
+        offer(&mut ws, "pick", "pick", 60_000).await;
+        let req = recv_answer(&mut ws, "pick", json!({"ids":["a"]})).await;
+        offer(&mut ws, "input", "input", 60_000).await;
+        reply(&mut ws, &req, 12, json!({})).await;
+        let req = recv_answer(&mut ws, "input", json!({"text":"go"})).await;
+        reply(&mut ws, &req, 13, json!({})).await;
+        pass_barrier(&mut ws).await;
+        close(&mut ws).await;
+    });
+    connected(&host).await;
+    command(&host, HostCommand::Prompts(true));
+    barrier(&host);
+    let epoch = requested(&host, "pick").await;
+    answer(&host, epoch, "pick", PromptAnswer::Ids(vec!["a".into()]));
+    observed(
+        &host,
+        epoch,
+        PromptEventKind::ReplyOutcome {
+            call_id: "pick".into(),
+            outcome: ReplyOutcome::Accepted,
+        },
+    )
+    .await;
+    assert_eq!(requested(&host, "input").await, epoch);
+    answer(&host, epoch, "input", PromptAnswer::Text("go".into()));
+    observed(
+        &host,
+        epoch,
+        PromptEventKind::ReplyOutcome {
+            call_id: "input".into(),
+            outcome: ReplyOutcome::Accepted,
+        },
+    )
+    .await;
+    barrier(&host);
+    drop(host);
+    server.await.unwrap();
+}
