@@ -101,7 +101,6 @@ fn every_menu_separates_its_groups_and_ends_with_its_destructive_row() {
         remote_control: false,
         prompts: true,
         collapsed: false,
-        hidden_offline: false,
         shell: None,
         keep_tailscale: false,
         tailscale_name: None,

@@ -598,7 +598,6 @@ impl Workspace {
                                 tailscale_name: None,
                                 prompts: true,
                                 collapsed: false,
-                                hidden_offline: false,
                                 shell: None,
                                 shared: Some(link),
                             },
@@ -1042,7 +1041,6 @@ impl Workspace {
                         tailscale_name: None,
                         prompts: true,
                         collapsed: false,
-                        hidden_offline: false,
                         shell: None,
                         shared: Some(add.shared),
                     });

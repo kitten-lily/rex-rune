@@ -41,9 +41,6 @@ pub struct Host {
     pub prompts: bool,
     #[serde(default)]
     pub collapsed: bool,
-    /// Left out of the sidebar's host list until it next connects; set only while offline.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden_offline: bool,
     /// The shell new terminals on this host start (`zsh`, `/bin/zsh`); none uses the server
     /// user's login shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -592,7 +589,6 @@ impl Default for Settings {
                 tailscale_name: None,
                 prompts: true,
                 collapsed: false,
-                hidden_offline: false,
                 shell: None,
                 shared: None,
             }],
@@ -1192,26 +1188,6 @@ pub fn endpoint_label(endpoint: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn hidden_offline_defaults_off_and_is_written_only_when_set() {
-        let host: Host = serde_json::from_str(r#"{"label":"a","endpoint":"unix:///a"}"#).unwrap();
-        assert!(!host.hidden_offline);
-        assert!(
-            !serde_json::to_string(&host)
-                .unwrap()
-                .contains("hidden_offline")
-        );
-        let hidden = Host {
-            hidden_offline: true,
-            ..host
-        };
-        assert!(
-            serde_json::to_string(&hidden)
-                .unwrap()
-                .contains(r#""hidden_offline":true"#)
-        );
-    }
 
     #[test]
     fn local_host_labels_trim_and_fall_back_when_blank() {
@@ -2208,7 +2184,6 @@ mod tests {
             tailscale_name: None,
             prompts: true,
             collapsed: false,
-            hidden_offline: false,
             shell: None,
             shared: None,
         }

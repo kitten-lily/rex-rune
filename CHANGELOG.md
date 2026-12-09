@@ -113,7 +113,6 @@ Rex Server API 31 and snapshot 2870 support (#238), plus Rune upgrade to `a3a375
 - **Rex Server API 31:** Rex Rune negotiates revisions 0 through 31, including Rex snapshot 2870. Program Resume keeps its metadata-only display and discards the new environment field. [Compatibility record](docs/server-api28.md).
 - **Last session** in Commands goes back to the session you were in before this one, including on another host, and pressing it again returns. It opens the session's current tab, not the tab you last had there. Nothing is bound by default; bind `client.session.last` in Settings → Shortcuts. It is refused remotely. From [rollsrobby](https://github.com/rollsrobby)'s fork.
 - Activity view: panes of the same tab are drawn as one entry named after the tab, with a thin line between them, when they sit together in the list (always when grouped by session; within one priority section when grouped by priority). Each pane is still pressed on its own.
-- Hide an offline host: the × on an offline host's sidebar header (or **Hide until it reconnects** in its menu) takes it out of the host list until it connects again, when it returns by itself. It stays in Find a session, the identity menu and Settings, and connection attempts carry on unchanged. New per-host setting `hidden_offline`.
 
 ### Fixed
 

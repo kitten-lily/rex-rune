@@ -53,7 +53,7 @@ fn host_header(s: &Workspace, index: usize) -> El {
         muted_on_rail()
     });
     let new_help = format!("New session on {}", config.label);
-    // One step to a new session; an offline host's slot hides it until it reconnects.
+    // One step to a new session; offline hosts keep the slot so the column lines up.
     let plus = if connected {
         el().key(format!("host-new-session:{index}"))
             .role("button")
@@ -68,36 +68,13 @@ fn host_header(s: &Workspace, index: usize) -> El {
             .preserve_focus_on_press(true)
             .tab_index(-1)
             .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
-                // Not for the second click of a double-click on the × that was just here.
-                if !s.host_just_hidden() {
-                    s.create_session(index, None, tx);
-                }
+                s.create_session(index, None, tx);
                 tx.blur();
             })
             .child(glyph(&PLUS, 13., rgb(muted_on_rail())))
     } else {
-        let hide_help = format!("Hide {} until it reconnects", config.label);
-        el().key(format!("host-hide:{index}"))
-            .role("button")
-            .label(hide_help.clone())
-            .help(hide_help)
+        el().key(format!("host-new-session-slot:{index}"))
             .size(22., 22.)
-            .center()
-            .radius(6.)
-            .hover(tint(0.06))
-            .press(tint(0.1))
-            .cursor(Cursor::Pointer)
-            .preserve_focus_on_press(true)
-            .tab_index(-1)
-            .on_press_tx(move |s: &mut Workspace, tx: &mut Tx| {
-                // The next host's button moves under the pointer; see `host_just_hidden`.
-                if !s.host_just_hidden() {
-                    s.hide_offline_host(index);
-                    s.host_hidden_at = Some(std::time::Instant::now());
-                }
-                tx.blur();
-            })
-            .child(glyph(&CLOSE, 13., rgb(muted())))
     };
     row()
         .key(format!("host:{index}"))
@@ -995,32 +972,13 @@ fn flat_session_list(s: &Workspace) -> (El, f32) {
     )
 }
 
-/// What the host list says in place of hosts when every one is hidden.
-fn hidden_hosts_note(hidden: usize) -> String {
-    match hidden {
-        1 => "1 offline host hidden".into(),
-        n => format!("{n} offline hosts hidden"),
-    }
-}
-
 fn session_list(s: &Workspace) -> (El, f32) {
     if s.settings.sidebar_sessions == SessionList::Flat {
         return flat_session_list(s);
     }
     let mut list = col().key("sidebar-content").px(8.);
     let mut height = 0.;
-    let hidden = (0..s.hosts.len()).filter(|&i| s.host_hidden(i)).count();
-    if hidden > 0 && hidden == s.hosts.len() {
-        // Never an empty list: say why, and where the hosts still are.
-        let note = note(&hidden_hosts_note(hidden), muted())
-            .key("hosts-hidden")
-            .help("Find a session lists them");
-        return (list.child(note), NOTE_ROW);
-    }
     for (index, host) in s.hosts.iter().enumerate() {
-        if s.host_hidden(index) {
-            continue;
-        }
         let config = &s.settings.hosts[index];
         let mut group = col()
             .key(format!("group:{index}"))

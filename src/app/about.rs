@@ -514,7 +514,6 @@ mod tests {
             remote_control: false,
             prompts: true,
             collapsed: false,
-            hidden_offline: false,
             shell: None,
             keep_tailscale: false,
             tailscale_name: None,

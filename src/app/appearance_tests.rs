@@ -178,7 +178,6 @@ fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
                 tailscale_name: None,
                 prompts: true,
                 collapsed: false,
-                hidden_offline: false,
                 shell: None,
                 shared: None,
             })

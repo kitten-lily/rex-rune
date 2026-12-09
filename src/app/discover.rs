@@ -489,7 +489,6 @@ impl Workspace {
             tailscale_name: None,
             prompts: true,
             collapsed: false,
-            hidden_offline: false,
             shell: None,
             shared: None,
         };

@@ -99,9 +99,6 @@ pub struct Workspace {
     next_notice: u64,
     zoom_notice: Option<u64>,
     pub drag: Option<DividerDrag>,
-    /// When the sidebar's × last hid a host. The list closes up under the pointer, so for a
-    /// moment the header buttons ignore a press: the second click of a double-click.
-    pub host_hidden_at: Option<std::time::Instant>,
     pub layer_drag: Option<super::floating_drag::LayerDrag>,
     pub(super) rearrange: super::drag::State,
     pub copy_mode: Option<super::copy_mode::Session>,
@@ -331,7 +328,6 @@ impl Workspace {
                 tailscale_name: None,
                 prompts: true,
                 collapsed: false,
-                hidden_offline: false,
                 shell: None,
                 shared: None,
             });
@@ -404,7 +400,6 @@ impl Workspace {
             next_notice: 0,
             zoom_notice: None,
             drag: None,
-            host_hidden_at: None,
             layer_drag: None,
             rearrange: Default::default(),
             copy_mode: None,
@@ -696,17 +691,6 @@ impl Workspace {
         ));
     }
 
-    /// Leave an offline host out of the sidebar's host list until it next connects (`sync`
-    /// shows it again). Nothing for a connected host, and nothing is sent to its server.
-    pub fn hide_offline_host(&mut self, host: usize) {
-        if self.hosts[host].model.connected {
-            return;
-        }
-        self.settings.hosts[host].hidden_offline = true;
-        self.save();
-        self.sync_prefetch();
-    }
-
     /// Rename a host or change its default shell in place. A new endpoint is another server:
     /// the old connection is dropped and the host reconnects under a new id.
     pub fn edit_host(
@@ -743,8 +727,6 @@ impl Workspace {
             host.remote_control = false;
             host.keep_tailscale = false;
             host.tailscale_name = None;
-            // Another server has not been hidden by anyone.
-            host.hidden_offline = false;
             let old = std::mem::replace(&mut host.endpoint, endpoint);
             self.settings.sessions.remove(&old);
             // An endpoint edit means another machine, not a history migration.
@@ -896,11 +878,6 @@ impl Workspace {
             super::actions::diagnose_compatibility(
                 &mut std::sync::Arc::make_mut(snapshot).resolved,
             );
-        }
-        if model.connected && self.settings.hosts[index].hidden_offline {
-            // Hidden only until it reconnects: this is that moment.
-            self.settings.hosts[index].hidden_offline = false;
-            self.save();
         }
         if self.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off {
             let old = &self.hosts[index].model;
@@ -1546,7 +1523,7 @@ impl Workspace {
             || (self.sidebar.is_open() && self.settings.sidebar_mode == SidebarMode::Activity);
         for index in 0..self.hosts.len() {
             let eligible = (every && self.hosts[index].model.connected)
-                || (listing && (flat || self.lists_host(index)));
+                || (listing && (flat || !self.settings.hosts[index].collapsed));
             let wanted: HashSet<String> = if eligible {
                 let sessions = &self.hosts[index].model.sessions;
                 sessions.iter().map(|s| s.session_id.clone()).collect()
@@ -1819,23 +1796,6 @@ impl Workspace {
         );
     }
 
-    /// Whether a host's group has only just left the sidebar from under the pointer, so a
-    /// press on a header button is the tail of a double-click on the ×, not a choice.
-    pub fn host_just_hidden(&self) -> bool {
-        self.host_hidden_at
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(400))
-    }
-
-    /// Whether the user hid this host while it was offline and it has not connected since.
-    pub fn host_hidden(&self, host: usize) -> bool {
-        self.settings.hosts[host].hidden_offline && !self.hosts[host].model.connected
-    }
-
-    /// Whether the grouped host list shows this host's sessions: expanded and not hidden.
-    fn lists_host(&self, host: usize) -> bool {
-        !self.settings.hosts[host].collapsed && !self.host_hidden(host)
-    }
-
     /// The sidebar lists tabs, so the toolbar doesn't: Sidebar tab position, open, and
     /// showing sessions.
     pub fn sidebar_tabs(&self) -> bool {
@@ -1961,7 +1921,6 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
-            Intent::HideHost(host) => self.hide_offline_host(host),
             Intent::ChooseTheme => {
                 self.themes = self.theme_dirs.list();
                 self.open_panel(
@@ -3342,7 +3301,6 @@ impl Workspace {
                             tailscale_name: None,
                             prompts: true,
                             collapsed: false,
-                            hidden_offline: false,
                             shell: None,
                             shared: None,
                         },
@@ -3362,7 +3320,6 @@ impl Workspace {
                                 tailscale_name: None,
                                 prompts: true,
                                 collapsed: false,
-                                hidden_offline: false,
                                 shell: None,
                                 shared: None,
                             },

@@ -856,7 +856,6 @@ fn font_fallback_on_the_command_line_still_overrides_the_saved_list() {
             tailscale_name: None,
             prompts: true,
             collapsed: false,
-            hidden_offline: false,
             shell: None,
             shared: None,
         }],
