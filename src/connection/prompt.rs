@@ -314,6 +314,8 @@ struct InFlight {
 #[derive(Default)]
 pub(super) struct PromptState {
     live: Option<Live>,
+    /// The next question, offered while `live`'s answer awaited Rex's reply.
+    next: Option<Live>,
 }
 
 impl PromptState {
@@ -363,6 +365,13 @@ impl PromptState {
         };
         if event.name == "client_prompt_ended" {
             if self
+                .next
+                .as_ref()
+                .is_some_and(|next| next.prompt.call_id == call_id)
+            {
+                // Never shown, so nothing to take down.
+                self.next = None;
+            } else if self
                 .live
                 .as_ref()
                 .is_some_and(|live| live.prompt.call_id == call_id)
@@ -388,7 +397,19 @@ impl PromptState {
             );
             refuse(control, call_id, message).await?;
         } else if self.live.is_some() {
-            refuse(control, call_id, "Another prompt is already open.".into()).await?;
+            // Answered and waiting for Rex to confirm: the action that asked may already be
+            // asking its next question. It is shown once the answer settles.
+            let answered = self.live.as_ref().is_some_and(|live| live.reply.is_some());
+            match parse(&payload, call_id, received) {
+                Some(prompt) if answered && self.next.is_none() => {
+                    self.next = Some(Live {
+                        epoch,
+                        prompt: Arc::new(prompt),
+                        reply: None,
+                    });
+                }
+                _ => refuse(control, call_id, "Another prompt is already open.".into()).await?,
+            }
         } else if let Some(prompt) = parse(&payload, call_id, received) {
             let prompt = Arc::new(prompt);
             self.live = Some(Live {
@@ -409,6 +430,14 @@ impl PromptState {
     }
 
     pub async fn disable(&mut self, control: &mut Client, shared: &Shared) -> Result<()> {
+        if let Some(next) = self.next.take() {
+            refuse(
+                control,
+                &next.prompt.call_id,
+                "Rex Rune is not showing rex.ui prompts.".into(),
+            )
+            .await?;
+        }
         if let Some(prompt) = self.end(shared, EndReason::Cancelled) {
             refuse(
                 control,
@@ -430,7 +459,25 @@ impl PromptState {
                 reason,
             },
         );
+        self.show_next(shared);
         Some(live.prompt)
+    }
+
+    /// The question that arrived while the last answer was being confirmed, now that the
+    /// slot is free, unless it ran out of time while it waited.
+    fn show_next(&mut self, shared: &Shared) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        if Instant::now() >= next.prompt.deadline {
+            return;
+        }
+        emit(
+            shared,
+            next.epoch,
+            PromptEventKind::Requested(next.prompt.clone()),
+        );
+        self.live = Some(next);
     }
 
     pub fn expire(&mut self, shared: &Shared) {
@@ -530,6 +577,7 @@ impl PromptState {
             epoch,
             PromptEventKind::ReplyOutcome { call_id, outcome },
         );
+        self.show_next(shared);
     }
 }
 
