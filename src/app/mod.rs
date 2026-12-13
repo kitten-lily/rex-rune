@@ -35,11 +35,13 @@ mod notify;
 mod server_page;
 pub use notify::notify_restart_failure;
 mod host_key;
+mod pane_focus;
 mod pane_header;
 mod pane_moves;
 mod pane_verbs;
 mod panel;
 mod panes;
+mod pinned_tabs;
 pub(crate) mod platform;
 mod popups;
 mod ports;
@@ -57,6 +59,7 @@ mod settings_view;
 mod shared_hosts;
 mod shortcuts_page;
 mod sidebar;
+mod slots;
 mod splits;
 mod sprites;
 mod ssh_agent;
@@ -64,10 +67,13 @@ mod ssh_install;
 mod ssh_setup;
 mod stats;
 mod tab_icons;
+mod tab_rail;
 mod tabs;
 mod tailscale;
 mod term;
+mod terminal_list;
 mod terminal_page;
+mod terminals;
 mod theme;
 mod title_row;
 mod titles;
@@ -86,6 +92,28 @@ use theme::*;
 use workspace::Workspace;
 
 const APP_ICON: &[u8] = include_bytes!("../../resources/icons/256x256/apps/dev.shuv.rex-rune.png");
+
+/// The app id windows carry unless `--app-id` names another; the launcher's name and
+/// `StartupWMClass`.
+const APP_ID: &str = "dev.shuv.rex-rune";
+
+/// The app id for this launch: `requested` when a desktop can use it (not empty, no control
+/// characters, at most 255 bytes), else [`APP_ID`], saying why on `log`.
+fn app_id(requested: Option<&str>, log: &mut impl std::io::Write) -> String {
+    match requested {
+        None => APP_ID.into(),
+        Some(id) if !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control) => {
+            id.into()
+        }
+        Some(id) => {
+            let _ = writeln!(
+                log,
+                "Ignoring --app-id {id:?}: it must be 1 to 255 bytes with no control characters. Using {APP_ID}."
+            );
+            APP_ID.into()
+        }
+    }
+}
 
 fn resize_band(e: ResizeEdge) -> El {
     let b = 6.;
@@ -123,7 +151,8 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .child(sidebar::sidebar_edge(s));
     }
     // Device pixels per point, so terminal box drawing lands on whole pixels.
-    body = body.child(panes::area(s, cx.env().scale * scale));
+    let mut toasts = dialogs::toasts(s, viewport);
+    body = body.child(panes::area(s, cx.env().scale * scale, &mut toasts));
     let mut root = el()
         .key("root")
         .absolute(0., 0.)
@@ -146,7 +175,9 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             toolbar::toolbar(s)
         }
     };
-    if toolbar_reveal::shows_title_strip(s) {
+    if toolbar_reveal::shows_title_strip(s)
+        && toolbar_reveal::placement(s) == toolbar_reveal::Placement::None
+    {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
@@ -155,11 +186,21 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
-            root.children(toolbar::floating_status(s).map(toolbar_reveal::sequence_float))
+            root.children(toolbar::floating_status(s).map(|status| {
+                let status = if let Some(stack) = &toasts
+                    && s.settings.notice_position == rex_rune::settings::NoticePosition::TopRight
+                {
+                    status.max_w(stack.status_room())
+                } else {
+                    status
+                };
+                s.rearrange
+                    .measure_status(toolbar_reveal::sequence_float(status))
+            }))
         }
     };
-    if let Some(toasts) = dialogs::toasts(s) {
-        root = root.child(toasts);
+    if let Some(toasts) = toasts {
+        root = root.child(toasts.place(s, viewport));
     }
     let open = match &s.panel {
         Some(panel) if matches!(panel.kind, panel::PanelKind::Fonts(_)) => {
@@ -183,6 +224,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         (s.rearrange.bar(scale), None)
     };
     root = root
+        .children(s.rearrange.drop_cue(scale))
         .children(under)
         .child(open.unwrap_or_else(popups::overlay))
         .children(over);
@@ -193,7 +235,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .tab_index(-1)
         .focusable(s.option_choice && s.panel.is_none())
         .no_focus_ring()
-        .on_key_preview(input::cancel_rearrange_escape)
+        .on_key_preview(input::cancel_drag_escape)
         // Take terminal keys before Rune's activation and traversal. This also
         // makes clicking the grid focus its keyboard-owning ancestor, not blur it.
         .on_key(|s: &mut Workspace, ev, tx| {
@@ -204,6 +246,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .on_press(|s: &mut Workspace, tx: &mut Tx| {
             if s.panel.is_some()
                 || s.drag.is_some()
+                || s.slot_drag.is_some()
                 || s.layer_drag.is_some()
                 || s.rearrange.gesture.is_some()
             {
@@ -285,6 +328,10 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if s.option_choice && s.panel.is_none() && tx.focused().is_none() {
         tx.focus(input::TERMINAL_FOCUS, false);
     }
+    let (terminals_changed, next_terminal) = s.poll_terminal_list(now);
+    if let Some(delay) = next_terminal {
+        tx.wake_after(delay);
+    }
     let (server_changed, next_server) = s.refresh_server_at(now);
     if let Some(delay) = next_server {
         tx.wake_after(delay);
@@ -305,13 +352,17 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || prompts_changed
         || focus_history_changed
         || toolbar_changed
+        || terminals_changed
         || server_changed
         || appearance_changed;
     changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {
-        tx.scroll_into_view(format!("entry:{}", panel.selected));
+        tx.scroll_into_view(panel.entry_key(
+            panel.selected,
+            panel.row.as_ref().map(|(_, id)| id.as_str()),
+        ));
         changed = true;
     }
     // Reveal the active tab after selection, resize, sidebar and window-button changes, and
@@ -329,12 +380,13 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let again = std::mem::take(&mut s.reveal_tab_again);
     if reveal != s.last_tab || again {
         if let Some(id) = &tab {
-            tx.scroll_into_view(format!("tab:{id}"));
+            tx.scroll_into_view(id.clone());
         }
         s.reveal_tab_again = reveal != s.last_tab;
         s.last_tab = reveal;
         changed = true;
     }
+    changed |= s.reveal_slot_tabs(tx);
     if s.expire_notices() {
         changed = true;
     }
@@ -434,7 +486,8 @@ pub fn run(
     let size = options.startup_size(&settings);
     let (family, fallbacks) = options.fonts(&settings);
     let fonts = fonts::launch(family, fallbacks);
-    rune::set_app_id("dev.shuv.rex-rune");
+    // Before any window exists: Rune keeps the first id it is given.
+    rune::set_app_id(app_id(options.app_id.as_deref(), &mut std::io::stderr()));
     if let Err(error) = rune::set_app_icon(APP_ICON) {
         eprintln!("Could not load the Rex window icon: {error}");
     }

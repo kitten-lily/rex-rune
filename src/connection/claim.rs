@@ -18,13 +18,15 @@ pub(super) async fn claim(
     state: &mut ControlState,
     session: &str,
     blocks: Vec<String>,
+    mode: super::OwnMode,
 ) -> Result<Vec<String>> {
-    match own(control, session, &blocks).await {
+    match own(control, session, &blocks, mode).await {
         Ok(result) => {
             record(shared, &result);
             return Ok(Vec::new());
         }
         Err(error) if !is_api(&error) => return Err(error),
+        Err(_) if matches!(mode, super::OwnMode::Request) => return Ok(Vec::new()),
         Err(_) => {}
     }
     // The layout as the server has it now: a block it refused for is gone from it.
@@ -37,7 +39,7 @@ pub(super) async fn claim(
     if kept.is_empty() {
         return Ok(dropped);
     }
-    match own(control, session, &kept).await {
+    match own(control, session, &kept, mode).await {
         Ok(result) => {
             record(shared, &result);
             Ok(dropped)
@@ -47,11 +49,16 @@ pub(super) async fn claim(
     }
 }
 
-async fn own(control: &mut Client, session: &str, blocks: &[String]) -> Result<Value> {
+async fn own(
+    control: &mut Client,
+    session: &str,
+    blocks: &[String],
+    mode: super::OwnMode,
+) -> Result<Value> {
     request(
         control,
         "session.own_block",
-        json!({"session_id": session, "block_ids": blocks, "mode": "take"}),
+        json!({"session_id": session, "block_ids": blocks, "mode": mode.wire()}),
     )
     .await
 }

@@ -14,6 +14,7 @@ fn settle(rt: &mut Runtime<Workspace>) {
 
 fn reported(version: &str) -> ServerInfo {
     ServerInfo {
+tailscale_stale:false,
         api_revisions: Some((10, 13)),
         build: Answer::Reported(Build {
             rex_version: Some(version.into()),

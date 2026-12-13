@@ -83,6 +83,7 @@ async fn claim_with(
     connected(&host).await;
     host.commands
         .send(HostCommand::Claim {
+            mode: OwnMode::Take,
             session: SESSION.into(),
             blocks: blocks(claimed),
         })

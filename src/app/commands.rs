@@ -25,7 +25,7 @@ use rex_rune::{
         HostCommand, UNDO_CLOSE_DISCONNECTED, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_REQUIRES_API,
     },
     fuzzy, layers,
-    settings::PaneDensity,
+    settings::{PaneDensity, TabPosition, workspaces::MAX_WORKSPACES},
 };
 use rune::Tx;
 use serde_json::{Value, json};
@@ -43,7 +43,7 @@ pub const REPORT_ISSUE: &str = "client.issue.report";
 /// Registered actions with no row: each needs an argument Commands cannot ask for, or is
 /// the list itself.
 #[cfg(test)]
-pub const NOT_LISTED: [(&str, &str); 30] = [
+pub const NOT_LISTED: [(&str, &str); 32] = [
     (
         "pane.prompt_previous",
         "compatibility alias of an existing Commands row",
@@ -146,6 +146,14 @@ pub const NOT_LISTED: [(&str, &str); 30] = [
         "needs a session; a search lists them",
     ),
     ("client.tab.goto", "needs a tab number; a search lists tabs"),
+    (
+        super::pinned_tabs::GOTO,
+        "needs a pin number; Commands lists existing pins",
+    ),
+    (
+        super::slots::workspaces::GOTO,
+        "needs a workspace number; Commands lists saved workspaces",
+    ),
     ("pane.scroll", "needs a line count"),
     ("pane.send_key", "needs a key"),
     ("pane.actions", "opens the pane menu, whose rows are here"),
@@ -190,8 +198,7 @@ impl Group {
 /// itself, or an action of the host's server.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Run {
-    /// List tabs under their sessions in the sidebar, or in the toolbar.
-    TabsInSidebar(bool),
+    TabPosition(TabPosition),
     PaneDensity(PaneDensity),
     CloseApp,
     /// A named action of the host on screen, run there for the session and pane on screen.
@@ -201,7 +208,7 @@ pub enum Run {
 impl Run {
     pub fn run(self, s: &mut Workspace, tx: &mut Tx) {
         match self {
-            Run::TabsInSidebar(sidebar) => s.set_vertical_tabs(sidebar),
+            Run::TabPosition(position) => s.set_tab_position(position),
             Run::PaneDensity(density) => {
                 s.settings.pane_density = density;
                 s.save();
@@ -215,11 +222,13 @@ impl Run {
                 if request.session_id.is_some() {
                     request.block_id = s.focused_block();
                 }
+                let window = s.focused_action_window();
                 s.send(
                     s.active,
                     HostCommand::Action {
                         generation: s.keymap_generation,
                         request: Box::new(request),
+                        window,
                     },
                 );
             }
@@ -523,9 +532,18 @@ impl Workspace {
         let model = self.model();
         let host = &self.settings.hosts[self.active].label;
         let elsewhere = self.session_stop_count() > 1;
-        vec![
-            Command::new("session.switch", G, "Switch session…", Intent::Switcher)
-                .keywords("change find go to"),
+        let mut rows = vec![
+            Command::action(
+                "session.switch",
+                G,
+                if self.by_state() {
+                    "Find a terminal…"
+                } else {
+                    "Switch session…"
+                },
+                "session.switch",
+            )
+            .keywords("change find go to"),
             Command::action(
                 super::ports::ACTION,
                 G,
@@ -606,7 +624,15 @@ impl Workspace {
                 .enabled(model.connected && self.session_on_screen().is_some())
                 .keywords("kill end")
                 .destructive(),
-        ]
+        ];
+        if self.by_state() {
+            rows.insert(
+                1,
+                Command::new("session.switcher", G, "Switch session…", Intent::Switcher)
+                    .keywords("change find go to"),
+            );
+        }
+        rows
     }
 
     fn tab_commands_group(&self) -> Vec<Command> {
@@ -627,7 +653,26 @@ impl Workspace {
                 "Rename tab…",
                 Intent::RenameWindow(id.clone()),
             ));
+            if self.multi_server_enabled() {
+                rows.push(Command::action(
+                    "tab.pin",
+                    G,
+                    "Pin or unpin tab",
+                    super::pinned_tabs::PIN,
+                ));
+            }
         }
+        rows.extend(self.shown_pins().iter().enumerate().map(|(i, pin)| {
+            let n = i + 1;
+            let (label, state, _) = self.pin_presentation(pin);
+            Command::new(
+                format!("pinned.goto.{n}"),
+                G,
+                format!("Go to pinned tab {n}: {label}"),
+                Intent::GoPinned(n, pin.clone()),
+            )
+            .detail(state.unwrap_or_default())
+        }));
         rows.extend([
             Command::action("tab.next", G, "Next tab", "client.tab.next").enabled(several),
             Command::action("tab.previous", G, "Previous tab", "client.tab.previous")
@@ -1109,7 +1154,7 @@ impl Workspace {
 
     fn view_commands(&self) -> Vec<Command> {
         use Group::View as G;
-        let sidebar_tabs = self.settings.vertical_tabs;
+        let position = self.settings.tab_position();
         let compact = self.settings.pane_density == PaneDensity::Compact;
         let zoom = (self.settings.ui_scale * 100.).round() as i32;
         let mut rows = vec![
@@ -1150,14 +1195,33 @@ impl Workspace {
             Command::new(
                 "view.tab_position",
                 G,
-                if sidebar_tabs {
+                if position != TabPosition::Top {
                     "Show tabs in toolbar"
                 } else {
                     "Show tabs in sidebar"
                 },
-                Intent::Command(Run::TabsInSidebar(!sidebar_tabs)),
+                Intent::Command(Run::TabPosition(if position == TabPosition::Top {
+                    TabPosition::Sidebar
+                } else {
+                    TabPosition::Top
+                })),
             )
             .keywords("position vertical top"),
+            Command::new(
+                "view.tabs_by_state",
+                G,
+                if position == TabPosition::ByState {
+                    "List tabs by session"
+                } else {
+                    "List tabs by state"
+                },
+                Intent::Command(Run::TabPosition(if position == TabPosition::ByState {
+                    TabPosition::Sidebar
+                } else {
+                    TabPosition::ByState
+                })),
+            )
+            .keywords("position sidebar terminals sort needs you running done idle"),
             Command::new(
                 "view.pane_density",
                 G,
@@ -1185,6 +1249,79 @@ impl Workspace {
             )
             .enabled(super::toolbar_reveal::can_reveal(self))
             .keywords("show hidden hover window"),
+        ];
+        if self.multi_server_enabled() {
+            rows.extend([
+                Command::action(
+                    "view.workspace.split_right",
+                    G,
+                    "Split workspace right",
+                    super::slots::SPLIT_RIGHT,
+                )
+                .enabled(self.slots.can_split()),
+                Command::action(
+                    "view.workspace.split_down",
+                    G,
+                    "Split workspace down",
+                    super::slots::SPLIT_DOWN,
+                )
+                .enabled(self.slots.can_split()),
+                Command::action(
+                    "view.workspace.swap_slots",
+                    G,
+                    "Swap workspace slots",
+                    super::slots::SWAP_SLOTS,
+                )
+                .enabled(self.slots.has_siblings()),
+                Command::action(
+                    "view.workspace.equalize_splits",
+                    G,
+                    "Equalize workspace splits",
+                    super::slots::EQUALIZE_SPLITS,
+                )
+                .enabled(self.slots.has_siblings())
+                .keywords("balance even 50"),
+                Command::action(
+                    "view.workspace.close_split",
+                    G,
+                    "Close workspace split",
+                    super::slots::CLOSE_SPLIT,
+                )
+                .enabled(self.slots.in_workspace() && !self.slots.is_empty_canvas()),
+            ]);
+            use super::slots::workspaces as ws;
+            let open = self.slots.in_workspace();
+            rows.extend([
+                Command::action("view.workspace.new", G, "New workspace", ws::NEW)
+                    .enabled(self.settings.workspaces.len() < MAX_WORKSPACES)
+                    .keywords("named multi server"),
+                Command::action("view.workspace.rename", G, "Rename workspace…", ws::RENAME)
+                    .enabled(open),
+                Command::action("view.workspace.leave", G, "Leave workspace", ws::LEAVE)
+                    .enabled(open)
+                    .keywords("exit close single server"),
+                Command::action("view.workspace.delete", G, "Delete workspace…", ws::DELETE)
+                    .enabled(open),
+                Command::new(
+                    "view.workspace.choose_slot",
+                    G,
+                    "Choose session for this slot…",
+                    Intent::SlotPicker(self.slots.focused),
+                )
+                .enabled(open),
+            ]);
+            rows.extend(self.workspace_goto_rows().into_iter().map(|(n, name, id)| {
+                let here = self.slots.workspace_id() == Some(id.as_str());
+                Command::new(
+                    format!("view.workspace.goto.{n}"),
+                    G,
+                    format!("Go to workspace {n}: {name}"),
+                    Intent::GotoWorkspace(n, id),
+                )
+                .detail(if here { "Open" } else { "" })
+            }));
+        }
+        rows.extend([
             Command::action(
                 "view.full_screen",
                 G,
@@ -1246,7 +1383,7 @@ impl Workspace {
             )
             .enabled(zoom != 100)
             .keywords("scale size"),
-        ];
+        ]);
         rows.extend(
             [
                 "view.font.increase",

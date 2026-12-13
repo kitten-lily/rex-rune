@@ -27,6 +27,7 @@ pub mod platform;
 pub mod ports;
 pub mod program_resume;
 pub mod settings;
+pub mod slots;
 pub mod ssh;
 pub mod tailnet;
 pub mod terminal;

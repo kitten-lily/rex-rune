@@ -186,7 +186,7 @@ pub fn is_light(color: u32) -> bool {
 /// in `src/app/dracula_pro.rs` keeps them equal.
 pub const KEYCAP_FILL: f32 = 0.07;
 pub const KEYCAP_LIT: f32 = 0.12;
-pub const SELECTION_FILL: f32 = 0.18;
+pub const SELECTION_FILL: f32 = 0.16;
 
 /// The chrome palette for a dark source, or why it can't have one. It applies every
 /// legibility rule the app's palette test checks, so a theme that would fail one gets no

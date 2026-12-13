@@ -76,11 +76,50 @@ pub fn default_title(window: &session::Window) -> bool {
 /// What a tab is called: its chosen name, or for a default label, its focused program's
 /// terminal title (or generated program and directory, when preferred).
 pub fn tab_name(model: &HostModel, window: &session::Window, generated: bool) -> String {
-    let label = window.label.as_deref().filter(|l| !l.is_empty());
-    let title = default_title(window)
-        .then(|| focused_block(window).and_then(|b| model.shown_title(b, generated)))
-        .flatten();
-    title.as_deref().or(label).unwrap_or("Terminal").to_owned()
+    tab_name_or(model, window, generated, || {
+        window
+            .label
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or("Terminal")
+            .to_owned()
+    })
+}
+
+/// The global inventory can give an untitled shell a name from its session.
+pub(super) fn tab_name_or(
+    model: &HostModel,
+    window: &session::Window,
+    generated: bool,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    if !default_title(window) {
+        return window.label.clone().expect("explicit tab label");
+    }
+    focused_block(window)
+        .and_then(|b| model.shown_title(b, generated))
+        .map(Cow::into_owned)
+        .unwrap_or_else(fallback)
+}
+
+fn default_pane_label(block: &session::LayerBlock) -> bool {
+    block.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+        && block.label.as_deref().is_none_or(|l| {
+            l.is_empty() || block.flavor.as_deref().and_then(|f| f.rsplit('.').next()) == Some(l)
+        })
+}
+
+/// Only a chosen label on the focused pane can stand in for a missing tab title.
+pub(super) fn focused_pane_label(window: &session::Window) -> Option<&str> {
+    let id = focused_block(window)?;
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(id) && !default_pane_label(b))?
+        .label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
 }
 
 /// A terminal pane's label is still the server's default: missing, or its flavor's last word.
@@ -164,7 +203,6 @@ impl PaneProgram {
     }
 }
 
-#[cfg(test)]
 impl TabActivity {
     /// The focused pane's icon.
     pub fn icon(&self) -> &'static ProgramIcon {
@@ -422,6 +460,19 @@ fn finished(before: ProgramState, now: ProgramState) -> bool {
 impl Workspace {
     /// The tab this window shows, whether or not the window has focus.
     pub fn tab_in_front(&self, index: usize, session: &str, window: &str) -> bool {
+        if self.slots.in_workspace() {
+            return self
+                .slots
+                .leaves
+                .iter()
+                .filter_map(|s| self.slot_ctx(Some(s.id)))
+                .any(|cx| {
+                    cx.host == index
+                        && cx.model.connected
+                        && cx.session == Some(session)
+                        && cx.window.and_then(|w| w.window_id.as_deref()) == Some(window)
+                });
+        }
         let model = &self.hosts[index].model;
         index == self.active
             && model.selected.as_deref() == Some(session)
@@ -437,6 +488,7 @@ impl Workspace {
     /// the user now sees, and notify about live changes in panes they can't see. A pane seen
     /// for the first time, including one that closed and came back, is only a baseline.
     pub fn track_activity(&mut self, index: usize) {
+        self.track_activity_times_at(index, std::time::Instant::now());
         let id = self.hosts[index].id;
         let epoch = self.hosts[index].model.activity_epoch;
         if self.activity_epochs.insert(id, epoch) != Some(epoch) {
@@ -753,6 +805,9 @@ impl Workspace {
     /// whatever now sits where it was: its tab is shown if it still exists, with a notice.
     pub fn open_note(&mut self, target: NoteTarget, token: Option<String>, tx: &mut Tx) {
         self.handle.activate(token.unwrap_or_default());
+        self.show_noted_tab(target, tx);
+    }
+    pub(super) fn show_noted_tab(&mut self, target: NoteTarget, tx: &mut Tx) {
         self.close_notifications(target.clone());
         let Some(index) = self.host_index(target.host) else {
             self.inform("That pane has closed.");
@@ -873,6 +928,7 @@ impl Workspace {
     }
 
     /// Whether `window` on the active host shows "Done" until seen.
+    #[cfg(test)]
     pub fn unseen(&self, window: &str) -> bool {
         self.unseen_on(self.active, window)
     }
@@ -941,6 +997,40 @@ pub struct PaneTrack {
 
 /// Each pane's activity when last synced, by host and block.
 pub type PaneStates = HashMap<(HostId, String), PaneTrack>;
+
+impl Workspace {
+    pub(super) fn collapsed_word(&self, host: usize) -> Option<(Cow<'static, str>, u32, String)> {
+        let m = &self.hosts[host].model;
+        if !m.connected {
+            return None;
+        }
+        m.sessions
+            .iter()
+            .filter_map(|s| m.views.get(&s.session_id))
+            .flat_map(|v| &v.windows)
+            .filter_map(|tab| {
+                let id = tab.window_id.as_deref()?;
+                if self.tab_muted(host, id) {
+                    return None;
+                }
+                let activity = tab_activity(m, tab);
+                let (word, tone) = shown_word(
+                    &self.settings.notifications,
+                    &activity,
+                    self.unseen_on(host, id),
+                    self.bell_on(host, id),
+                )?;
+                let rank = match activity.state {
+                    ProgramState::Blocked => 0,
+                    ProgramState::Error => 1,
+                    _ => 2,
+                };
+                Some((rank, word, tone, tab_name(m, tab, self.generated_titles())))
+            })
+            .min_by_key(|r| r.0)
+            .map(|(_, word, tone, name)| (word, tone, name))
+    }
+}
 
 #[cfg(test)]
 mod tests {

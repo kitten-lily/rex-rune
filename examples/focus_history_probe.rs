@@ -168,7 +168,11 @@ fn exercise(endpoint: &str, max_api_revision: u32) -> Result<()> {
     let host = HostConnection::spawn_with_max_revision(
         endpoint.to_owned(),
         None,
-        Some(("fh-s1".into(), Some("/bin/sh".into()))),
+        Some(rex_rune::connection::NewSession {
+            label: Some("fh-s1".into()),
+            shell: Some("/bin/sh".into()),
+            ..Default::default()
+        }),
         None,
         false,
         None,

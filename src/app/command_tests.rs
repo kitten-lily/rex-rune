@@ -109,6 +109,7 @@ const IDS: &[&str] = &[
     "view.activity.by_session",
     "view.activity.by_priority",
     "view.tab_position",
+    "view.tabs_by_state",
     "view.pane_density",
     "view.toolbar",
     "view.full_screen",
@@ -268,8 +269,23 @@ fn the_command_list_is_pinned_and_shown_whole() {
 }
 
 #[test]
+fn filtering_sidebar_hosts_opens_a_followup_from_commands() {
+    let (mut ws, ..) = fixture();
+    search(&mut ws, "Filter sidebar hosts");
+    let entries = ws.entries();
+    assert_eq!(entries[0].id.as_deref(), Some("host.filter"));
+    assert!(entries[0].followup);
+    ws.submit(&mut rune::Tx::default());
+    assert!(matches!(
+        ws.panel.as_ref().map(|p| &p.kind),
+        Some(PanelKind::HostFilter)
+    ));
+}
+
+#[test]
 fn every_registered_action_has_a_row_or_a_stated_reason() {
     let (mut ws, ..) = fixture();
+    ws.settings.experimental.multi_server_workspaces = true;
     ws.picker(false);
     let listed: std::collections::HashSet<&str> = ws
         .commands()
@@ -404,7 +420,7 @@ fn a_search_is_one_list_with_the_best_match_first() {
     search(&mut ws, "quit");
     assert_eq!(labels(&ws), ["Close app"]);
     search(&mut ws, "view");
-    assert_eq!(labels(&ws).len(), 18, "every View command");
+    assert_eq!(labels(&ws).len(), 19, "every View command");
     // A shortcut is found as typed, not by its letters.
     search(&mut ws, "ctrl shift d");
     // The exact D shortcut ranks ahead of the Down prefix.
@@ -1028,7 +1044,7 @@ fn commands_close_exact_targets_without_asking_under_never() {
         assert!(
             matches!(
                 first.try_recv(),
-                Ok(HostCommand::Close { kind: actual, payload: sent, epoch })
+                Ok(HostCommand::Close { kind: actual, payload: sent, epoch, undo_for_secs: None })
                     if actual == kind && sent == payload && epoch == expected_epoch
             ),
             "{id}"
@@ -1174,6 +1190,29 @@ fn view_commands_name_the_change_they_make() {
     assert_eq!(label(&ws, "view.sidebar"), "Hide sidebar");
     choose(&mut ws, "view.tab_position");
     assert!(!ws.settings.vertical_tabs);
+
+    assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by state");
+    choose(&mut ws, "view.tabs_by_state");
+    assert!(ws.by_state());
+    assert_eq!(label(&ws, "view.tabs_by_state"), "List tabs by session");
+    assert_eq!(label(&ws, "session.switch"), "Find a terminal…");
+    assert_eq!(command(&ws, "session.switch").entry.detail, "Ctrl K");
+    assert!(command(&ws, "session.switcher").entry.keys.is_empty());
+    choose(&mut ws, "session.switch");
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Terminals
+    ));
+    ws.close_panel(&mut rune::Tx::default());
+    choose(&mut ws, "session.switcher");
+    assert!(matches!(
+        ws.panel.as_ref().unwrap().kind,
+        PanelKind::Picker(true)
+    ));
+    ws.close_panel(&mut rune::Tx::default());
+    choose(&mut ws, "view.tabs_by_state");
+    assert!(!ws.by_state() && ws.sidebar_tabs());
+    assert_eq!(label(&ws, "session.switch"), "Switch session…");
 
     assert_eq!(label(&ws, "view.pane_density"), "Use compact panes");
     choose(&mut ws, "view.pane_density");
@@ -1364,6 +1403,7 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
     let HostCommand::Action {
         generation,
         request,
+        window: rex_rune::connection::ActionWindow::Session,
     } = &sent[0]
     else {
         panic!("not an action");
@@ -1398,7 +1438,7 @@ fn a_server_action_runs_once_on_its_host_for_the_pane_on_screen() {
 }
 
 #[test]
-fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
+fn the_list_shows_thirteen_rows_and_scrolls_to_the_rest() {
     let (ws, ..) = fixture();
     // The app's poll hook reveals the selection as it moves.
     let mut rt = polled_runtime_at(ws, (1440., 1000.));
@@ -1419,9 +1459,13 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     let viewport = rect(&rt, "results-scroll");
     assert_eq!(
         viewport[3].round(),
-        620.,
-        "twenty 31 pt rows, with room to spare"
+        399.,
+        "22 pt heading, thirteen 28 pt rows and thirteen 1 pt gaps"
     );
+    let last = rect(&rt, "entry:12");
+    assert_eq!(last[3], 28.);
+    assert_eq!(last[1] + last[3], viewport[1] + viewport[3]);
+    assert!(rect(&rt, "entry:13")[1] >= viewport[1] + viewport[3]);
     let content = rect(&rt, "results");
     assert!(
         content[3] > viewport[3] * 2.,
@@ -1449,7 +1493,7 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
     assert!(
         words
             .iter()
-            .any(|w| w == "More below: Pane · Host · View · App"),
+            .any(|w| w == "More below: Tab · Pane · Host · View · App"),
         "the hint names the groups further down: {words:?}"
     );
     let new_tab = rt
@@ -1458,12 +1502,26 @@ fn the_list_shows_about_twenty_rows_and_scrolls_to_the_rest() {
         .iter()
         .position(|e| e.label == "New tab")
         .expect("a New tab row");
+    assert!(rect(&rt, &format!("entry:{new_tab}"))[1] >= viewport[1] + viewport[3]);
+    rt.update(|s, _| s.select_row(new_tab));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|w| w == "More below: Pane · Host · View · App")
+    );
     let row = rect(&rt, &format!("entry:{new_tab}"));
     assert!(
         row[1] + row[3] <= viewport[1] + viewport[3],
         "Tab's first row is on screen, so Tab is not named as below: {row:?}"
     );
 
+    rt.update(|s, _| s.select_row(0));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
     // Down from the last row on screen scrolls the next one into view.
     for _ in 0..25 {
         rt.key(KeyEvent {

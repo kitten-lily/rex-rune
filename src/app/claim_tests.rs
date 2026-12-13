@@ -48,6 +48,7 @@ fn show(ws: &mut Workspace, window: &str, index: usize) {
         .insert(
             "s".into(),
             LocalTab {
+                choice_seq: 0,
                 window_id: window.into(),
                 index,
             },

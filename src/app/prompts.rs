@@ -208,6 +208,7 @@ pub struct ActivePrompt {
     pub selected: usize,
     /// Scroll the selected pick row into view on the next poll commit.
     pub reveal: bool,
+    list_height: f32,
     /// Checked item IDs in `Pick { multiple: true }`; survives filtering.
     pub checked: HashSet<String>,
     /// Inline rejection reason from `ReplyRejected` (`bad_request` / `RequestTooLarge`).
@@ -249,6 +250,7 @@ impl ActivePrompt {
             edit,
             selected: 0,
             reveal: false,
+            list_height: 0.,
             checked,
             error: None,
             char_limit_hit: false,
@@ -1061,7 +1063,7 @@ pub(super) const CHIP_FLOOR: f32 = 48.;
 
 /// Waiting prompt toolbar chip, styled in `WARNING` at 28 pt height.
 /// Returns `None` when no prompt is waiting.
-pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
+pub fn chip(s: &Workspace, narrow: bool, floor: f32) -> Option<El> {
     let waiting = s.waiting_prompts();
     if waiting.is_empty() {
         return None;
@@ -1100,16 +1102,20 @@ pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
             .help(help)
             .h(28.)
             .shrink()
-            .min_w(CHIP_FLOOR)
-            .max_w(if narrow { 116. } else { 185. })
+            .min_w(floor)
+            .max_w(if narrow && super::toolbar::has_tab_track(s) {
+                116.
+            } else {
+                220.
+            })
             .px(8.)
             .gap(5.)
             .center_y()
-            .radius(10.)
+            .radius(8.)
             .continuous_corners()
             .fill(rgb(warning()).alpha(0.12))
             .border(1., rgb(warning()).alpha(0.42))
-            .hover(rgb(warning()).alpha(0.20))
+            .hover(rgb(warning()).alpha(0.08))
             .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.open_oldest_waiting_prompt();
                 tx.instant();
@@ -1118,7 +1124,7 @@ pub fn chip(s: &Workspace, narrow: bool) -> Option<El> {
                 text(text_label)
                     .key("prompt-chip-label")
                     .font(medium(11.5))
-                    .color(rgb(warning()))
+                    .color(rgb(palette().warning_on_chip))
                     .truncate()
                     .shrink(),
             ),
@@ -1140,7 +1146,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
     let (host_label, host_endpoint, host_icon) = match s.host_index(active.host) {
         Some(idx) => (
             s.settings.hosts[idx].label.clone(),
-            s.settings.hosts[idx].endpoint.clone(),
+            super::server_page::address(&s.settings.hosts[idx].endpoint).unwrap_or_default(),
             s.host_icon(idx),
         ),
         None => ("host".into(), String::new(), &SERVER),
@@ -1163,7 +1169,11 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                 .center()
                 .child(glyph(host_icon, 15., rgb(muted()))),
         )
-        .child(text("Question from").font(ui(12.)).color(rgb(muted())))
+        .child(
+            text("Question from")
+                .font(ui(12.))
+                .color(rgb(muted_on_popover())),
+        )
         .child(
             text(host_label.clone())
                 .key("prompt-host-label")
@@ -1180,15 +1190,15 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         .role("button")
         .label("Cancel question")
         .help("Cancel question")
-        .size(24., 24.)
+        .size(28., 28.)
         .center()
-        .radius(8.)
-        .hover(tint(0.08))
+        .radius(6.)
+        .hover(tint(0.10))
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .tab_index(-1)
         .on_press(|s: &mut Workspace, tx: &mut Tx| s.cancel_open_prompt(Some(tx)))
-        .child(glyph(&CLOSE, 13., rgb(muted())));
+        .child(glyph(&CLOSE, 14., rgb(muted())));
     if active.sending {
         close_x = close_x.inert().opacity(0.45);
     }
@@ -1261,12 +1271,16 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
             .w_full()
             .gap(4.)
             .center_y()
-            .child(text("Asked by action").font(ui(12.)).color(rgb(muted())))
+            .child(
+                text("Asked by action")
+                    .font(ui(12.))
+                    .color(rgb(muted_on_popover())),
+            )
             .child(
                 text(action.clone())
                     .key("prompt-action-name")
                     .font(mono(12.))
-                    .color(rgb(muted()))
+                    .color(rgb(muted_on_popover()))
                     .truncate()
                     .help_when_truncated(action.clone())
                     .shrink(),
@@ -1274,7 +1288,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         None => row().key("prompt-source").w_full().child(
             text("Asked by a script on this host")
                 .font(ui(12.))
-                .color(rgb(muted())),
+                .color(rgb(muted_on_popover())),
         ),
     };
 
@@ -1307,8 +1321,9 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                 .placeholder
                 .clone()
                 .unwrap_or_else(|| "Type an answer…".into());
-            let mut field_col = col().w_full().gap(6.).child(
+            let mut field_col = col().w_full().gap(6.).child(dialogs::input_well(
                 TextInput::new(&active.edit)
+                    .plain()
                     .placeholder(placeholder)
                     .text_style(ui(13.))
                     .height(34.)
@@ -1319,13 +1334,13 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                     .build(k)
                     .key("prompt-input")
                     .tab_index(1),
-            );
+            ));
             if active.char_limit_hit {
                 field_col = field_col.child(
                     text("Maximum 4,096 characters reached.")
                         .key("prompt-limit-hint")
                         .font(ui(12.))
-                        .color(rgb(warning())),
+                        .color(rgb(warning_on_tint())),
                 );
             }
             body = body.child(field_col);
@@ -1353,17 +1368,8 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                 .placeholder
                 .clone()
                 .unwrap_or_else(|| "Filter options…".into());
-            let mut filter_row = row()
-                .key("prompt-filter-row")
-                .w_full()
-                .h(34.)
-                .px(2.)
-                .center_y()
-                .radius(8.)
-                .continuous_corners()
-                .fill(tint(0.045))
-                .border(1., tint(0.1))
-                .child(
+            let mut filter_row =
+                dialogs::input_well(row().key("prompt-filter-row").px(2.).center_y()).child(
                     TextInput::new(&active.edit)
                         .placeholder(placeholder)
                         .leading_icon(&SEARCH)
@@ -1391,18 +1397,25 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                     ))
                     .key("prompt-count")
                     .font(ui(11.5))
-                    .color(rgb(muted()))
+                    .color(rgb(muted_on_card_inset()))
                     .pr(10.),
                 );
             }
 
-            let avail_list_h = (max_h - 44. - base_reserve - title_shown).max(min_list);
+            let reserve: f32 =
+                if compact_h { 228. } else { 246. } + if has_error { 50. } else { 0. };
+            let avail_list_h =
+                (max_h - 44. - reserve.max(base_reserve + title_shown + 4.)).max(min_list);
             let natural_h = if rows.is_empty() {
                 row_h
             } else {
                 heights.iter().take(PICK_MAX_VISIBLE_ROWS).sum()
             };
-            let list_h = natural_h.min(avail_list_h);
+            let list_h = if heights.iter().all(|h| *h == row_h) {
+                natural_h.min((avail_list_h / row_h).floor() * row_h)
+            } else {
+                natural_h.min(avail_list_h)
+            };
             let total_h: f32 = heights.iter().sum();
             let overflow = total_h > list_h + 1.;
 
@@ -1422,7 +1435,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                 "No matching options."
                             })
                             .font(ui(12.5))
-                            .color(rgb(muted())),
+                            .color(rgb(muted_on_popover())),
                         ),
                 );
             } else {
@@ -1433,6 +1446,11 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                             let label = format!("Use \"{typed}\"");
                             list_row(
                                 Row {
+                                    wrap: false,
+                                    actions_width: 0.,
+                                    search_focused: false,
+                                    activity: None,
+                                    tone: None,
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     program: None,
@@ -1446,7 +1464,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     keys: &[],
                                     height: row_h,
                                     check: None,
-                                    followup: false,
+                                    chevron: None,
                                     enabled: true,
                                     danger: false,
                                     selected,
@@ -1454,7 +1472,6 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
                                     // The owner's own typed answer, already in the field.
-                                    wrap: false,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {
@@ -1471,6 +1488,11 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                             };
                             list_row(
                                 Row {
+                                    wrap: true,
+                                    actions_width: 0.,
+                                    search_focused: false,
+                                    activity: None,
+                                    tone: None,
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     program: None,
@@ -1484,14 +1506,13 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                                     keys: &[],
                                     height: heights[row_index],
                                     check: checked,
-                                    followup: false,
+                                    chevron: None,
                                     enabled: true,
                                     danger: false,
                                     selected,
                                     actions: None,
                                     columns: None,
                                     hover_select: Some(Workspace::select_prompt_row),
-                                    wrap: true,
                                 },
                                 row_index,
                                 move |s: &mut Workspace, tx: &mut Tx| {
@@ -1508,6 +1529,15 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
             let mut scroller = col()
                 .key("prompt-list")
                 .role("listbox")
+                .on_layout_tx(|s: &mut Workspace, [_, _, _, h], tx| {
+                    // A one-point resize can cost a whole row. Only follow a shrink:
+                    // scrolling by hand must not snap back to the keyboard selection.
+                    if let Some(active) = s.prompts.open_prompt_mut()
+                        && h < std::mem::replace(&mut active.list_height, h)
+                    {
+                        tx.scroll_into_view(format!("prompt-row:{}", active.selected));
+                    }
+                })
                 .w_full()
                 .h(list_h)
                 .scroll(ScrollSpec {
@@ -1544,7 +1574,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
             text(error.clone())
                 .key("prompt-error")
                 .font(ui(13.))
-                .color(rgb(danger()))
+                .color(rgb(danger_on_popover()))
                 .wrap()
                 .max_lines(2)
                 .help_when_truncated(error.clone()),
@@ -1561,7 +1591,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
         text(footnote_text)
             .key("prompt-footnote")
             .font(ui(12.))
-            .color(rgb(muted()))
+            .color(rgb(muted_on_popover()))
             .wrap(),
     );
 

@@ -755,6 +755,91 @@ fn session_select_can_follow_picker_dismissal_in_the_same_update() {
     );
 }
 
+/// #314: a shortcut runs a Lua action that opens a picker, and the picker's script selects a
+/// session as soon as the person chooses. The shortcut's own key reached no terminal, so it
+/// is not typing that navigation waits out, while it still counts for the prompt idle rule.
+#[test]
+fn a_picker_opened_by_a_shortcut_can_select_a_session_at_once() {
+    use rexrs::api::client::{Binding, InspectResponseAction, KeymapResponse};
+    let (mut ws, rxs) = connected_ws(1);
+    ws.settings.hosts[0].remote_control = true;
+    ws.hosts[0].connection.model.lock().unwrap().selected = None;
+    let reply = KeymapResponse {
+        bindings: vec![Binding::new(["ctrl+j"], "pick_session")],
+        actions: vec![InspectResponseAction::new("pick_session").kind("lua")],
+        ..Default::default()
+    };
+    let keymap = Arc::new(rex_rune::connection::keymap::Snapshot {
+        generation: ws.keymap_generation,
+        resolved: rex_rune::keymap::Resolved::from_server(
+            &reply,
+            &ws.settings.shortcut_file.overrides,
+        ),
+        reply,
+    });
+    ws.hosts[0].connection.model.lock().unwrap().keymap = Some(keymap);
+    let mut rt = runtime(ws);
+    rt.update(|s, tx| s.sync(0, tx));
+    rxs[0].drain();
+
+    // The shortcut: the action goes to the server and no terminal gets the key.
+    rt.key(KeyEvent {
+        key: Key::Command('j'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1. / 60.);
+    assert!(
+        rxs[0].try_iter().any(|command| matches!(
+            command,
+            HostCommand::Action { request, .. } if request.action == "pick_session"
+        )),
+        "the shortcut ran the server's action"
+    );
+    let pressed = rt.state.last_keypress.expect("the shortcut is activity");
+    assert!(rt.state.last_terminal_input.is_none());
+    assert!(
+        !rt.state
+            .can_auto_open_prompt(0, pressed + IDLE_DELAY - Duration::from_millis(1)),
+        "another script's prompt still waits out the shortcut"
+    );
+
+    // The action's script opens its picker while the action is in flight.
+    {
+        let mut model = rt.state.hosts[0].connection.model.lock().unwrap();
+        model.actions_in_flight = 1;
+        let epoch = model.connection_epoch;
+        model.prompt_events.push_back(PromptEvent {
+            epoch,
+            kind: PromptEventKind::Requested(pick_prompt(
+                "picker",
+                "Pick session",
+                false,
+                false,
+                vec![pick_item("s", "Session", None, None, None, false)],
+            )),
+        });
+    }
+    rt.update(|s, tx| s.sync(0, tx));
+    rt.frame(1. / 60.);
+    assert!(rt.state.is_prompt_open());
+
+    // The person chooses at once: the script is answered and selects the session.
+    dismiss_and_request(
+        &mut rt,
+        "picker",
+        "session.select",
+        serde_json::json!({"session_id": "s"}),
+    );
+    rt.update(|s, tx| s.sync(0, tx));
+    assert!(
+        navigated(&rxs[0]),
+        "session.select must not wait out the shortcut that opened the picker"
+    );
+}
+
 #[test]
 fn session_select_can_follow_input_prompt_dismissal_in_the_same_update() {
     let (mut ws, rxs) = connected_ws(1);
@@ -1089,71 +1174,85 @@ fn zero_pty_leaks_and_remote_performs_refused_while_prompt_is_open() {
 /// each button the layout names stays in the window, and the chips clear the bar's own.
 #[test]
 fn waiting_chip_and_a_mode_leave_every_window_button_inside_640() {
-    use crate::app::platform::chrome::buttons::ButtonLayout;
     for layout in [
         "appmenu:minimize,maximize,close",
         "close,minimize,maximize:appmenu",
         "close:minimize,maximize",
     ] {
-        let (mut ws, _rxs) = connected_ws(1);
-        ws.window_buttons = ButtonLayout::parse(layout);
-        // Two tabs on the track, which keeps its arrows' width whatever else is in the bar.
-        let (tabbed, _rx) = tabbed_workspace("split");
-        let view = tabbed.hosts[0].model.views["s"].clone();
-        ws.hosts[0]
-            .connection
-            .model
-            .lock()
-            .unwrap()
-            .views
-            .insert("s".into(), view);
-        ws.picker(false);
-        push_prompt_event(
-            &mut ws,
-            0,
-            PromptEventKind::Requested(input_prompt("w1", "Enter release notes")),
-        );
-        ws.close_panel(&mut Tx::default());
-        ws.enter_key_mode("resize", false);
-        let mut rt = runtime_at(ws, (640., 480.));
-        for _ in 0..60 {
-            rt.frame(1. / 60.);
+        for hidden in [false, true] {
+            waiting_chip_and_mode_at_640(layout, hidden);
         }
-        let rect = super::pane_verb_tests::rect;
-        assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{layout}");
-        assert!(has(&rt, "tab-track"), "{layout}: the tabs share the bar");
-        for key in [
-            "identity",
-            "commands",
-            "settings",
-            "minimize-app",
-            "maximize-app",
-            "close-app",
-        ] {
-            let r = rect(&rt, key);
-            assert!(
-                r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= 640.5,
-                "{layout}: {key} stays in the window: {r:?}"
-            );
-        }
-        let (chip, mode, drag) = (
-            rect(&rt, "prompt-chip"),
-            rect(&rt, "mode-chip"),
-            rect(&rt, "title-drag"),
-        );
+    }
+}
+
+fn waiting_chip_and_mode_at_640(layout: &str, hidden: bool) {
+    use crate::app::platform::chrome::buttons::ButtonLayout;
+    let (mut ws, _rxs) = connected_ws(1);
+    ws.window_buttons = ButtonLayout::parse(layout);
+    ws.settings.interface.hide_toolbar_buttons = hidden;
+    // Two tabs on the track, which keeps its arrows' width whatever else is in the bar.
+    let (tabbed, _rx) = tabbed_workspace("split");
+    let view = tabbed.hosts[0].model.views["s"].clone();
+    ws.hosts[0]
+        .connection
+        .model
+        .lock()
+        .unwrap()
+        .views
+        .insert("s".into(), view);
+    ws.picker(false);
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("w1", "Enter release notes")),
+    );
+    ws.close_panel(&mut Tx::default());
+    ws.enter_key_mode("resize", false);
+    let mut rt = runtime_at(ws, (640., 480.));
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    let rect = super::pane_verb_tests::rect;
+    assert!(has(&rt, "prompt-chip") && has(&rt, "mode-chip"), "{layout}");
+    assert!(has(&rt, "tab-track"), "{layout}: the tabs share the bar");
+    let app_buttons = ["identity", "commands", "settings"];
+    for key in app_buttons {
+        assert_eq!(has(&rt, key), !hidden, "{layout}: {key}");
+    }
+    let window_buttons = ["minimize-app", "maximize-app", "close-app"];
+    for key in window_buttons
+        .into_iter()
+        .chain(app_buttons.into_iter().filter(|_| !hidden))
+    {
+        let r = rect(&rt, key);
         assert!(
-            chip[2] >= 47.5 && mode[2] >= 39.5,
-            "{layout}: {chip:?} {mode:?}"
-        );
-        assert!(
-            chip[0] + chip[2] <= drag[0] + 0.5 && drag[2] >= 47.5,
-            "{layout}: the chip leaves the drag space whole: {chip:?} {drag:?}"
-        );
-        assert!(
-            drag[0] + drag[2] <= rect(&rt, "commands")[0] + 0.5,
-            "{layout}: and the bar's own buttons clear: {drag:?}"
+            r[2] > 0. && r[0] >= -0.5 && r[0] + r[2] <= 640.5,
+            "{layout}: {key} stays in the window: {r:?}"
         );
     }
+    let (chip, mode, drag) = (
+        rect(&rt, "prompt-chip"),
+        rect(&rt, "mode-chip"),
+        rect(&rt, "title-drag"),
+    );
+    assert!(
+        chip[2] >= 47.5 && mode[2] >= 39.5,
+        "{layout}: {chip:?} {mode:?}"
+    );
+    assert!(
+        chip[0] + chip[2] <= drag[0] + 0.5 && drag[2] >= 47.5,
+        "{layout}: the chip leaves the drag space whole: {chip:?} {drag:?}"
+    );
+    let end = if hidden {
+        window_buttons
+            .iter()
+            .map(|key| rect(&rt, key)[0])
+            .filter(|x| *x > drag[0])
+            .fold(640., f32::min)
+    } else {
+        rect(&rt, "commands")[0]
+    };
+    assert!(drag[0] + drag[2] <= end + 0.5, "{layout}: {drag:?}");
 }
 
 #[test]
@@ -1785,6 +1884,150 @@ fn reply_rejected_while_typing_stays_waiting_chip_with_draft_and_error() {
         ws.prompts.open_prompt().unwrap().error.as_deref(),
         Some("Tag already exists.")
     );
+}
+
+#[test]
+fn prompt_lists_start_on_whole_rows_and_the_close_target_is_full_size() {
+    use super::pane_verb_tests::rect;
+    for size in [(640., 480.), (1024., 700.)] {
+        for subtitle in [None, Some("Second line")] {
+            let (mut ws, _rxs) = connected_ws(1);
+            let items = (0..20)
+                .map(|i| pick_item(&i.to_string(), "Node", subtitle, None, None, false))
+                .collect();
+            push_prompt_event(
+                &mut ws,
+                0,
+                PromptEventKind::Requested(pick_prompt(
+                    "full-rows",
+                    "Choose nodes",
+                    true,
+                    false,
+                    items,
+                )),
+            );
+            let mut rt = runtime_at(ws, size);
+            for _ in 0..30 {
+                rt.frame(1. / 60.);
+            }
+            let list = rect(&rt, "prompt-list");
+            let row = rect(&rt, "prompt-row:0");
+            let count = list[3] / row[3];
+            assert!(
+                count >= 3. && (count - count.round()).abs() < 0.01,
+                "{size:?} {list:?} {row:?}"
+            );
+            let close = rect(&rt, "prompt-close");
+            assert!(close[2] >= 28. && close[3] >= 28.);
+        }
+    }
+}
+
+#[test]
+fn shrinking_the_pick_list_one_point_keeps_the_selected_answer_visible() {
+    check_pick_resize(true);
+}
+
+#[test]
+fn single_pick_resize_submits_the_visible_answer_once() {
+    check_pick_resize(false);
+}
+
+fn check_pick_resize(multiple: bool) {
+    use super::pane_verb_tests::rect;
+    let (mut ws, rxs) = connected_ws(1);
+    let items = (0..20)
+        .map(|i| pick_item(&i.to_string(), "Node", None, None, None, false))
+        .collect();
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(pick_prompt(
+            "resize",
+            "Choose nodes",
+            multiple,
+            false,
+            items,
+        )),
+    );
+    let mut rt = polled_runtime_at(ws, (640., 485.));
+    for _ in 0..4 {
+        press(&mut rt, Key::Down);
+    }
+    for h in [485., 484.] {
+        rt.set_viewport((640., h), 1.);
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        let list = rect(&rt, "prompt-list");
+        let row = rect(&rt, "prompt-row:4");
+        assert_eq!(rt.state.prompts.open_prompt().unwrap().selected, 4);
+        assert_eq!(list[3], if h == 485. { 140. } else { 112. });
+        assert!(
+            row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3] + 0.1,
+            "{row:?} in {list:?}"
+        );
+    }
+    if !multiple {
+        make_submit_ready(&mut rt.state);
+        press(&mut rt, Key::Enter);
+        let replies = prompt_replies(&rxs[0]);
+        assert!(matches!(
+            replies.as_slice(),
+            [(_, call, PromptAnswer::Ids(ids))] if call == "resize" && ids == &["4"]
+        ));
+    }
+}
+
+#[test]
+fn hidden_toolbar_status_clears_a_top_right_notice_at_minimum() {
+    use super::key_mode_tests::{ctrl, with_modes};
+    use super::pane_verb_tests::rect;
+    let (mut ws, _rxs) = connected_ws(1);
+    ws.settings.hosts[0].label = "long workstation name".repeat(3);
+    ws.settings.interface.toolbar = ToolbarBehavior::Hidden;
+    ws.settings.pane_header = rex_rune::settings::PaneHeader::Hidden;
+    ws.settings.notice_position = rex_rune::settings::NoticePosition::TopRight;
+    ws.set_vertical_tabs(true);
+    ws.last_keypress = Some(Instant::now());
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("waiting", "Question")),
+    );
+    with_modes(&mut ws, false);
+    let mut rt = runtime_at(ws, (640., 480.));
+    ctrl(&mut rt, Code::KeyL, 'l');
+    rt.update(|s, _| s.inform("A long notice that takes the full width available in the corner"));
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
+    let mode = rect(&rt, "mode-chip");
+    let prompt = rect(&rt, "prompt-chip");
+    let stack = rect(&rt, "toasts");
+    assert!(mode[0] + mode[2] <= prompt[0] && mode[2] >= 56. && prompt[2] >= 48.);
+    assert!(
+        prompt[0] + prompt[2] + 5.5 <= stack[0] || prompt[1] + prompt[3] + 5.5 <= stack[1],
+        "{mode:?} {prompt:?} {stack:?}"
+    );
+}
+
+#[test]
+fn waiting_question_can_use_spare_space_without_losing_window_drag() {
+    use super::pane_verb_tests::rect;
+    let (mut ws, _rxs) = connected_ws(1);
+    ws.settings.hosts[0].label = "workstation with a long name".into();
+    ws.last_keypress = Some(Instant::now());
+    push_prompt_event(
+        &mut ws,
+        0,
+        PromptEventKind::Requested(input_prompt("waiting", "Question")),
+    );
+    let rt = runtime_at(ws, (640., 480.));
+    assert!(!has(&rt, "tab-track"));
+    let chip = rect(&rt, "prompt-chip");
+    assert!(chip[2] > 116. && chip[2] <= 220.5, "{chip:?}");
+    assert!(rect(&rt, "title-drag")[2] >= 47.5);
 }
 
 #[test]

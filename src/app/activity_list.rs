@@ -1,17 +1,20 @@
 //! The Activity view's model: one row per pane that has something to say, across hosts,
 //! ranked by how much it needs the user, with the subtasks its program reports.
+use super::{activity::tab_activity, terminals::Run, workspace::Workspace};
 use super::{
     activity::{self, TabActivity},
     program_icons::{ProgramIcon, program_icon},
     provided::{Entry, EntryKey},
     workspace::HostId,
 };
+use rex_rune::connection::activity::time::Age;
 use rex_rune::connection::{
     HostModel,
     activity::{ProgramState, StatusRecord, TERMINAL as TERMINAL_CREATOR},
 };
 use rex_rune::settings::ActivityGrouping;
 use std::collections::HashSet;
+use std::time::Instant;
 
 /// Where a row leads: the pane to focus.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,6 +458,234 @@ pub fn session_activity(model: &HostModel, session: &str) -> Option<(TabActivity
         })
         .count();
     Some((activity::view_activity(model, session)?, needing))
+}
+
+pub struct Presentation {
+    pub icon: &'static ProgramIcon,
+    pub place: String,
+    pub tone: u32,
+    pub elapsed: Option<Elapsed>,
+}
+
+pub struct TabTime {
+    pub(super) epoch: u64,
+    state: ProgramState,
+    age: Option<Age>,
+    pub(super) run: Run,
+}
+
+/// One cached window, with the position it occupies in its own session.
+pub(super) struct KnownTab<'a> {
+    pub host: usize,
+    pub session: &'a rexrs::api::session::Session,
+    pub window: &'a rexrs::api::session::Window,
+    pub id: &'a str,
+    pub position: usize,
+}
+
+pub struct Elapsed {
+    pub text: String,
+    pub label: String,
+}
+
+pub(super) fn elapsed(age: Age, state: ProgramState, now: Instant) -> Elapsed {
+    let seconds = age.elapsed(now).as_secs();
+    let (short, long) = if seconds < 60 {
+        ("now".into(), "less than a minute".into())
+    } else {
+        let (n, unit, suffix) = if seconds < 3600 {
+            (seconds / 60, "minute", "m")
+        } else if seconds < 86400 {
+            (seconds / 3600, "hour", "h")
+        } else {
+            (seconds / 86400, "day", "d")
+        };
+        (
+            format!("{n}{suffix}"),
+            format!("{n} {unit}{}", if n == 1 { "" } else { "s" }),
+        )
+    };
+    let state = match state {
+        ProgramState::Blocked => "waiting",
+        ProgramState::Error => "in error",
+        ProgramState::Working => "working",
+        ProgramState::Done => "done",
+        ProgramState::Idle => "idle",
+    };
+    if age.reported {
+        Elapsed {
+            text: format!("reported {short}"),
+            label: format!("Known {state} from a report {long} ago; state may have begun earlier"),
+        }
+    } else {
+        Elapsed {
+            text: short,
+            label: format!("Observed {state} for {long}"),
+        }
+    }
+}
+
+/// Oldest known current record in the winning group, or none when any record in that
+/// group has no known age: an exact-looking time from one pane must not stand for a tab
+/// whose other pane has been in the state for an unknown, perhaps longer, time. A
+/// completion latch without a matching Done record has no timestamp. Never let a progress
+/// change choose a new age.
+fn tab_age(
+    model: &HostModel,
+    session: &str,
+    id: &str,
+    state: ProgramState,
+    now: Instant,
+) -> Option<Age> {
+    let window = model
+        .views
+        .get(session)?
+        .windows
+        .iter()
+        .find(|w| w.window_id.as_deref() == Some(id))?;
+    window
+        .layers
+        .iter()
+        .flat_map(|l| &l.blocks)
+        .filter_map(|b| model.activity.get(b.block_id.as_deref()?))
+        .flat_map(|r| r.values())
+        .filter(|r| r.state == state)
+        .map(|r| r.age)
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max_by_key(|a| a.elapsed(now))
+}
+
+impl Workspace {
+    /// Follow the folded tab state even while the popup is closed. Otherwise an old
+    /// Working pane re-exposed by a blocked sibling finishing would look as though the
+    /// tab had been in Working throughout. This cache has no notification policy.
+    pub(super) fn track_activity_times_at(&mut self, index: usize, now: Instant) {
+        let host = &self.hosts[index];
+        let id = host.id;
+        let model = &host.model;
+        let mut next = Vec::new();
+        if model.connected {
+            for (session, view) in &model.views {
+                for window in &view.windows {
+                    let Some(window_id) = window.window_id.as_deref() else {
+                        continue;
+                    };
+                    let activity = tab_activity(model, window);
+                    let state = activity.state;
+                    let candidate = tab_age(model, session, window_id, state, now);
+                    let key = (id, window_id.to_owned());
+                    let previous = self
+                        .activity_times
+                        .get(&key)
+                        .filter(|t| t.epoch == model.activity_epoch);
+                    let age = match previous {
+                        // The tab's own clock, unless its records say something younger:
+                        // model wakes coalesce, so a tab can leave a state and return to
+                        // it between two of them, and the records then know better. With
+                        // no known record age there is nothing to show.
+                        Some(p) if p.state == state => match (p.age, candidate) {
+                            (Some(kept), Some(record)) => {
+                                Some(if record.elapsed(now) < kept.elapsed(now) {
+                                    record
+                                } else {
+                                    kept
+                                })
+                            }
+                            (_, record) => record,
+                        },
+                        Some(_) => candidate.map(|a| if a.reported { a } else { Age::live(now) }),
+                        None => candidate,
+                    };
+                    let run = Run::update(
+                        previous.map(|p| p.run),
+                        &activity,
+                        self.unseen_bells.contains(&key),
+                        now,
+                    );
+                    next.push((
+                        key,
+                        TabTime {
+                            epoch: model.activity_epoch,
+                            state,
+                            age,
+                            run,
+                        },
+                    ));
+                }
+            }
+        }
+        self.activity_times
+            .retain(|(h, _), _| *h != id && self.hosts.iter().any(|host| host.id == *h));
+        self.activity_times.extend(next);
+    }
+
+    pub(super) fn tab_clock(
+        &self,
+        index: usize,
+        session: &str,
+        id: &str,
+        state: ProgramState,
+        now: Instant,
+    ) -> Option<Age> {
+        let host = &self.hosts[index];
+        self.activity_times
+            .get(&(host.id, id.to_owned()))
+            .filter(|t| t.epoch == host.model.activity_epoch && t.state == state)
+            .map(|t| t.age)
+            .unwrap_or_else(|| tab_age(&host.model, session, id, state, now))
+    }
+
+    /// Saved host then server session/window order, including the sweep's background
+    /// views. Callers decide what to do with muted tabs. Nothing is fetched or seen.
+    pub(super) fn known_tabs(&self) -> impl Iterator<Item = KnownTab<'_>> {
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.model.connected)
+            .flat_map(|(host, h)| {
+                h.model
+                    .sessions
+                    .iter()
+                    .filter_map(move |session| {
+                        Some((session, h.model.views.get(&session.session_id)?))
+                    })
+                    .flat_map(move |(session, view)| {
+                        view.windows
+                            .iter()
+                            .enumerate()
+                            .filter_map(move |(i, window)| {
+                                Some(KnownTab {
+                                    host,
+                                    session,
+                                    window,
+                                    id: window.window_id.as_deref()?,
+                                    position: i + 1,
+                                })
+                            })
+                    })
+            })
+    }
+}
+impl Workspace {
+    pub fn choose_activity(&mut self, target: super::notify::NoteTarget, tx: &mut rune::Tx) {
+        let valid = self.host_index(target.host).is_some_and(|index| {
+            let model = &self.hosts[index].model;
+            model.connected
+                && model
+                    .views
+                    .get(&target.session)
+                    .is_some_and(|v| v.windows.iter().any(|w| w.window_id == target.window))
+        });
+        if valid {
+            // The notification path owns navigation and notification closing, without
+            // asking the desktop to raise a window that is already in front. Done/Bell
+            // clear only after the selected view is acknowledged, through track_activity.
+            self.show_noted_tab(target, tx);
+        } else {
+            self.inform("That tab is no longer available.");
+        }
+    }
 }
 
 #[cfg(test)]

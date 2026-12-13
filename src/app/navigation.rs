@@ -20,6 +20,9 @@ pub struct Pending {
     pub id: u64,
     pub deadline: Instant,
     pub dispatch_at: Option<Instant>,
+    /// True when started from a remote or returned server action: cannot focus a sibling slot
+    /// on completion or cross hosts inside a workspace.
+    pub remote: bool,
     /// The exact history occurrence to restore, remapped together with the cursor.
     origin: usize,
 }
@@ -34,6 +37,10 @@ pub struct History {
     serial: u64,
 }
 impl History {
+    pub fn recent(&self) -> impl Iterator<Item = &Visit> {
+        self.entries.iter().rev()
+    }
+
     fn observe(&mut self, visit: Visit) {
         if let Some(target) = &self.pending
             && (target.visit.host != visit.host
@@ -169,8 +176,8 @@ impl Workspace {
                 .and_then(|h| h.model.navigation_result);
             match result {
                 Some((id, false)) if id == pending.id => self.cancel_navigation(),
-                // The worker refreshed the view before reporting completion. Even if
-                // focus moved meanwhile, this request is finished, not waiting to time out.
+                // The worker has applied the visit. Even if focus moved meanwhile,
+                // this request is finished, not waiting to time out.
                 Some((id, true)) if id == pending.id => self.navigation.pending = None,
                 // Neither an unrelated notice nor a stale view acknowledges our request.
                 _ => return,
@@ -214,7 +221,8 @@ impl Workspace {
             .get(self.navigation.origin())
             .cloned();
         self.navigation.cancel();
-        if let Some(host) = origin.and_then(|v| self.host_index(v.host))
+        if !self.slots.in_workspace()
+            && let Some(host) = origin.and_then(|v| self.host_index(v.host))
             && host != self.active
         {
             self.active = host;
@@ -274,6 +282,7 @@ impl Workspace {
             id: self.navigation.serial,
             deadline: now + timeout,
             dispatch_at: defer.then_some(now + SETTLE),
+            remote: self.remote_dispatch.is_some(),
             origin,
         });
         if defer {
@@ -291,10 +300,49 @@ impl Workspace {
         let visit = pending.visit.clone();
         let id = pending.id;
         let deadline = pending.deadline;
+        let remote = pending.remote;
         let Some(host) = self.host_index(visit.host) else {
             self.navigation.cancel();
             return;
         };
+        if self.slots.in_workspace() {
+            if remote {
+                // A remote or returned server action stays within the focused slot's host.
+                if self
+                    .slots
+                    .get(self.slots.focused)
+                    .is_none_or(|slot| slot.host != visit.host)
+                {
+                    self.navigation.cancel();
+                    return;
+                }
+            } else {
+                // In a workspace: a tab a slot already shows is focused there, another tab of
+                // the focused slot's session goes into that slot, and anything else is one
+                // server's view again.
+                let resolved = self.resolve_visit(&visit);
+                if let Some(slot) = self
+                    .slots
+                    .leaves
+                    .iter()
+                    .find(|slot| self.slot_visit(slot.id).as_ref() == Some(&resolved))
+                    .map(|slot| slot.id)
+                {
+                    self.navigation.pending = None;
+                    self.focus_slot(slot, tx);
+                    return;
+                }
+                if self.slots.get(self.slots.focused).is_some_and(|slot| {
+                    slot.host == visit.host && slot.session.as_ref() == Some(&visit.session)
+                }) {
+                    self.navigation.pending = None;
+                    self.visit_slot(self.slots.focused, visit, tx);
+                    self.commit_canvas();
+                    return;
+                }
+                self.exit_to_server(false, tx);
+            }
+        }
         if self.ports_target().is_some_and(|target| {
             target.host != visit.host || target.session.as_deref() != Some(&visit.session)
         }) || self.program_resume_target().is_some_and(|target| {
@@ -302,11 +350,15 @@ impl Workspace {
         }) {
             self.close_panel(tx);
         }
-        self.active = host;
+        if !self.slots.in_workspace() {
+            self.active = host;
+        }
         self.drag = None;
         self.layer_drag = None;
         self.settings.hosts[host].collapsed = false;
-        self.update_visibility();
+        if !self.slots.in_workspace() {
+            self.update_visibility();
+        }
         if !self.hosts[host].model.connected {
             // An explicit offline selection is a preference for the next bootstrap,
             // not a focus request to reject and bounce back from. Preserve Select's
@@ -334,6 +386,29 @@ impl Workspace {
         self.save();
         self.update_title(tx);
         tx.wake_after(TIMEOUT);
+    }
+
+    pub(super) fn settle_slot_navigation(&mut self, index: usize, tx: &mut Tx) {
+        if !self.slots.in_workspace() {
+            return;
+        }
+        let host = &self.hosts[index];
+        let Some(pending) = self.navigation.pending.as_ref().filter(|p| {
+            host.id == p.visit.host && host.model.navigation_result == Some((p.id, true))
+        }) else {
+            return;
+        };
+        let visit = pending.visit.clone();
+        self.navigation.pending = None;
+        // A reply may be late. A server never changes which host a slot belongs to.
+        if self
+            .slots
+            .get(self.slots.focused)
+            .is_some_and(|slot| slot.host == visit.host)
+            && self.slot_collision(self.slots.focused, &visit).is_none()
+        {
+            self.visit_slot(self.slots.focused, visit, tx);
+        }
     }
 
     pub fn navigate_history(&mut self, direction: isize, tx: &mut Tx) {
@@ -486,15 +561,22 @@ impl Workspace {
             |index| (index as isize + direction).rem_euclid(tabs.len() as isize) as usize,
         );
         let visit = tabs[next].clone();
-        // Same-session focus remains immediate. Crossing sessions/hosts settles for
-        // 150 ms so key repeat never attaches every session passed along the way.
-        let defer = self
+        // Once a repeat crosses an unopened session, wait for the last key as before.
+        // A cached layout alone does not mean this connection has joined the session.
+        let crossing = visit.host != self.hosts[self.active].id
+            || self.model().selected.as_ref() != Some(&visit.session);
+        let settling = self
             .navigation
             .pending
             .as_ref()
-            .is_some_and(|p| p.dispatch_at.is_some())
-            || visit.host != self.hosts[self.active].id
-            || self.model().selected.as_ref() != Some(&visit.session);
+            .is_some_and(|p| p.dispatch_at.is_some());
+        let defer = settling
+            || crossing
+                && self.host_index(visit.host).is_none_or(|index| {
+                    let model = &self.hosts[index].model;
+                    !model.attached.contains(&visit.session)
+                        || model.background_views.contains(&visit.session)
+                });
         let origin = self.navigation.origin();
         self.begin_navigation(visit, origin, defer, TIMEOUT, tx);
     }
@@ -523,6 +605,7 @@ mod tests {
             id: 1,
             deadline: Instant::now() + TIMEOUT,
             dispatch_at: None,
+            remote: false,
             origin: 2,
         });
         h.observe(visit("c"));
@@ -566,6 +649,7 @@ mod tests {
                     id: 1,
                     deadline: Instant::now() + TIMEOUT,
                     dispatch_at: None,
+                    remote: false,
                     origin,
                 });
                 h.retain(|v| v.window.as_deref() != Some("gone"));

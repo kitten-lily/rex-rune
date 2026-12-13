@@ -21,7 +21,9 @@ fn sample_args(name: &str) -> Value {
         "client.mode.enter" => json!({"name":"resize"}),
         "pane.focus" => json!({"direction": "up"}),
         "pane.scroll" => json!({"lines": 3}),
-        "client.tab.goto" => json!({"index": 2}),
+        "client.tab.goto" | crate::app::pinned_tabs::GOTO | crate::app::slots::workspaces::GOTO => {
+            json!({"index": 2})
+        }
         "pane.send_key" => json!({"key": "ctrl+c"}),
         _ => Value::Null,
     }
@@ -41,6 +43,7 @@ fn chord(index: usize) -> String {
 /// bound in shortcuts.json to its own sequence.
 fn all_bound() -> Workspace {
     let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.experimental.multi_server_workspaces = true;
     ws.hosts[0].model.protocol.api_revision = Some(20);
     let (sender, _sent) = flume::unbounded();
     super::pane_verb_tests::framed_terminal(&mut ws, "block:b", &sender, b"$ ");

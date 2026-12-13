@@ -18,7 +18,7 @@ use std::{
 };
 
 pub struct Navigation {
-    host: HostId,
+    pub(super) host: HostId,
     pending: Pending,
     id: u64,
     deadline: Instant,
@@ -37,7 +37,7 @@ enum MuteTarget {
     FetchSession(String),
 }
 
-const TYPING: Duration = Duration::from_millis(1500);
+pub(super) const TYPING: Duration = Duration::from_millis(1500);
 pub(super) const REMOTE_OFF_ACTIVITY: &str = "Activity from programs is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was shown.";
 const REMOTE_OFF: &str = "Remote control is off for this host in Rex Rune. The person at that computer can turn it on in Settings → Remote Hosts. Nothing was done.";
 const MAX_URL_BYTES: usize = 8192;
@@ -271,6 +271,14 @@ impl Workspace {
             Some("A text field has focus")
         } else if self.bindings.sequence.depth > 0 {
             Some("A key sequence is pending")
+        } else if selecting
+            && self.slots.in_workspace()
+            && self
+                .slots
+                .get(self.slots.focused)
+                .is_none_or(|slot| slot.host != self.hosts[host].id)
+        {
+            Some("This host is not in the focused split")
         } else if !selecting && self.active != host {
             Some("This host is not on screen")
         } else if request.session_id.as_ref().is_some_and(|id| {
@@ -287,7 +295,11 @@ impl Workspace {
             .is_some_and(|id| model.focused() != Some(id))
         {
             Some("The requested pane is not focused")
-        } else if navigation && self.last_keypress.is_some_and(|at| at.elapsed() < TYPING) {
+        } else if navigation
+            && self
+                .last_terminal_input
+                .is_some_and(|at| at.elapsed() < TYPING)
+        {
             Some("The person is typing; try again after a pause")
         } else if self.navigation.pending.is_some() || self.remote_navigation.is_some() {
             Some("Another navigation is still in progress")
@@ -307,7 +319,15 @@ impl Workspace {
             ));
         }
         if selecting {
-            self.session_visit(host, &request.args)?;
+            let visit = self.session_visit(host, &request.args)?;
+            if self.slots.in_workspace()
+                && self.slot_collision(self.slots.focused, &visit).is_some()
+            {
+                return Err(Outcome::error(
+                    "refused",
+                    "That tab is shown in another split; nothing was done.",
+                ));
+            }
             return Ok(());
         }
         if actions::find(&request.action).is_some_and(|spec| spec.needs_tab())
@@ -404,7 +424,10 @@ impl Workspace {
                     let visit = self
                         .session_visit(host, &pending.request.args)
                         .expect("validated above");
-                    if let Some(id) = self.navigate_remote(visit, tx) {
+                    self.remote_dispatch = Some(self.hosts[host].id);
+                    let result = self.navigate_remote(visit, tx);
+                    self.remote_dispatch = None;
+                    if let Some(id) = result {
                         self.remote_navigation = Some(Navigation {
                             host: self.hosts[host].id,
                             pending,
@@ -420,7 +443,10 @@ impl Workspace {
                     );
                     return;
                 }
-                if actions::run(self, &pending.request.action, &pending.request.args, tx) {
+                self.remote_dispatch = Some(self.hosts[host].id);
+                let ran = actions::run(self, &pending.request.action, &pending.request.args, tx);
+                self.remote_dispatch = None;
+                if ran {
                     Outcome::Performed
                 } else {
                     Outcome::error("internal", "The action could not run; nothing was done.")

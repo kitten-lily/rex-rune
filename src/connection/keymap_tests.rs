@@ -314,6 +314,7 @@ async fn action_has_35_second_budget_and_queues_client_actions_without_servers()
         .send(HostCommand::Action {
             generation: 7,
             request: Box::new(rexrs::api::client::Action::new("clear_screen").origin("key")),
+            window: ActionWindow::Session,
         })
         .unwrap();
     host.commands
@@ -390,6 +391,7 @@ async fn action_json_and_request_size_errors_notify_without_reconnecting() {
                 .send(HostCommand::Action {
                     generation: 0,
                     request: Box::new(request),
+                    window: ActionWindow::Session,
                 })
                 .unwrap();
         }
@@ -483,6 +485,7 @@ async fn returned_client_callbacks_are_discarded_when_their_socket_disconnects()
     let epoch = host.model.lock().unwrap().connection_epoch;
     host.commands
         .send(HostCommand::Action {
+            window: ActionWindow::Session,
             generation: 7,
             request: Box::new(rexrs::api::client::Action::new("fixture").origin("key")),
         })
