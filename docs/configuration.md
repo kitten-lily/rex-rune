@@ -68,7 +68,8 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   host and session per host, whether the sidebar is open and its width, and the
   last non-maximized window size in points (`window_size`, saved after resizing
   settles for one second);
-- tab position (`vertical_tabs` and `tabs_by_state`), pane density (`pane_density`: `"compact"` or
+- tab position (`vertical_tabs` and `tabs_by_state`), session list (`sidebar_sessions`:
+  `"flat"`, or absent for By host), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
   horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
@@ -126,7 +127,7 @@ these pages:
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, rounded window corners, background
-  opacity, background blur, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, tab icon
+  opacity, background blur, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, session list, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
@@ -472,6 +473,15 @@ attached, it reads their layouts with read-only `session.view` requests, one at 
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
+
+**Session list → Flat** lists every connected host's sessions in one list, in host
+order, without host headers. Offline hosts are left out (the switcher and the
+identity menu still list them), and so are hosts the host filter hides. While two
+or more hosts are connected, each row starts with its host's name in small
+capitals, which shortens to three characters before the session name does. A
+host's collapsed state is kept for **By host**; with Tab position → Sidebar, the
+flat list reads the tabs of collapsed hosts too. Saved as `sidebar_sessions:
+"flat"`; By host is written as nothing.
 
 **Tab position → By state** opens the sidebar in **All Tabs** by default
 (`interface.sidebar_activity: false`) and remembers your last eye choice across

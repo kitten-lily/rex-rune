@@ -19,7 +19,7 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, HostFilter, NoticePosition, Settings, TabPosition, TerminalThemeChoice,
+        Host, HostFilter, NoticePosition, SessionList, Settings, TabPosition, TerminalThemeChoice,
         endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
         validate_host,
     },
@@ -2249,8 +2249,10 @@ impl Workspace {
         // tree asks the worker to prefetch particular layouts.
         let listing = self.sidebar_tabs() && !self.by_state();
         for index in 0..self.hosts.len() {
+            // The flat list has no host headers to collapse: it lists every host's sessions.
             let wanted: HashSet<String> = if listing
-                && !self.settings.hosts[index].collapsed
+                && (!self.settings.hosts[index].collapsed
+                    || self.settings.sidebar_sessions == SessionList::Flat)
                 && self.host_visible_in_sidebar(index)
             {
                 let sessions = &self.hosts[index].model.sessions;
@@ -2592,6 +2594,12 @@ impl Workspace {
     /// Whether the sidebar lists saved host `index` under the current host filter. The active
     /// host is always listed, so the sidebar never hides where the person is; a hidden host
     /// keeps reconnecting in the background and comes back as soon as it is online.
+    pub fn set_session_list(&mut self, list: SessionList) {
+        self.settings.sidebar_sessions = list;
+        self.sync_prefetch();
+        self.save();
+    }
+
     pub fn host_visible_in_sidebar(&self, index: usize) -> bool {
         if index == self.active {
             return true;

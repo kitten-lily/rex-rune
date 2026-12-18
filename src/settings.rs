@@ -217,6 +217,22 @@ impl From<TerminalThemeChoice> for String {
     }
 }
 
+/// How the sidebar lists sessions: under a header per host, or in one list that names
+/// each session's host while two or more hosts are connected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionList {
+    #[default]
+    ByHost,
+    Flat,
+}
+
+impl SessionList {
+    pub fn is_default(&self) -> bool {
+        *self == Self::ByHost
+    }
+}
+
 /// Which saved hosts the sidebar lists. The active host is always listed, whatever this says,
 /// so the sidebar never hides where the person is. A `Selected` set holds canonicalized,
 /// sorted saved endpoints, never an empty one: an empty selection is `All`.
@@ -423,6 +439,9 @@ pub struct Settings {
     /// Which saved hosts the sidebar lists; the active host is always listed.
     #[serde(default, skip_serializing_if = "HostFilter::is_default")]
     pub sidebar_host_filter: HostFilter,
+    /// How the sidebar lists sessions; omitted when By host.
+    #[serde(default, skip_serializing_if = "SessionList::is_default")]
+    pub sidebar_sessions: SessionList,
     /// The user picked a terminal theme themselves at least once, so choosing a chrome
     /// palette leaves it alone. Until then a palette brings its paired theme (Follow chrome).
     pub terminal_theme_chosen: bool,
@@ -580,6 +599,7 @@ impl Default for Settings {
             appearance_slots_seeded: false,
             terminal_theme: TerminalThemeChoice::default(),
             sidebar_host_filter: HostFilter::default(),
+            sidebar_sessions: SessionList::default(),
             terminal_theme_chosen: false,
             terminal_theme_declared: false,
             generated_titles: false,
@@ -3459,6 +3479,26 @@ mod tests {
         assert_eq!(settings.sidebar_host_filter, HostFilter::All);
         settings.save_merged(&path).unwrap();
         assert!(on_disk(&path).get("sidebar_host_filter").is_none());
+    }
+
+    #[test]
+    fn the_session_list_defaults_to_by_host_and_round_trips() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.sidebar_sessions, SessionList::ByHost);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("sidebar_sessions")
+                .is_none(),
+            "By host is written as nothing"
+        );
+        let saved: Settings =
+            serde_json::from_value(serde_json::json!({ "sidebar_sessions": "flat" })).unwrap();
+        assert_eq!(saved.sidebar_sessions, SessionList::Flat);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["sidebar_sessions"],
+            "flat"
+        );
     }
 
     #[test]

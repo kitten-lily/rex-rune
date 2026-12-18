@@ -42,6 +42,8 @@ mod downloads_tests;
 mod find_tests;
 #[path = "first_run_tests.rs"]
 mod first_run_tests;
+#[path = "flat_sessions_tests.rs"]
+mod flat_sessions_tests;
 #[path = "floating_tests.rs"]
 mod floating_tests;
 #[path = "focus_history_tests.rs"]

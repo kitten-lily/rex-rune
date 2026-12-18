@@ -15,7 +15,7 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::settings::{
-    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, TabPosition,
+    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, SessionList, TabPosition,
     interface::{AnimationStyle, CloseConfirm, InterfaceConfig, ToolbarBehavior, UndoClose},
     workspaces::MAX_WORKSPACES,
 };
@@ -496,6 +496,20 @@ fn interface(s: &Workspace) -> El {
                             )
                         },
                     ),
+                ),
+                select_row(
+                    "session-list",
+                    "Session list",
+                    "One list names each session's host while two or more are connected, and leaves offline hosts out.",
+                    &["By host", "Flat"],
+                    usize::from(s.settings.sidebar_sessions == SessionList::Flat),
+                    |s, i, _| {
+                        s.set_session_list(if i == 1 {
+                            SessionList::Flat
+                        } else {
+                            SessionList::ByHost
+                        })
+                    },
                 ),
                 setting(
                     "Keep tabs in toolbar",
