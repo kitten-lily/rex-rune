@@ -541,3 +541,28 @@ fn a_session_working_with_progress_draws_a_bar_on_its_row() {
     }
     assert!(!has(&rt, "session-progress:0:other"));
 }
+
+#[test]
+fn the_switcher_names_a_sessions_working_progress() {
+    use rex_rune::connection::activity::TerminalProgress::{Indeterminate, Set};
+    let (mut ws, _rx) = fixture();
+    report(&mut ws, "build", ProgramState::Working, None);
+    ws.picker(true);
+    assert_eq!(
+        switcher_row(&ws, "other").detail,
+        "",
+        "working with no progress report has no bar, so no word"
+    );
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("build".into(), Set(Some(42)));
+    assert_eq!(switcher_row(&ws, "other").detail, "42%");
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("build".into(), Indeterminate);
+    assert_eq!(switcher_row(&ws, "other").detail, "Working");
+    ws.settings.notifications.show_in_tabs = false;
+    assert_eq!(switcher_row(&ws, "other").detail, "");
+}
