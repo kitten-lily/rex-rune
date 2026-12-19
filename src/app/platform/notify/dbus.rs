@@ -24,6 +24,18 @@ fn urgency(kind: Kind) -> u8 {
     }
 }
 
+/// Every notification's hints: the desktop entry it belongs to, its urgency, and
+/// `suppress-sound`. Rex plays its own sounds (Settings → Notifications → Play sounds), so a
+/// server that would add one of its own to every notification stays quiet and a notification
+/// is never heard twice, or at all with sounds off.
+fn hints(urgency: u8) -> HashMap<&'static str, Variant<'static>> {
+    HashMap::from([
+        ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
+        ("urgency", Variant::from(urgency)),
+        ("suppress-sound", Variant::from(true)),
+    ])
+}
+
 /// `IMAGE` as the spec's `image-data` hint, `(iiibiiay)`: width, height, row stride, alpha,
 /// bits per sample, channels and RGBA bytes. Sent with every notification, so it needs no
 /// installed icon file.
@@ -220,10 +232,7 @@ impl Backend for Desktop {
 
     async fn send(&mut self, note: &Note, replaces: u32) -> Result<u32, Service> {
         let bus = self.bus.as_ref().expect("ready before send");
-        let mut hints = HashMap::from([
-            ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
-            ("urgency", Variant::from(urgency(note.kind))),
-        ]);
+        let mut hints = hints(urgency(note.kind));
         if let Some(image) = self.image.as_ref().and_then(|i| i.try_clone().ok()) {
             hints.insert("image-data", image);
         }
@@ -324,10 +333,7 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
             // One-shot delivery needs no readiness probe or notification ledger.
             let proxy = Proxy::new(&conn, DEST, PATH, DEST).await?;
             let markup = get_body_markup(&proxy).await;
-            let hints = HashMap::from([
-                ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
-                ("urgency", Variant::from(2u8)),
-            ]);
+            let hints = hints(2);
             let _: u32 = proxy
                 .call(
                     "Notify",
@@ -380,6 +386,17 @@ mod tests {
             "猫 &amp;amp; &lt;b&gt;done&lt;/b&gt;\n'\""
         );
         assert_eq!(notification_body(text, false), "猫 &amp; <b>done</b>\n'\"");
+    }
+
+    #[test]
+    fn every_notification_asks_the_server_for_silence() {
+        for level in [1, 2] {
+            let hints = hints(level);
+            assert_eq!(hints["suppress-sound"], Variant::from(true));
+            assert_eq!(hints["urgency"], Variant::from(level));
+            assert_eq!(hints["desktop-entry"], Variant::from("dev.shuv.rex-rune"));
+            assert!(!hints.contains_key("sound-name"));
+        }
     }
 
     #[test]
