@@ -500,15 +500,17 @@ fn interface(s: &Workspace) -> El {
                 select_row(
                     "session-list",
                     "Session list",
-                    "One list names each session's host while two or more are connected, and leaves offline hosts out.",
-                    &["By host", "Flat"],
-                    usize::from(s.settings.sidebar_sessions == SessionList::Flat),
+                    "Flat is one list that names each session's host while two or more are connected, and leaves offline hosts out. Auto is By host while the sidebar shows more than one host, and Flat while it shows one.",
+                    &["By host", "Flat", "Auto"],
+                    match s.settings.sidebar_sessions {
+                        SessionList::ByHost => 0,
+                        SessionList::Flat => 1,
+                        SessionList::Auto => 2,
+                    },
                     |s, i, _| {
-                        s.set_session_list(if i == 1 {
-                            SessionList::Flat
-                        } else {
-                            SessionList::ByHost
-                        })
+                        s.set_session_list(
+                            [SessionList::ByHost, SessionList::Flat, SessionList::Auto][i],
+                        )
                     },
                 ),
                 setting(

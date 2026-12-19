@@ -1,6 +1,6 @@
 //! The sidebar's flat session list (Settings → Interface → Session list → Flat).
 use super::*;
-use rex_rune::settings::SessionList;
+use rex_rune::settings::{HostFilter, SessionList};
 
 /// Three hosts: two connected (the second collapsed), one offline.
 fn flat_workspace() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
@@ -111,6 +111,62 @@ fn the_flat_list_loads_tabs_of_collapsed_hosts() {
         "collapsed, but listed"
     );
     ws.set_session_list(SessionList::ByHost);
+    assert_eq!(latest(&rx[1]), Some(vec![]));
+    std::fs::remove_file(&ws.settings_path).ok();
+}
+
+#[test]
+fn auto_lists_by_host_until_the_filter_leaves_one_host() {
+    let (mut ws, rx) = flat_workspace();
+    ws.settings.sidebar_sessions = SessionList::Auto;
+    ws.set_vertical_tabs(true);
+    assert!(
+        latest(&rx[1]).unwrap_or_default().is_empty(),
+        "collapsed under By host"
+    );
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    for key in ["host:0", "host:1", "host:2"] {
+        assert!(has(&rt, key), "{key} has a header");
+    }
+    let only = rt.state.settings.hosts[0].endpoint.clone();
+    rt.update(|s, _| {
+        s.settings.sidebar_host_filter = HostFilter::Selected([only].into());
+        s.sync_prefetch();
+    });
+    settle(&mut rt);
+    assert!(!has(&rt, "host:0") && has(&rt, "session:0:a"), "flat");
+    assert!(!has(&rt, "session-host:0:a"), "one host is not named");
+    rt.update(|s, _| {
+        s.settings.sidebar_host_filter = HostFilter::Online;
+        s.sync_prefetch();
+    });
+    settle(&mut rt);
+    assert!(has(&rt, "host:1"), "two online hosts: by host");
+    assert!(!has(&rt, "host:2"), "the offline host is filtered out");
+    rt.update(|s, _| {
+        s.hosts[1].model.connected = false;
+        s.sync_prefetch();
+    });
+    settle(&mut rt);
+    assert!(
+        !has(&rt, "host:0") && !has(&rt, "host:1"),
+        "one online: flat"
+    );
+    assert!(has(&rt, "session:0:a"));
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn auto_loads_tabs_of_a_collapsed_host_when_it_is_the_only_one() {
+    let (mut ws, rx) = flat_workspace();
+    ws.settings.sidebar_sessions = SessionList::Auto;
+    ws.active = 1;
+    ws.settings.sidebar_host_filter = HostFilter::Selected(Default::default());
+    ws.set_vertical_tabs(true);
+    assert_eq!(latest(&rx[1]), Some(vec!["c".to_owned()]));
+    ws.settings.sidebar_host_filter = HostFilter::All;
+    ws.sync_prefetch();
     assert_eq!(latest(&rx[1]), Some(vec![]));
     std::fs::remove_file(&ws.settings_path).ok();
 }

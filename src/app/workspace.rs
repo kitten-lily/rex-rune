@@ -2251,8 +2251,7 @@ impl Workspace {
         for index in 0..self.hosts.len() {
             // The flat list has no host headers to collapse: it lists every host's sessions.
             let wanted: HashSet<String> = if listing
-                && (!self.settings.hosts[index].collapsed
-                    || self.settings.sidebar_sessions == SessionList::Flat)
+                && (!self.settings.hosts[index].collapsed || self.flat_session_list())
                 && self.host_visible_in_sidebar(index)
             {
                 let sessions = &self.hosts[index].model.sessions;
@@ -2598,6 +2597,22 @@ impl Workspace {
         self.settings.sidebar_sessions = list;
         self.sync_prefetch();
         self.save();
+    }
+
+    /// Whether the sidebar lists sessions flat now. Auto is flat while the host filter
+    /// leaves one host to show (the active host is always shown), and By host otherwise,
+    /// offline hosts included as By host shows them.
+    pub fn flat_session_list(&self) -> bool {
+        match self.settings.sidebar_sessions {
+            SessionList::ByHost => false,
+            SessionList::Flat => true,
+            SessionList::Auto => {
+                (0..self.hosts.len())
+                    .filter(|&index| self.host_visible_in_sidebar(index))
+                    .count()
+                    <= 1
+            }
+        }
     }
 
     pub fn host_visible_in_sidebar(&self, index: usize) -> bool {
