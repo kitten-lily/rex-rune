@@ -19,7 +19,7 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, HostFilter, NoticePosition, Settings, TabPosition, TerminalThemeChoice,
+        Host, HostFilter, NoticePosition, Settings, SidebarView, TabPosition, TerminalThemeChoice,
         endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
         validate_host,
     },
@@ -2581,8 +2581,12 @@ impl Workspace {
         self.settings.vertical_tabs && self.sidebar.is_open()
     }
 
+    /// The open sidebar shows By state's lists: from Tab position, or from the sidebar's
+    /// Activity switch, which leaves the tabs where Tab position puts them.
     pub fn by_state(&self) -> bool {
-        self.sidebar.is_open() && self.settings.tab_position() == TabPosition::ByState
+        self.sidebar.is_open()
+            && (self.settings.tab_position() == TabPosition::ByState
+                || self.settings.sidebar_view == SidebarView::Activity)
     }
 
     pub fn activity_sidebar(&self) -> bool {
@@ -2699,13 +2703,39 @@ impl Workspace {
         self.save();
     }
 
+    /// The sidebar header's Sessions | Activity switch. Activity opens By state's Activity
+    /// view without moving tabs out of the toolbar; Sessions lists sessions again, taking
+    /// Tab position from By state to Sidebar as List tabs by session does.
+    pub fn set_sidebar_view(&mut self, view: SidebarView, tx: &mut Tx) {
+        self.clear_focus_history_walk();
+        self.cancel_rearrange();
+        self.settings.sidebar_view = view;
+        match view {
+            SidebarView::Activity => self.settings.interface.sidebar_activity = true,
+            SidebarView::Sessions => {
+                if self.settings.tab_position() == TabPosition::ByState {
+                    self.settings.set_tab_position(TabPosition::Sidebar);
+                }
+            }
+        }
+        if !self.sidebar.is_open() {
+            self.sidebar.set_open(true);
+            self.layout_sidebar();
+        }
+        self.reveal_tab_again = true;
+        self.save();
+        tx.instant();
+    }
+
     pub fn toggle_sidebar_activity(&mut self, tx: &mut Tx) {
         self.clear_focus_history_walk();
         self.cancel_rearrange();
         if self.activity_sidebar() {
             self.settings.interface.sidebar_activity = false;
         } else {
-            self.settings.set_tab_position(TabPosition::ByState);
+            if self.settings.tab_position() != TabPosition::ByState {
+                self.settings.sidebar_view = SidebarView::Activity;
+            }
             self.settings.interface.sidebar_activity = true;
             if !self.sidebar.is_open() {
                 self.sidebar.set_open(true);

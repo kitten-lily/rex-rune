@@ -8,7 +8,7 @@ use rex_rune::{
 };
 use std::time::{Duration, Instant};
 
-fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
+pub(super) fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
     let (mut ws, rx) = fixture();
     ws.sidebar.set_width(304.);
     ws.hosts.truncate(1);
@@ -53,14 +53,14 @@ fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
     (ws, rx)
 }
 
-fn key(ws: &Workspace, block: &str) -> String {
+pub(super) fn key(ws: &Workspace, block: &str) -> String {
     format!(
         "activity-pane:{}:{}:{block}",
         ws.hosts[0].id.0, ws.hosts[0].model.activity_epoch
     )
 }
 
-fn settle(rt: &mut Runtime<Workspace>) {
+pub(super) fn settle(rt: &mut Runtime<Workspace>) {
     for _ in 0..55 {
         rt.frame(1. / 60.);
     }
@@ -108,7 +108,7 @@ fn by_state_eye_switches_all_tabs_and_activity_while_leaving_top_and_pane_geomet
         settle(&mut rt);
         check_eye(&rt, help);
         assert_eq!(has(&rt, "machines"), show_all);
-        assert_eq!(element_text(&rt, "sidebar-heading"), [heading]);
+        assert_eq!(element_text(&rt, "sidebar-heading"), ["Sessions", heading]);
         assert!(has(&rt, "new-session"));
         assert_eq!(rect(&rt, "sidebar-activity-eye"), eye);
         assert_eq!(rect(&rt, "session-search"), search);
@@ -134,7 +134,10 @@ fn by_state_eye_switches_all_tabs_and_activity_while_leaving_top_and_pane_geomet
     // Default Top mode stays Sessions with no eye or single-host filter button.
     rt.update(|ws, _| ws.set_tab_position(TabPosition::Top));
     settle(&mut rt);
-    assert_eq!(element_text(&rt, "sidebar-heading"), ["Sessions"]);
+    assert_eq!(
+        element_text(&rt, "sidebar-heading"),
+        ["Sessions", "Activity"]
+    );
     assert!(!has(&rt, "sidebar-activity-eye"));
     assert!(!has(&rt, "sidebar-host-filter"));
     assert!(has(&rt, "new-session"));

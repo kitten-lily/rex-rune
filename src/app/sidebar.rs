@@ -17,7 +17,7 @@ use super::{
 };
 use rex_rune::{
     connection::{HostCommand, perform::sanitize_text},
-    settings::HostFilter,
+    settings::{HostFilter, SidebarView},
 };
 use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col, el, row, text};
 
@@ -857,6 +857,30 @@ fn host_filter_label(s: &Workspace) -> String {
     }
 }
 
+/// Sessions | Activity at the top of the sidebar. Activity shows By state's lists; its
+/// eye still switches them between Activity and All Tabs, and the segment says which.
+fn view_switch(width: f32, by_state: bool, activity: bool) -> El {
+    // The heading's padding, then the `+` button and, in Activity, the eye, each with a gap.
+    let buttons = if by_state { 2. } else { 1. };
+    let room = (width - 14. - 8. - buttons * (28. + 6.)).clamp(0., 180.);
+    super::settings_kit::segmented_fixed(
+        "sidebar-view",
+        room,
+        &[
+            super::settings_kit::Segment::new("Sessions"),
+            super::settings_kit::Segment::new(if by_state && !activity {
+                "All Tabs"
+            } else {
+                "Activity"
+            }),
+        ],
+        Some(usize::from(by_state)),
+        |s, index, tx| {
+            s.set_sidebar_view([SidebarView::Sessions, SidebarView::Activity][index], tx)
+        },
+    )
+}
+
 fn activity_eye(s: &Workspace) -> El {
     let active = s.activity_sidebar();
     let action = if active {
@@ -1096,18 +1120,9 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .pl(14.)
                 .pr(8.)
                 .center_y()
-                .child(
-                    text(if activity {
-                        "Activity"
-                    } else if by_state {
-                        "All Tabs"
-                    } else {
-                        "Sessions"
-                    })
-                    .font(strong(13.))
-                    .color(rgb(ink()))
-                    .grow(1.),
-                )
+                .gap(6.)
+                .child(view_switch(width, by_state, activity))
+                .child(el().grow(1.))
                 .children(by_state.then(|| activity_eye(s)))
                 .child(chrome_button(
                     "new-session",

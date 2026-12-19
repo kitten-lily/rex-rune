@@ -86,6 +86,22 @@ pub enum TabPosition {
     ByState,
 }
 
+/// What the open sidebar lists, apart from Tab position. Activity shows By state's lists
+/// while tabs stay where Tab position puts them; Tab position → By state shows them too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarView {
+    #[default]
+    Sessions,
+    Activity,
+}
+
+impl SidebarView {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The space and decorations around terminal panes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -423,6 +439,9 @@ pub struct Settings {
     /// Which saved hosts the sidebar lists; the active host is always listed.
     #[serde(default, skip_serializing_if = "HostFilter::is_default")]
     pub sidebar_host_filter: HostFilter,
+    /// The sidebar's Sessions | Activity switch. Omitted while it shows Sessions.
+    #[serde(default, skip_serializing_if = "SidebarView::is_default")]
+    pub sidebar_view: SidebarView,
     /// The user picked a terminal theme themselves at least once, so choosing a chrome
     /// palette leaves it alone. Until then a palette brings its paired theme (Follow chrome).
     pub terminal_theme_chosen: bool,
@@ -580,6 +599,7 @@ impl Default for Settings {
             appearance_slots_seeded: false,
             terminal_theme: TerminalThemeChoice::default(),
             sidebar_host_filter: HostFilter::default(),
+            sidebar_view: SidebarView::default(),
             terminal_theme_chosen: false,
             terminal_theme_declared: false,
             generated_titles: false,
@@ -3339,6 +3359,22 @@ mod tests {
             .filter(|name| name.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "temporary files left: {left:?}");
+    }
+
+    #[test]
+    fn the_sidebar_view_defaults_to_sessions_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"font_size":17}"#).unwrap();
+        assert_eq!(old.sidebar_view, SidebarView::Sessions);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved.get("sidebar_view").is_none());
+        let activity = Settings {
+            sidebar_view: SidebarView::Activity,
+            ..Settings::default()
+        };
+        let saved = serde_json::to_value(&activity).unwrap();
+        assert_eq!(saved["sidebar_view"], "activity");
+        let back: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.sidebar_view, SidebarView::Activity);
     }
 
     #[test]

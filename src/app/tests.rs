@@ -34,6 +34,8 @@ mod hot_path_bench_tests;
 mod ports_tests;
 #[path = "program_resume_tests.rs"]
 mod program_resume_tests;
+#[path = "sidebar_view_tests.rs"]
+mod sidebar_view_tests;
 // These fixtures exercise Unix process identity and the POSIX download store.
 #[cfg(unix)]
 #[path = "downloads_tests.rs"]

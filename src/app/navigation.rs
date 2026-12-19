@@ -558,7 +558,7 @@ impl Workspace {
                 v
             });
         let mut tabs = Vec::new();
-        let listing = self.sidebar_tabs();
+        let listing = self.sidebar_tabs() || self.by_state();
         let activity = self.activity_sidebar();
         let filtered = (self.by_state()
             && !activity

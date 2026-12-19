@@ -226,14 +226,16 @@ impl Workspace {
         if self.activity_sidebar() {
             return self.active_activity_place();
         }
-        self.session_tab_place(self.sidebar_tabs())
+        self.session_tab_place(self.sidebar_tabs() || self.by_state())
     }
 
     /// A filtered sidebar can omit the selected tab. Reveal the toolbar independently.
     pub(super) fn active_tab_places(&self) -> TabPlaces {
+        // The sidebar's Activity switch lists By state without taking tabs out of the toolbar.
         let toolbar = if self.sidebar_tabs()
             && (super::toolbar::ordinary_tabs(self)
                 || !self.shown_pins().is_empty() && self.by_state())
+            || self.by_state() && !self.sidebar_tabs()
         {
             self.session_tab_place(false)
         } else {
