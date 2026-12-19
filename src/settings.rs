@@ -1,4 +1,5 @@
 pub mod experimental;
+mod fork;
 pub mod interface;
 pub mod recent_paths;
 pub mod recorded;
@@ -533,6 +534,8 @@ struct Unmigrated {
     converted: bool,
     /// Its selected sidebar hosts named endpoints this file no longer has.
     filter_pruned: bool,
+    /// The top-level keys [`fork::migrate`] changed, reading what the fork saved.
+    fork_keys: Vec<&'static str>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -679,6 +682,7 @@ impl Settings {
             object,
             converted,
             filter_pruned,
+            fork_keys,
         }) = unmigrated
         else {
             // A fresh install's appearance default is written by its first merged save, even
@@ -707,11 +711,21 @@ impl Settings {
         if filter_pruned {
             as_on_disk("sidebar_host_filter");
         }
+        for key in &fork_keys {
+            as_on_disk(key);
+        }
         settings.saved_base = SettingsBaseline(Some(base));
         // A converted size is written now, so it holds if nothing else is saved; when this
         // fails (a read-only file still loads), the next save writes it.
         if converted && let Err(error) = settings.save_merged(path) {
             eprintln!("Could not save the terminal font size in points: {error:#}");
+        }
+        // Likewise what the fork saved, written as it was read.
+        if !fork_keys.is_empty()
+            && !converted
+            && let Err(error) = settings.save_merged(path)
+        {
+            eprintln!("Could not save the settings read from Rex Rune's fork: {error:#}");
         }
         Ok(settings)
     }
@@ -734,10 +748,12 @@ impl Settings {
         if let Value::Object(object) = &mut value {
             let before = object.clone();
             let converted = migrate_font_size(object, pixels_differ);
+            let fork_keys = fork::migrate(object);
             unmigrated = Some(Unmigrated {
                 object: before,
                 converted,
                 filter_pruned: false,
+                fork_keys,
             });
         }
         let mut settings: Self = serde_json::from_value(value.clone())
@@ -1965,6 +1981,41 @@ mod tests {
         settings.save(&path).unwrap();
         assert!(Settings::load(&path).unwrap().prompt_cancel_cooldown);
         assert!(on_disk(&path).get("prompt_cancel_cooldown").is_none());
+    }
+
+    #[test]
+    fn the_forks_settings_load_and_are_written_as_these() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let on = r#"{"tab":true,"desktop":true,"badge":true,"sound":false}"#;
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"sidebar_open":true,"activity_show_idle":false,"notifications":{{
+                    "working":{{"tab":true,"desktop":false,"badge":false,"sound":false}},
+                    "blocked":{on},"error":{on},
+                    "done":{{"tab":true,"desktop":false,"badge":true,"sound":false}},
+                    "messages":{{"desktop":false,"sound":false}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let n = &settings.notifications;
+        assert!(n.show_in_tabs && n.system_notifications && !n.play_sounds);
+        assert!(n.blocked && n.error && !n.done && !n.working && !n.program_messages);
+        assert!(settings.sidebar_open);
+        assert!(settings.interface.hide_idle_activity);
+
+        // Written at once, as switches only, and read back the same.
+        let saved = on_disk(&path)["notifications"].clone();
+        assert!(saved.get("messages").is_none());
+        assert_eq!(saved["blocked"], true);
+        assert_eq!(saved["done"], false);
+        assert!(on_disk(&path).get("activity_show_idle").is_none());
+        assert_eq!(on_disk(&path)["interface"]["hide_idle_activity"], true);
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again.notifications, *n);
+        assert!(again.interface.hide_idle_activity);
     }
 
     #[test]
