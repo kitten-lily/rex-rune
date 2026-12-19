@@ -1259,6 +1259,24 @@ fn working_in_tabs_sits_under_activity_and_needs_it() {
 }
 
 #[test]
+fn activity_dots_sit_under_working_in_tabs_and_need_it() {
+    let mut rt = settings_at(SettingsSection::Notifications, 1., (1440., 1000.));
+    assert!(
+        rect(&rt, "notify-working-dots")[1] > rect(&rt, "notify-working-tabs")[1],
+        "directly under Working in tabs"
+    );
+    click(&mut rt, "notify-working-dots");
+    assert!(
+        !rt.state.settings.notifications.working_dots,
+        "disabled while Working in tabs is off"
+    );
+    click(&mut rt, "notify-working-tabs");
+    click(&mut rt, "notify-working-dots");
+    assert!(rt.state.settings.notifications.working_dots);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
 fn app_icon_picker_offers_five_icons_and_defaults_to_shell() {
     use rex_rune::settings::interface::AppIcon;
     let mut rt = settings_at(SettingsSection::Interface, 1., (1024., 700.));

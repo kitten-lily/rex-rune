@@ -4,7 +4,8 @@ pub(super) use filters::Filter;
 
 use super::{
     activity::{
-        progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
+        dots_for, progress_bar, tab_activity, tab_name, tab_programs, tab_progress,
+        tab_word_with_working, working_dots,
     },
     keycaps,
     panel::Intent,
@@ -118,6 +119,14 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
         )
     } else if collapsed {
         s.collapsed_word(index).map(|(word, color, tab)| {
+            if dots_for(&s.settings.notifications, &word) {
+                return working_dots(
+                    format!("host-word:{index}"),
+                    rgb(activity_ink(accent(), muted_on_rail())),
+                    format!("{word}: {tab}"),
+                )
+                .help(tab);
+            }
             text(word.to_string())
                 .key(format!("host-word:{index}"))
                 .label(format!("{word}: {tab}"))
@@ -534,14 +543,21 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         && !s.settings.vertical_tabs
         && let Some((word, tone, tab)) = s.session_word(index, id)
     {
-        e = e.child(
+        e = e.child(if dots_for(&s.settings.notifications, &word) {
+            working_dots(
+                format!("session-word:{index}:{id}"),
+                rgb(activity_ink(accent(), muted_on_rail())),
+                format!("{word}: {tab}"),
+            )
+            .help(tab)
+        } else {
             text(word.to_string())
                 .key(format!("session-word:{index}:{id}"))
                 .label(format!("{word}: {tab}"))
                 .help(tab)
                 .font(medium(10.5))
-                .color(rgb(activity_ink(tone, muted_on_rail()))),
-        );
+                .color(rgb(activity_ink(tone, muted_on_rail())))
+        });
     }
     if let Some(count) = count {
         e = e.child(
@@ -729,11 +745,19 @@ fn window_row(
             .min_w(0.),
     );
     if let Some((word, tone)) = word {
-        row = row.child(text(word).font(medium(10.5)).color(rgb(if model.connected {
-            activity_ink(tone, muted_on_rail())
+        row = row.child(if dots_for(&s.settings.notifications, &word) {
+            working_dots(
+                format!("sidebar-tab-working:{index}:{id}"),
+                rgb(activity_ink(accent(), muted_on_rail())),
+                word.into_owned(),
+            )
         } else {
-            secondary
-        })));
+            text(word).font(medium(10.5)).color(rgb(if model.connected {
+                activity_ink(tone, muted_on_rail())
+            } else {
+                secondary
+            }))
+        });
     }
     if quiet {
         row = row.child(muted_mark(id));

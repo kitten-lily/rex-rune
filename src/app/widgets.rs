@@ -186,6 +186,8 @@ pub fn pill(
 pub struct Row<'a> {
     pub leading: Option<El>,
     pub activity: Option<&'a super::activity_list::Presentation>,
+    /// `detail` is the Working word, drawn as working dots (Settings → Notifications).
+    pub dots: bool,
     /// A session's program, drawn as its tile before the label.
     pub program: Option<&'static ProgramIcon>,
     /// An optional leading stroke icon in a 15 pt slot (used by `rex.ui` pick rows).
@@ -336,6 +338,7 @@ pub fn list_row(
         None => secondary,
     });
     let hint = format!("{}:keys", r.key);
+    let dots_key = format!("{}:dots", r.key);
     // Terminal themes put a check, swatch, label and palette name on one line.
     let (padding, gap) = if r.surface == "themes" {
         (5., 4.)
@@ -490,7 +493,7 @@ pub fn list_row(
         Some(actions) => {
             // A hint gives way to the actions; an activity word is news and stays.
             if r.tone.is_some() && !r.detail.is_empty() {
-                e = e.child(text(r.detail.to_owned()).font(medium(11.)).color(detail));
+                e = e.child(detail_word(&dots_key, r.detail, r.dots, detail));
             }
             e.child(actions)
                 .child(el().pin(Some(0.), Some(0.), Some(0.), Some(0.)))
@@ -503,10 +506,13 @@ pub fn list_row(
                 None if r.keys.is_empty() && r.tone.is_some() && has_actions => row()
                     .gap(8.)
                     .center_y()
-                    .child(text(r.detail.to_owned()).font(medium(11.)).color(detail))
+                    .child(detail_word(&dots_key, r.detail, r.dots, detail))
                     .child(el().w(r.actions_width - CHEVRON_COLUMN - 8.)),
                 None if r.keys.is_empty() && r.detail.is_empty() && r.activity.is_none() => {
                     return e.children(r.chevron.map(|show| chevron(show, detail)));
+                }
+                None if r.keys.is_empty() && r.dots => {
+                    detail_word(&dots_key, r.detail, r.dots, detail)
                 }
                 None if r.keys.is_empty() => {
                     let mut state = text(r.detail.to_owned()).font(ui(11.)).color(detail);
@@ -542,6 +548,19 @@ pub fn list_row(
             e.child(trailing)
                 .children(r.chevron.map(|show| chevron(show, detail)))
         }
+    }
+}
+
+/// A row's activity word, or the working dots in its place.
+fn detail_word(key: &str, word: &str, dots: bool, detail: Color) -> El {
+    if dots {
+        super::activity::working_dots(
+            key.to_owned(),
+            rgb(activity_ink(super::theme::accent(), muted_on_popover())),
+            word.to_owned(),
+        )
+    } else {
+        text(word.to_owned()).font(medium(11.)).color(detail)
     }
 }
 

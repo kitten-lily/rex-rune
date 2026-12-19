@@ -825,6 +825,18 @@ fn notifications(s: &Workspace) -> El {
                     ),
                 ),
                 setting(
+                    "Replace with activity dots",
+                    "Three pulsing dots in place of the Working word. They hold still when the \
+                     system reduces motion. Needs Working in tabs.",
+                    notify_switch(
+                        "notify-working-dots",
+                        "Replace with activity dots",
+                        n.working_dots,
+                        !(n.show_in_tabs && n.show_working_in_tabs),
+                        |n| &mut n.working_dots,
+                    ),
+                ),
+                setting(
                     "Desktop notifications",
                     "For tabs you aren't looking at. Clicking one shows its tab.",
                     notify_switch(

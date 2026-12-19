@@ -505,6 +505,7 @@ fn font_row(s: &Workspace, index: usize) -> El {
     // The gap between rows is the row's own, so every row is the height the list counts on.
     el().w_full().h(ROW).child(list_row(
         Row {
+            dots: false,
             key: format!("font:{index}"),
             surface: "fonts",
             search_focused: panel.inputs.first().is_some_and(|input| input.focused),
