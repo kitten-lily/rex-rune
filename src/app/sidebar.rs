@@ -21,9 +21,10 @@ use rex_rune::{
 };
 use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col, el, row, text};
 
-const HOST_ROW: f32 = 28.;
-const SESSION_ROW: f32 = 32.;
-const NOTE_ROW: f32 = 28.;
+/// One height for every row of the session list: host headers, sessions and their tabs.
+const ROW: f32 = 32.;
+const HOST_ROW: f32 = ROW;
+const NOTE_ROW: f32 = ROW;
 const GROUP_GAP: f32 = 12.;
 const TAB_INDENT: f32 = 14.;
 
@@ -265,7 +266,7 @@ fn new_workspace_row() -> El {
         .key("workspace-new-row")
         .role("button")
         .label("New workspace")
-        .h(SESSION_ROW)
+        .h(ROW)
         .px(10.)
         .gap(10.)
         .center_y()
@@ -321,7 +322,7 @@ fn workspace_row(s: &Workspace, ws: &rex_rune::settings::workspaces::SavedWorksp
         } else {
             ws.name.clone()
         })
-        .h(SESSION_ROW)
+        .h(ROW)
         .px(10.)
         .gap(10.)
         .center_y()
@@ -458,6 +459,9 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         .is_some_and(|t| t.host == index && t.session == id);
     let transfer = matches!(&s.rearrange.cue, Some(Cue::Transfer { host: to, session })
         if *to == host.id && session == id);
+    // While the sidebar lists tabs, a session heads them and can fold them away.
+    let heading = s.settings.vertical_tabs;
+    let collapsed = heading && s.session_collapsed(index, id);
     let mut e = row()
         .key(format!("session:{index}:{id}"))
         .role("button")
@@ -466,13 +470,10 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
         } else {
             label.to_owned()
         })
-        .h(if s.settings.vertical_tabs {
-            24.
-        } else {
-            SESSION_ROW
-        })
-        .px(10.)
-        .gap(10.)
+        .h(ROW)
+        .pl(if heading { 2. } else { 10. })
+        .pr(10.)
+        .gap(if heading { 6. } else { 10. })
         .center_y()
         .radius(8.)
         .continuous_corners()
@@ -496,7 +497,36 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
             e.hover(tint(0.05))
         };
     }
+    let toggle = id.to_owned();
     e = e
+        .children(heading.then(|| {
+            let words = if collapsed {
+                "Expand session"
+            } else {
+                "Collapse session"
+            };
+            el().key(format!("session-disclosure:{index}:{id}"))
+                .role("button")
+                .label(words)
+                .help(words)
+                .size(20., 20.)
+                .center()
+                .radius(5.)
+                .hover(tint(0.06))
+                .cursor(Cursor::Pointer)
+                .preserve_focus_on_press(true)
+                .tab_index(-1)
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+                    s.clear_focus_history_walk();
+                    s.toggle_session_collapsed(index, &toggle);
+                    tx.blur();
+                })
+                .child(glyph(
+                    if collapsed { &RIGHT } else { &CHEVRON },
+                    11.,
+                    rgb(muted_on_rail()),
+                ))
+        }))
         .children((!s.settings.vertical_tabs).then(|| {
             program_tile(s.session_icon(index, id), SESSION_TILE).opacity(if host.model.connected {
                 1.
@@ -528,10 +558,10 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 .shrink(),
         );
     // A session on screen speaks through its tabs, and so does one whose tabs are listed
-    // under it; any other says the most pressing thing one of its tabs would.
-    if !selected
+    // under it; any other, a collapsed one included, says the most pressing thing one of
+    // its tabs would.
+    if (collapsed || (!selected && !heading))
         && !transfer
-        && !s.settings.vertical_tabs
         && let Some((word, tone, tab)) = s.session_word(index, id)
     {
         e = e.child(
@@ -638,7 +668,7 @@ fn window_row(
             (None, true) => format!("{label} · Muted"),
             (None, false) => label.clone(),
         })
-        .h(32.)
+        .h(ROW)
         .ml(TAB_INDENT)
         .pl(10.)
         .pr(8.)
@@ -772,7 +802,7 @@ fn new_session(s: &Workspace, index: usize) -> El {
         .role("button")
         .label(help.clone())
         .help(help)
-        .h(SESSION_ROW)
+        .h(ROW)
         .px(10.)
         .gap(10.)
         .center_y()
@@ -962,21 +992,32 @@ fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
                     heading = heading.mt(6.);
                 }
                 group = group.child(heading);
+                // A collapsed session keeps only the tab on screen in sight.
+                let collapsed = s.settings.vertical_tabs && s.session_collapsed(index, id);
+                let listed = |tab: &rexrs::api::session::Window| {
+                    tab.window_id.as_deref().is_some_and(|window| {
+                        !collapsed
+                            || (index == s.active
+                                && !s.slots.in_workspace()
+                                && host.model.selected.as_deref() == Some(id.as_str())
+                                && host.model.is_active_window(id, window))
+                    })
+                };
                 if s.settings.vertical_tabs
                     && let Some(view) = host.model.views.get(id)
-                    && view.windows.iter().any(|tab| tab.window_id.is_some())
+                    && view.windows.iter().any(listed)
                 {
                     // One continuous guide, outside the measured tab hit areas.
                     let mut tabs = col().gap(2.).child(
                         el().key(format!("sidebar-guide:{index}:{id}"))
-                            .pin(Some(10.), Some(0.), None, Some(0.))
+                            .pin(Some(11.5), Some(0.), None, Some(0.))
                             .w(1.)
                             .fill(border_subtle())
                             .inert(),
                     );
                     let digits = number_digits(view.windows.len());
                     for (position, tab) in view.windows.iter().enumerate() {
-                        if tab.window_id.is_some() {
+                        if listed(tab) {
                             let number = s
                                 .settings
                                 .interface

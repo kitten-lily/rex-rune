@@ -127,18 +127,21 @@ fn current_rows_share_a_flat_fill_and_vertical_tabs_have_one_guide_per_session()
         assert_eq!(fill.border_color, Some(theme::border_strong()));
     };
     settle(&mut rt);
+    // Hosts, sessions and tabs share one row height.
     check(&rt, "session:0:s", 32.);
+    assert_eq!(rect(&rt, "host:0")[3], 32.);
     rt.update(|s, _| s.set_tab_position(TabPosition::Sidebar));
     settle(&mut rt);
     check(&rt, "sidebar-tab:0:s:single", 32.);
     let heading = rect(&rt, "session:0:s");
     let first = rect(&rt, "sidebar-tab:0:s:single");
     let last = rect(&rt, "sidebar-tab:0:s:split");
-    assert_eq!(heading[3], 24.);
+    assert_eq!(heading[3], 32.);
+    assert_eq!(rect(&rt, "host:0")[3], 32.);
     assert_eq!(first[0] - heading[0], 14.);
     assert_eq!(
         rect(&rt, "sidebar-guide:0:s"),
-        [heading[0] + 10., first[1], 1., 66.]
+        [heading[0] + 11.5, first[1], 1., 66.]
     );
     assert_eq!(rect(&rt, "session:0:other")[1] - last[1] - last[3], 8.);
     assert!(!has(&rt, "sidebar-guide:0:other"));

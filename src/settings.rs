@@ -57,6 +57,14 @@ pub struct MutedTab {
     pub window: String,
 }
 
+/// A session whose tabs the sidebar keeps folded under its row. Local to this client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollapsedSession {
+    /// The saved host's endpoint.
+    pub endpoint: String,
+    pub session: String,
+}
+
 pub const MAX_PINNED_TABS: usize = 9;
 
 /// A local shortcut to a whole Rex tab, even when it lives on another host.
@@ -440,6 +448,9 @@ pub struct Settings {
     pub muted_tabs: Vec<MutedTab>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_tabs: Vec<PinnedTab>,
+    /// Sessions collapsed in the sidebar, until expanded or ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_sessions: Vec<CollapsedSession>,
     #[serde(skip_serializing_if = "experimental::ExperimentalConfig::is_default")]
     pub experimental: experimental::ExperimentalConfig,
     /// Named multi-server workspaces, in the sidebar's order. Kept while the preview is off.
@@ -586,6 +597,7 @@ impl Default for Settings {
             prompt_cancel_cooldown: true,
             muted_tabs: Vec::new(),
             pinned_tabs: Vec::new(),
+            collapsed_sessions: Vec::new(),
             experimental: experimental::ExperimentalConfig::default(),
             workspaces: Vec::new(),
             last_workspace: None,
@@ -628,6 +640,7 @@ impl Settings {
             && self.workspaces.is_empty()
             && self.pinned_tabs.is_empty()
             && self.muted_tabs.is_empty()
+            && self.collapsed_sessions.is_empty()
     }
 
     pub fn client_label(&self) -> String {
@@ -872,8 +885,9 @@ fn read_object(path: &Path) -> Result<Option<Map<String, Value>>> {
 type Identity = fn(&Value) -> Option<Value>;
 
 /// Lists merged item by item: `hosts` by endpoint, so another window's consent changes stay,
-/// `muted_tabs` by endpoint and window, and `pinned_tabs` by their full target.
-const KEYED_LISTS: [(&str, Identity); 4] = [
+/// `muted_tabs` by endpoint and window, `pinned_tabs` by their full target and
+/// `collapsed_sessions` by endpoint and session.
+const KEYED_LISTS: [(&str, Identity); 5] = [
     ("hosts", |host| {
         host.get("endpoint").filter(|e| e.is_string()).cloned()
     }),
@@ -882,6 +896,10 @@ const KEYED_LISTS: [(&str, Identity); 4] = [
         Some(Value::Array(vec![field("endpoint")?, field("window")?]))
     }),
     ("pinned_tabs", pin_identity),
+    ("collapsed_sessions", |session| {
+        let field = |name| session.get(name).filter(|v| v.is_string()).cloned();
+        Some(Value::Array(vec![field("endpoint")?, field("session")?]))
+    }),
     ("workspaces", workspaces::identity),
 ];
 
