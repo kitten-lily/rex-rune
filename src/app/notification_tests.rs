@@ -275,7 +275,8 @@ fn notification_worker_reconnects_after_a_private_bus_restart() {
                 host: crate::app::workspace::HostId(1),
                 session: "private".into(),
                 window: Some("tab".into()),
-            })
+            }),
+            pane: None,
         })));
     };
     let (bus, service) = start();

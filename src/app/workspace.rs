@@ -291,6 +291,8 @@ pub struct Workspace {
     pub settings_nav: super::settings_nav::Nav,
     /// Each tab's folded activity state when last synced.
     pub tab_states: TabStates,
+    /// Each pane's state for notifications, apart from its tab's.
+    pub pane_news: super::pane_news::PaneNews,
     pub activity_times: HashMap<(HostId, String), super::activity_list::TabTime>,
     pub terminal_list: super::terminal_list::List,
     /// Tabs whose programs finished while the user wasn't looking; they show "Done".
@@ -601,6 +603,7 @@ impl Workspace {
             settings_section: SettingsSection::default(),
             settings_nav: Default::default(),
             tab_states: HashMap::new(),
+            pane_news: Default::default(),
             activity_times: HashMap::new(),
             terminal_list: Default::default(),
             unseen_done: HashSet::new(),
@@ -795,6 +798,7 @@ impl Workspace {
         self.claimed_tabs.retain(|(host, _, _)| *host != id);
         self.claims_sent.retain(|(host, _), _| *host != id);
         self.tab_states.retain(|(host, _), _| *host != id);
+        self.pane_news.forget(id);
         self.unseen_done.retain(|(host, _)| *host != id);
         self.unseen_bells.retain(|(host, _)| *host != id);
         self.activity_epochs.remove(&id);

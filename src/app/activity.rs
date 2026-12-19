@@ -353,7 +353,7 @@ pub(super) fn blocked_word(kind: Option<BlockedKind>) -> &'static str {
     }
 }
 
-fn finished(before: ProgramState, now: ProgramState) -> bool {
+pub(super) fn finished(before: ProgramState, now: ProgramState) -> bool {
     matches!(before, ProgramState::Working | ProgramState::Blocked)
         && matches!(now, ProgramState::Done | ProgramState::Idle)
 }
@@ -457,10 +457,12 @@ impl Workspace {
         let mut results = super::activity_sidebar::Results::new(epoch);
         if self.activity_epochs.insert(id, epoch) != Some(epoch) {
             self.tab_states.retain(|(host, _), _| *host != id);
+            self.pane_news.forget(id);
         }
         let mut now = HashMap::new();
         let mut notes = Vec::new();
         let mut seen_tabs = Vec::new();
+        let mut panes = std::collections::HashSet::new();
         let model = &self.hosts[index].model;
         for (session, view) in &model.views {
             for window in &view.windows {
@@ -492,12 +494,31 @@ impl Workspace {
                 let shown = if done { ProgramState::Done } else { state };
                 let latch = news && !seen && shown == ProgramState::Done;
                 now.insert(key.clone(), (state, seen, latch));
-                if news {
-                    notes.push((shown, session.clone(), window_id, activity, seen));
+                // Notifications follow each pane, so one finishing beside another that still
+                // works is news even though its tab keeps saying Working (`pane_news`). One
+                // notification per tab and state in a sync.
+                for block in blocks(window) {
+                    panes.insert(block.to_owned());
+                    let pane = pane_activity(model, block);
+                    if let Some(shown) = self.pane_news.observe(id, block, &pane)
+                        && !notes
+                            .iter()
+                            .any(|n: &PaneNote| n.window == window_id && n.state == shown)
+                    {
+                        notes.push(PaneNote {
+                            state: shown,
+                            session: session.clone(),
+                            window: window_id.clone(),
+                            block: block.to_owned(),
+                            activity: pane,
+                            seen,
+                        });
+                    }
                 }
             }
         }
         self.hosts[index].pane_results = results;
+        self.pane_news.retain(id, &panes);
         for (key, (state, seen, latch)) in &now {
             if *latch {
                 self.unseen_done.insert(key.clone());
@@ -526,7 +547,8 @@ impl Workspace {
         let config = &self.settings.notifications;
         let requests = notes
             .iter()
-            .map(|(state, session, window, _, seen)| {
+            .map(|note| {
+                let (state, window) = (&note.state, &note.window);
                 let enabled = !self.tab_muted(index, window)
                     && match state {
                         ProgramState::Working => config.working,
@@ -536,8 +558,8 @@ impl Workspace {
                         ProgramState::Idle => false,
                     };
                 Request {
-                    event: server.activity(session, window, *state),
-                    seen: *seen,
+                    event: server.pane_activity(&note.session, window, &note.block, *state),
+                    seen: note.seen,
                     desktop: enabled && config.system_notifications,
                     sound: enabled
                         && config.play_sounds
@@ -545,23 +567,23 @@ impl Workspace {
                 }
             })
             .collect();
-        for ((state, session, window, activity, _), claim) in notes
+        for (note, claim) in notes
             .into_iter()
             .zip(self.notify_coord.claim_batch(requests))
         {
-            self.notify_state(index, state, session, window, &activity, claim);
+            self.notify_state(index, note, claim);
         }
     }
 
-    fn notify_state(
-        &mut self,
-        index: usize,
-        state: ProgramState,
-        session: String,
-        window: String,
-        activity: &TabActivity,
-        claim: Claim,
-    ) {
+    fn notify_state(&mut self, index: usize, note: PaneNote, claim: Claim) {
+        let PaneNote {
+            state,
+            session,
+            window,
+            block,
+            activity,
+            ..
+        } = note;
         // The same news, visibility, mute and event-kind decision feeds both channels, so
         // a sound is heard for exactly what a notification would be posted for. That
         // includes the usual way a program finishes: its status record is removed, which
@@ -598,6 +620,7 @@ impl Workspace {
                 session,
                 window: Some(window),
             }),
+            pane: Some(block),
             kind: Kind::Activity(state),
             note_gen: claim.note_gen,
         });
@@ -671,6 +694,7 @@ impl Workspace {
                     session: notice.session,
                     window,
                 }),
+                pane: Some(notice.block),
                 kind: Kind::Program,
                 note_gen: claim.note_gen,
             });
@@ -716,9 +740,21 @@ impl Workspace {
         self.notification_command(Command::Send(note));
     }
 
-    /// A notification was clicked: raise the window and show its session and tab.
-    pub fn open_note(&mut self, target: NoteTarget, token: Option<String>, tx: &mut Tx) {
+    /// A notification was clicked: raise the window and show its pane, or its tab.
+    pub fn open_note(
+        &mut self,
+        target: NoteTarget,
+        pane: Option<String>,
+        token: Option<String>,
+        tx: &mut Tx,
+    ) {
         self.handle.activate(token.unwrap_or_default());
+        if let Some(block) = pane
+            && target.window.is_some()
+            && self.open_noted_pane(target.clone(), block, tx)
+        {
+            return;
+        }
         self.show_noted_tab(target, tx);
     }
 
@@ -857,6 +893,16 @@ impl Workspace {
 }
 
 pub type TabStates = HashMap<(HostId, String), ProgramState>;
+
+/// A pane's news on its way to a notification.
+struct PaneNote {
+    state: ProgramState,
+    session: String,
+    window: String,
+    block: String,
+    activity: TabActivity,
+    seen: bool,
+}
 
 #[cfg(test)]
 mod tests {

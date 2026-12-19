@@ -33,6 +33,8 @@ pub struct Note {
     pub summary: String,
     pub body: String,
     pub target: Option<NoteTarget>,
+    /// The pane it's about, by block ID: a click focuses that split when it's still there.
+    pub pane: Option<String>,
     pub kind: Kind,
 }
 
@@ -50,6 +52,7 @@ impl Note {
             summary: "Rex test notification".into(),
             body: "Desktop notifications can reach this desktop.".into(),
             target: None,
+            pane: None,
             kind: Kind::Test,
         }
     }
@@ -193,10 +196,10 @@ async fn run(notes: flume::Receiver<Command>, handle: AppHandle<Workspace>, coor
                     }
                 }
                 Event::Click(id) => {
-                    if let Some(target) = ledger.click(id) {
+                    if let Some((target, pane)) = ledger.click(id) {
                         let token = tokens.remove(&id);
                         // Keep the id until Seen closes it (or the desktop reports a close).
-                        handle.update(move |s, tx| s.open_note(target, token, tx));
+                        handle.update(move |s, tx| s.open_note(target, pane, token, tx));
                     }
                 }
                 Event::Closed(id) => {

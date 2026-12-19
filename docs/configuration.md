@@ -757,6 +757,14 @@ On macOS it reports the bundle and permission state in macOS's own words; see
 [the M11 record](parity-2026-11/M11-macos-notifications.md). Optional sounds are
 described in [sounds](parity-2026-11/M3.4-sounds.md).
 
+Activity notifications follow each pane, not its tab. In a split, a pane that
+finishes, fails or asks something notifies even while the other pane is still
+working and the tab still says Working. A finish is announced once: a program
+that clears its working report and then reports Done, or sends Done again, does
+not notify twice until it works again. Clicking a notification shows its tab and
+focuses that pane, as an Activity row in the sidebar does; if the pane has
+closed, its tab is shown with a notice.
+
 ## Activity
 
 Open **Show activity…** from Commands or click the toolbar's activity chip when

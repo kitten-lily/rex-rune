@@ -37,6 +37,7 @@ mod keys;
 mod matching;
 mod navigation;
 mod notify;
+mod pane_news;
 mod server_page;
 mod server_pairing;
 mod server_tailscale;

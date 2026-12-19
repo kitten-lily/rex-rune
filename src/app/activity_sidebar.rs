@@ -77,6 +77,8 @@ pub(super) struct Target {
     pub(super) block: String,
     pub(super) epoch: u64,
     app: Option<String>,
+    /// A notification's pane is focused while it is in its tab, whatever reports there now.
+    any_program: bool,
 }
 
 pub(super) struct PendingFocus {
@@ -277,6 +279,7 @@ impl Workspace {
                         epoch: host.model.activity_epoch,
                         block: block.into(),
                         app: record.app.clone(),
+                        any_program: false,
                     },
                     host: tab.host,
                     name,
@@ -327,6 +330,35 @@ impl Workspace {
         Some((index, window))
     }
 
+    /// A clicked notification's pane: focus that split as an Activity row would, or show its
+    /// tab with a notice when the pane has left it. False when the pane can't be looked up.
+    pub(super) fn open_noted_pane(&mut self, tab: NoteTarget, block: String, tx: &mut Tx) -> bool {
+        let Some(index) = self.host_index(tab.host) else {
+            return false;
+        };
+        let target = Target {
+            tab,
+            block,
+            epoch: self.hosts[index].model.activity_epoch,
+            app: None,
+            any_program: true,
+        };
+        if self.activity_window(&target).is_some() {
+            self.choose_activity_pane(target, tx);
+            return true;
+        }
+        let tab_there = self.hosts[index]
+            .model
+            .views
+            .get(&target.tab.session)
+            .is_some_and(|v| v.windows.iter().any(|w| w.window_id == target.tab.window));
+        self.show_noted_tab(target.tab, tx);
+        if tab_there {
+            self.inform("That pane has closed. Showing its tab.");
+        }
+        true
+    }
+
     pub(super) fn choose_activity_pane(&mut self, target: Target, tx: &mut Tx) {
         // A focus request already on the wire cannot be cancelled. A cached view of the old
         // split would falsely confirm a second click on that split.
@@ -362,6 +394,9 @@ impl Workspace {
     /// target shell does not tell us which split is focused.
     pub(super) fn reporting_window(&self, target: &Target) -> Option<usize> {
         let (index, _) = self.activity_window(target)?;
+        if target.any_program {
+            return Some(index);
+        }
         (report(&self.hosts[index].model, &target.block)?.app == target.app).then_some(index)
     }
 
