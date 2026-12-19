@@ -186,6 +186,11 @@ fn terminator(bytes: &[u8], from: usize, split: bool) -> Option<usize> {
 /// terminal is drawn anyway, as in Ghostty.
 pub const RENDER_HOLD_LIMIT: Duration = Duration::from_secs(1);
 
+/// How long a Kitty image sent in chunks may hold rendering before the terminal is drawn
+/// without it. Long enough for a large frame to arrive, short enough that a program that
+/// stops mid-image does not freeze its pane.
+pub const IMAGE_HOLD_LIMIT: Duration = Duration::from_millis(250);
+
 pub struct TerminalStream {
     pub terminal: Option<Terminal>,
     snapshot: SnapshotBuffer,
@@ -196,6 +201,10 @@ pub struct TerminalStream {
     graphics_ready: bool,
     /// When the running program began its current synchronized update.
     held_since: Option<Instant>,
+    /// A Kitty image arriving in chunks, during which Ghostty has no image to draw.
+    image_load: graphics::ChunkedLoad,
+    /// When the image arriving in chunks began.
+    image_since: Option<Instant>,
     /// The cursor this client draws until the program asks for a shape of its own.
     cursor_style: CursorShape,
 }
@@ -210,6 +219,8 @@ impl TerminalStream {
             exit_code: None,
             graphics_ready: false,
             held_since: None,
+            image_load: graphics::ChunkedLoad::default(),
+            image_since: None,
             cursor_style: CursorShape::Block,
         }
     }
@@ -227,13 +238,22 @@ impl TerminalStream {
     /// The program is in the middle of a synchronized update (mode 2026), so drawing now
     /// would show it half done: a full-screen program redrawing after a resize would flash
     /// blank. A hold past [`RENDER_HOLD_LIMIT`] is ended here, as a program may never end it.
+    ///
+    /// A Kitty image arriving in chunks holds rendering too, for at most
+    /// [`IMAGE_HOLD_LIMIT`]: Ghostty drops the image it replaces when the first chunk
+    /// arrives, so drawing before the last one would flash the pane without it.
     pub fn render_held(&mut self, now: Instant) -> Result<bool> {
         let Some(terminal) = self.terminal.as_mut() else {
             return Ok(false);
         };
         if !terminal.mode(Mode::SYNC_OUTPUT)? {
             self.held_since = None;
-            return Ok(false);
+            if !self.image_load.open() {
+                self.image_since = None;
+                return Ok(false);
+            }
+            let since = *self.image_since.get_or_insert(now);
+            return Ok(now.duration_since(since) < IMAGE_HOLD_LIMIT);
         }
         let since = *self.held_since.get_or_insert(now);
         if now.duration_since(since) < RENDER_HOLD_LIMIT {
@@ -264,6 +284,8 @@ impl TerminalStream {
                 set_default_cursor(&mut terminal, self.cursor_style)?;
             }
             read_steady_requests(&mut terminal)?;
+            self.image_load.reset();
+            self.image_since = None;
             self.terminal = Some(terminal);
             self.snapshot_count += 1;
             tail = rest;
@@ -272,11 +294,13 @@ impl TerminalStream {
             bytes
         };
         let terminal = self.terminal.as_mut().expect("snapshot installed terminal");
+        let image_load = &mut self.image_load;
         let parser = &mut self.parser;
         let exit_code = &mut self.exit_code;
         parser.feed_with(bytes, |chunk| {
             let value = match chunk {
                 Chunk::Output(output) => {
+                    image_load.feed(output);
                     // The VT parser retains partial sequences across writes. Limit the
                     // bytes per drain so even one large feed cannot build a large queue.
                     for bytes in output.chunks(4096) {
@@ -1210,6 +1234,47 @@ mod tests {
             !stream.render_held(late).unwrap(),
             "and is ended, not restarted"
         );
+    }
+    #[test]
+    fn a_kitty_image_in_chunks_holds_rendering_until_its_last_chunk_or_the_limit() {
+        let terminal = Terminal::new(ghostty_vt::TerminalOptions::default()).unwrap();
+        let mut stream = TerminalStream::new(42);
+        stream
+            .feed(&ghostty_vt::snapshot::encode(&terminal).unwrap())
+            .unwrap();
+        let start = Instant::now();
+        // The first chunk, split across reads inside its escape and its control data.
+        for piece in [
+            &b"text\x1b"[..],
+            b"_Ga=T,f=24,s=2,v=1,i=1,q=2,m",
+            b"=1;AAAA",
+            b"AA\x1b\\",
+        ] {
+            stream.feed(piece).unwrap();
+        }
+        assert!(stream.render_held(start).unwrap(), "the image is half sent");
+        stream.feed(b"\x1b_Gm=0;AA\x1b\\").unwrap();
+        assert!(
+            !stream.render_held(start).unwrap(),
+            "the last chunk draws the new image"
+        );
+
+        // A one-piece image, a delete, and text with escapes hold nothing.
+        stream
+            .feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;AAAA\x1b\\\x1b_Ga=d,d=A,q=2\x1b\\\x1b[1mbold\x1b[0m")
+            .unwrap();
+        assert!(!stream.render_held(start).unwrap());
+
+        // A program that stops mid-image does not freeze its pane.
+        stream
+            .feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2,m=1;AAAA\x1b\\")
+            .unwrap();
+        assert!(stream.render_held(start).unwrap());
+        let late = start + IMAGE_HOLD_LIMIT;
+        assert!(!stream.render_held(late).unwrap(), "the hold has a limit");
+        assert!(!stream.render_held(late).unwrap(), "and is not restarted");
+        stream.feed(b"\x1b_Gm=0;AA\x1b\\").unwrap();
+        assert!(!stream.render_held(late).unwrap());
     }
     #[test]
     fn every_apc_split_and_false_nonce() {

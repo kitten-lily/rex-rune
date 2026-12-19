@@ -585,8 +585,16 @@ impl Term {
                     } else {
                         // Large images borrow a content-addressed handle from Rune's
                         // ImageCache: never overwrite it with set_shared or reuse it
-                        // across the shared/cached boundary.
-                        cached.texture = image_texture(cache, pixels);
+                        // across the shared/cached boundary. The last frame that was
+                        // ready stays on screen until the new one is, so a program that
+                        // replaces a large image every frame does not blank the pane.
+                        let held = if cached.ready() {
+                            Some(cached.texture.clone())
+                        } else {
+                            cached.held.take()
+                        };
+                        (cached.texture, cached.entry) = image_texture(cache, pixels);
+                        cached.held = if cached.ready() { None } else { held };
                         cached.shared = shared;
                     }
                     cached.pixels = Arc::clone(pixels);
@@ -620,6 +628,7 @@ impl Term {
                 continue;
             }
             let shared = shares_pixels(pixels);
+            let mut entry = None;
             let texture = if shared {
                 match recycled
                     .get_mut(&(pixels.width, pixels.height))
@@ -629,16 +638,20 @@ impl Term {
                         texture.set_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
                         texture
                     }
-                    None => image_texture(cache, pixels),
+                    None => image_texture(cache, pixels).0,
                 }
             } else {
-                image_texture(cache, pixels)
+                let (texture, cache_entry) = image_texture(cache, pixels);
+                entry = cache_entry;
+                texture
             };
             self.images.insert(
                 (pixels.screen, pixels.id),
                 CachedImage {
                     pixels: Arc::clone(pixels),
                     texture,
+                    entry,
+                    held: None,
                     shared,
                     stamp,
                 },
@@ -1985,8 +1998,34 @@ fn decoration_shape(style: &RunStyle, width: f32, height: f32, px: f32) -> Shape
 struct CachedImage {
     pixels: Arc<ImagePixels>,
     texture: rune::Pixels,
+    /// The cache entry behind a large image's `texture`, which says when it is ready, and
+    /// when it was asked for.
+    entry: Option<(rune::Image, Instant)>,
+    /// The last ready texture of a replaced large image, drawn until `texture` is ready.
+    held: Option<rune::Pixels>,
     shared: bool,
     stamp: u64,
+}
+
+impl CachedImage {
+    /// Whether `texture` can be drawn: shared handles are ready at once, cached ones once
+    /// Rune has uploaded them to the GPU. Decoded is not enough: a decoded image that is not
+    /// resident draws nothing while its upload runs. Without a GPU uploader (tests, or a lost
+    /// device) nothing becomes resident, so a decoded image counts as ready after a grace
+    /// period rather than holding the old frame forever.
+    fn ready(&self) -> bool {
+        self.entry.as_ref().is_none_or(|(entry, asked)| {
+            entry.is_resident() || (entry.is_ready() && asked.elapsed() >= LARGE_IMAGE_UPLOAD_GRACE)
+        })
+    }
+
+    /// The texture to draw: the newest once it is ready, until then the last one that was.
+    fn drawn(&self) -> &rune::Pixels {
+        match &self.held {
+            Some(held) if !self.ready() => held,
+            _ => &self.texture,
+        }
+    }
 }
 
 /// Kitty tiles are small enough for Rune's zero-copy shared path, which uploads
@@ -1994,19 +2033,30 @@ struct CachedImage {
 /// cache's off-thread premultiplied mips instead.
 const SHARED_IMAGE_MAX: u32 = 2048;
 
+/// How long a decoded large image may wait for its GPU upload before it is drawn anyway.
+const LARGE_IMAGE_UPLOAD_GRACE: Duration = Duration::from_millis(500);
+
 /// Whether this image takes Rune's zero-copy shared path rather than the cache's mips.
 fn shares_pixels(pixels: &ImagePixels) -> bool {
     pixels.width.max(pixels.height) <= SHARED_IMAGE_MAX
 }
 
-fn image_texture(cache: &rune::ImageCache, pixels: &ImagePixels) -> rune::Pixels {
+/// A handle for these pixels, with the cache entry behind it when the image is large.
+fn image_texture(
+    cache: &rune::ImageCache,
+    pixels: &ImagePixels,
+) -> (rune::Pixels, Option<(rune::Image, Instant)>) {
     if shares_pixels(pixels) {
-        rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
+        (
+            rune::Pixels::from_shared(pixels.width, pixels.height, Arc::clone(&pixels.rgba)),
+            None,
+        )
     } else {
-        cache
-            .rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba))
-            .pixels()
-            .clone()
+        let entry = cache.rgba(pixels.width, pixels.height, Arc::clone(&pixels.rgba));
+        // Upload off the UI thread as soon as it is decoded, so the held frame can give way
+        // to this one without a blank frame in between.
+        entry.warm();
+        (entry.pixels().clone(), Some((entry, Instant::now())))
     }
 }
 
@@ -2320,7 +2370,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
             let pixels = &image.pixels;
             if let Some(cached) = term.images.get(&(pixels.screen, pixels.id)) {
                 grid =
-                    grid.child(image_el(image, &cached.texture, frame, m, start).key(node.clone()));
+                    grid.child(image_el(image, cached.drawn(), frame, m, start).key(node.clone()));
             }
         }
         grid

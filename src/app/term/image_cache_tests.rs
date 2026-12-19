@@ -226,10 +226,12 @@ fn large_images_take_the_cache_mip_chain_instead_of_the_shared_path() {
     };
     assert!(shares_pixels(&small));
     assert!(!shares_pixels(&large));
-    let shared = image_texture(&cache, &small);
+    let (shared, entry) = image_texture(&cache, &small);
+    assert!(entry.is_none(), "a shared handle has no cache entry");
     assert_eq!(shared.size(), (2048, 1));
     // The cache's own handle is not ready until its worker has premultiplied the image.
-    let cached = image_texture(&cache, &large);
+    let (cached, entry) = image_texture(&cache, &large);
+    assert!(entry.is_some(), "a large handle comes from the cache");
     assert_eq!(cached.size(), (0, 0));
 }
 
@@ -323,4 +325,54 @@ fn evicted_large_image_is_never_recycled() {
         handle(pane.cache.rgba(2049, 1, red_rgba).pixels()).0,
         first_id
     );
+}
+
+#[test]
+fn a_replaced_large_image_stays_drawn_until_its_successor_is_ready() {
+    let mut pane = Pane::new(&kitty(1, 2560, 1400, [255, 0, 0, 255]));
+    let key = (pane.screen(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pane.term.images[&key].ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the red image never got ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let red = handle(&pane.term.images[&key].texture).0;
+    assert_eq!(handle(pane.term.images[&key].drawn()).0, red);
+
+    // Blue replaces red. Until blue is ready the pane keeps drawing red, not nothing.
+    pane.show(&kitty(1, 2560, 1400, [0, 0, 255, 255]));
+    let cached = &pane.term.images[&key];
+    let blue = handle(&cached.texture).0;
+    assert_ne!(blue, red);
+    assert!(
+        !cached.ready(),
+        "a 2560x1400 frame takes its worker a moment"
+    );
+    assert_eq!(
+        handle(cached.drawn()).0,
+        red,
+        "the last ready frame is drawn"
+    );
+    // Green replaces blue before blue was ready: red, the last ready frame, stays drawn.
+    pane.show(&kitty(1, 2560, 1400, [0, 255, 0, 255]));
+    let cached = &pane.term.images[&key];
+    if !cached.ready() {
+        let drawn = handle(cached.drawn()).0;
+        assert!(
+            drawn == red || drawn == blue,
+            "a ready earlier frame is drawn"
+        );
+    }
+    while !pane.term.images[&key].ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the green image never got ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let cached = &pane.term.images[&key];
+    assert_eq!(handle(cached.drawn()).0, handle(&cached.texture).0);
 }

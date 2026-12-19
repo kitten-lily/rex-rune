@@ -11,6 +11,86 @@ use std::{collections::HashMap, sync::Arc};
 
 pub const IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// Watches the output a terminal is fed for a Kitty image sent in chunks. Ghostty deletes
+/// an image, placements included, when a new transmission under its id begins, and adds
+/// the new one only when the last chunk arrives. A frame drawn in between shows no image,
+/// so a program that replaces a large image every frame would blank the pane each time.
+#[derive(Default)]
+pub struct ChunkedLoad {
+    /// How much of `ESC _ G` the output last ended in.
+    matched: u8,
+    /// The control data of the graphics command being read, up to its `;` or end.
+    control: Option<Vec<u8>>,
+    open: bool,
+}
+
+impl ChunkedLoad {
+    /// Longest control data read; a real command's keys fit well within this.
+    const CONTROL_LIMIT: usize = 256;
+
+    /// Whether a chunked transmission has begun and its last chunk has not arrived.
+    pub fn open(&self) -> bool {
+        self.open
+    }
+
+    /// Forget any transmission, as a newly restored terminal has none in progress.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if let Some(control) = &mut self.control {
+                match rest.iter().position(|&b| b == b';' || b == 0x1b) {
+                    Some(end) => {
+                        control.extend_from_slice(&rest[..end]);
+                        self.open = more_chunks(control);
+                        self.control = None;
+                        // ESC here starts the command's terminator, not a new command.
+                        self.matched = 0;
+                        rest = &rest[end + 1..];
+                    }
+                    None => {
+                        control.extend_from_slice(rest);
+                        if control.len() > Self::CONTROL_LIMIT {
+                            self.control = None;
+                        }
+                        return;
+                    }
+                }
+                continue;
+            }
+            if self.matched == 0 {
+                match rest.iter().position(|&b| b == 0x1b) {
+                    Some(at) => {
+                        self.matched = 1;
+                        rest = &rest[at + 1..];
+                    }
+                    None => return,
+                }
+                continue;
+            }
+            let byte = rest[0];
+            rest = &rest[1..];
+            self.matched = match (self.matched, byte) {
+                (_, 0x1b) => 1,
+                (1, b'_') => 2,
+                (2, b'G') => {
+                    self.control = Some(Vec::new());
+                    0
+                }
+                _ => 0,
+            };
+        }
+    }
+}
+
+/// Whether a graphics command's control data says more chunks follow (`m=1`).
+fn more_chunks(control: &[u8]) -> bool {
+    control.split(|&b| b == b',').any(|pair| pair == b"m=1")
+}
+
 #[derive(Clone, Debug)]
 pub struct ImagePixels {
     pub screen: i32,
