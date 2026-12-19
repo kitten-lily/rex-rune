@@ -6,6 +6,7 @@
 //! Every change is one a person makes here, for the host and connection on screen. Turning
 //! it off and signing out are confirmed first, and checked again before anything is sent. A
 //! sign-in link is opened only when the person presses Open, never when it arrives.
+use super::platform::server_unit::{self, UnitState};
 use super::{
     server_page::{address_row, endpoint_is_local_or_ssh, fact, last_state, pair_row},
     settings_kit::{self as kit, ChipTone, button, card, footnote, state_chip},
@@ -263,6 +264,85 @@ impl Workspace {
         self.panel.as_mut().unwrap().tailscale = Some(target);
     }
 
+    /// What `zz-tailscale.conf` says, while Settings shows this machine's own server: a
+    /// host on a local Unix socket, with Rex's systemd user unit installed.
+    pub(super) fn kept_on_here(&self) -> Option<&UnitState> {
+        let saved = self.settings.hosts.get(self.active)?;
+        if !saved.endpoint.starts_with("unix://") {
+            return None;
+        }
+        self.server_unit
+            .as_ref()
+            .filter(|state| **state != UnitState::Unavailable)
+    }
+
+    /// Keep on after restarts: on writes the drop-in under this machine's default device
+    /// name and turns built-in Tailscale on now if it is off; off removes the drop-in and
+    /// leaves the running server as it is. Nothing restarts the server.
+    pub fn toggle_tailscale_kept_on(&mut self) {
+        match self.kept_on_here() {
+            Some(UnitState::Off) => {
+                let name = server_unit::default_name(&server_unit::host_name());
+                self.keep_tailscale_on_as(&name);
+            }
+            Some(UnitState::On { .. }) => {
+                let Some(place) = self.server_unit_place.clone() else {
+                    return;
+                };
+                match place.stop_keeping() {
+                    Ok(()) => self.inform(
+                        "Removed zz-tailscale.conf. The server starts without built-in Tailscale from its next restart; it stays as it is until then.",
+                    ),
+                    Err(error) => self.notify(error),
+                }
+                self.server_unit = Some(place.read());
+            }
+            _ => {}
+        }
+    }
+
+    /// Write the drop-in with this device name, and turn built-in Tailscale on now if it is
+    /// off and can be changed from here.
+    pub(super) fn keep_tailscale_on_as(&mut self, name: &str) {
+        let Some(place) = self.server_unit_place.clone() else {
+            return;
+        };
+        match place.keep_on(name) {
+            Ok(()) => {
+                self.inform(format!(
+                    "Saved in zz-tailscale.conf: the server starts with built-in Tailscale as {name} from its next restart."
+                ));
+                if self
+                    .tailscale_here()
+                    .is_ok_and(|reported| !Phase::of(reported).is_on())
+                {
+                    self.toggle_tailscale();
+                }
+            }
+            Err(error) => self.notify(error),
+        }
+        self.server_unit = Some(place.read());
+    }
+
+    /// Write the drop-in again under its name, with the command `rex.service` starts now.
+    pub fn update_tailscale_dropin(&mut self) {
+        if let Some(UnitState::On { name, .. }) = self.kept_on_here().cloned() {
+            self.keep_tailscale_on_as(&name);
+        }
+    }
+
+    pub fn open_tailscale_device_name(&mut self) {
+        let current = match self.kept_on_here() {
+            Some(UnitState::On { name, .. }) => name.clone(),
+            _ => return,
+        };
+        self.open_panel(
+            super::panel::PanelKind::Form(super::panel::Form::TailscaleDeviceName),
+            "Tailnet device name",
+            &[("Device name", "rex-laptop", &current)],
+        );
+    }
+
     /// The confirmation's answer: sent only for the same host, connection and endpoint, while
     /// built-in Tailscale is still on and can still be changed from here.
     pub(super) fn confirmed_tailscale(&mut self, target: TailscaleTarget) {
@@ -278,6 +358,63 @@ impl Workspace {
         }
         self.send_tailscale(target.action);
     }
+}
+
+/// Keep on after restarts and the device name, for this machine's own server.
+fn kept_on_rows(state: &UnitState, host: &str) -> Vec<El> {
+    let (on, detail) = match state {
+        UnitState::On { .. } => (
+            true,
+            "This machine's Rex server starts with built-in Tailscale, from zz-tailscale.conf in rex.service.d. Changes apply when the server restarts; Rex Rune never restarts it.".to_owned(),
+        ),
+        UnitState::Off => (
+            false,
+            "Writes zz-tailscale.conf in rex.service.d so this machine's Rex server starts with built-in Tailscale, and turns it on now. Rex Rune never restarts the server.".to_owned(),
+        ),
+        _ => (
+            false,
+            format!("{} is not one Rex Rune wrote, so it is left alone.", server_unit::FILE),
+        ),
+    };
+    let mut rows = vec![kit::setting(
+        "Keep on after restarts",
+        &detail,
+        Switch::new(on)
+            .flat()
+            .label(format!(
+                "Keep built-in Tailscale on after restarts for {host}"
+            ))
+            .hide_label()
+            .disabled(matches!(state, UnitState::Foreign))
+            .on_toggle(|s: &mut Workspace| s.toggle_tailscale_kept_on())
+            .build(palette().kit())
+            .key("server-tailscale-kept-on"),
+    )];
+    if let UnitState::On { stale: true, .. } = state {
+        rows.push(kit::setting(
+            "Start command changed",
+            &format!("rex.service now starts a different command, such as a moved rex binary, but {} still starts the old one. Update writes it again with the current command.", server_unit::FILE),
+            button(
+                "server-tailscale-dropin-update",
+                "Update",
+                Pill::Primary,
+                |s, _| s.update_tailscale_dropin(),
+            ),
+        ));
+    }
+    if let UnitState::On { name, .. } = state {
+        rows.push(kit::setting(
+            "Tailnet device name",
+            &format!("{name}. Applies when the server restarts."),
+            button(
+                "server-tailscale-device-name",
+                "Change…",
+                Pill::Neutral,
+                |s, _| s.open_tailscale_device_name(),
+            ),
+        ));
+    }
+    rows
 }
 
 fn members_row(reported: &Tailscale, manageable: bool, busy: bool, host: &str) -> El {
@@ -509,6 +646,9 @@ pub fn section(
         ),
         pair_row(model.connected && remote.is_some(), remote.is_some()),
     ];
+    if let Some(state) = s.kept_on_here() {
+        rows.splice(1..1, kept_on_rows(state, host));
+    }
     if let Some(reported) = reported {
         let phase = Phase::of(reported);
         rows.push(members_row(reported, manage.is_ok(), busy, host));

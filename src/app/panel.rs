@@ -410,6 +410,8 @@ pub enum Form {
     DownloadFolder,
     /// Custom SSH agent Unix socket path: `ssh.agent`.
     SshAgentSocket,
+    /// The tailnet device name `zz-tailscale.conf` starts this machine's server with.
+    TailscaleDeviceName,
     /// `None`: the selected session (Commands); `Some`: a sidebar row's session.
     RenameSession(Option<SessionTarget>),
     RenameWindow(String),

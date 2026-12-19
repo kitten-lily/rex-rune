@@ -5,6 +5,8 @@ mod controls;
 mod pairing;
 #[path = "server_tailscale_tests.rs"]
 mod tailscale;
+#[path = "server_unit_page_tests.rs"]
+mod unit;
 use super::pane_verb_tests::{Camera, framed_terminal, rect};
 use super::*;
 use crate::app::{panel::SettingsSection, server_page};

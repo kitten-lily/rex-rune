@@ -181,17 +181,25 @@ impl Workspace {
         };
         if !visible {
             panel.server_refresh = None;
+            self.server_unit = None;
             return (false, None);
         }
         let cadence = if watch.is_some() { 1 } else { 60 };
         let deadline = panel
             .server_refresh
             .get_or_insert(now + std::time::Duration::from_secs(cadence));
-        let changed = now >= *deadline;
+        let mut changed = now >= *deadline;
         if changed {
             *deadline = now + std::time::Duration::from_secs(cadence);
         }
-        (changed, Some(deadline.saturating_duration_since(now)))
+        let next = deadline.saturating_duration_since(now);
+        // The drop-in is read when the page opens and on each refresh, not on every frame.
+        if self.server_unit.is_none() || changed {
+            let read = self.server_unit_place.as_ref().map(|place| place.read());
+            changed |= read != self.server_unit;
+            self.server_unit = read;
+        }
+        (changed, Some(next))
     }
 }
 
