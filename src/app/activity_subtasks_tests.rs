@@ -300,3 +300,63 @@ fn an_axel_agents_name_takes_its_colour_from_this_machines_axel() {
         .expect("the unit row's name");
     assert_eq!(name.text_color, Some(crate::app::rgb(red)));
 }
+
+#[test]
+fn subtask_rows_follow_the_activity_dots_and_light_an_unseen_done() {
+    let mut ws = suite();
+    ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+    ws.hosts[0]
+        .pane_results
+        .done
+        .entry("build".into())
+        .or_default()
+        .insert("unit".into(), true);
+    let process = ws
+        .activity_processes()
+        .into_iter()
+        .find(|p| p.target.block == "build")
+        .unwrap();
+    let unit = process.subtasks.iter().find(|t| t.id == "unit").unwrap();
+    assert!(unit.unread, "a finish not yet seen");
+    let notifications = &mut ws.settings.notifications;
+    notifications.show_in_tabs = true;
+    notifications.show_working_in_tabs = true;
+    notifications.working_dots = true;
+    let (rt, row) = shown(ws, |_| {});
+    // integration (working) shows dots, not the word.
+    let word = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(&format!("{row}:subtask:0:word")))
+        .unwrap();
+    assert_eq!(word.text, None, "dots, not a word");
+    assert_eq!(text_of(&rt, &format!("{row}:subtask:2:word")), "Done");
+}
+
+#[test]
+fn a_tab_whose_focused_pane_doesnt_report_keeps_its_reporting_row_current() {
+    // "build" reports; give its tab a silent pane, like an Axel thread's compose pane.
+    let mut ws = suite();
+    let model = &mut ws.hosts[0].model;
+    let window = model
+        .views
+        .values_mut()
+        .flat_map(|v| &mut v.windows)
+        .find(|w| {
+            w.layers
+                .iter()
+                .flat_map(|l| &l.blocks)
+                .any(|b| b.block_id.as_deref() == Some("build"))
+        })
+        .unwrap();
+    let mut silent = window.layers[0].blocks[0].clone();
+    silent.block_id = Some("compose".into());
+    window.layers[0].blocks.push(silent);
+    window.focused_block_id = Some("compose".into());
+    let window = window.clone();
+    let model = &ws.hosts[0].model;
+    assert_eq!(ws.current_activity_block(model, &window), Some("build"));
+    let mut quiet = window.clone();
+    quiet.focused_block_id = Some("build".into());
+    assert_eq!(ws.current_activity_block(model, &quiet), Some("build"));
+}

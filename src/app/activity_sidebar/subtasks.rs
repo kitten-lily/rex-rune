@@ -14,6 +14,8 @@ use super::deciding;
 /// One subtask record, for the row's subtask display.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct Subtask {
+    /// Its record id, as the pane's finished reports are kept by.
+    pub id: String,
     /// Its title, else the last segment of its id.
     pub name: String,
     pub state: ProgramState,
@@ -23,6 +25,8 @@ pub(in crate::app) struct Subtask {
     pub age: Option<Age>,
     /// Reported by Axel (`app=axel`), so its name is an agent's.
     pub axel: bool,
+    /// A Done not yet seen, as a tab's accent Done.
+    pub unread: bool,
 }
 
 fn depth(id: &str) -> usize {
@@ -72,6 +76,7 @@ pub(in crate::app) fn subtasks(model: &HostModel, block: &str, muted: bool) -> V
         .iter()
         .filter(|(id, _)| Some(id.as_str()) != own)
         .map(|(id, r)| Subtask {
+            id: id.clone(),
             name: r
                 .title
                 .as_deref()
@@ -93,6 +98,7 @@ pub(in crate::app) fn subtasks(model: &HostModel, block: &str, muted: bool) -> V
             progress: r.progress.filter(|_| r.state == ProgramState::Working),
             age: r.age.filter(|_| !muted),
             axel: r.app.as_deref() == Some("axel"),
+            unread: false,
         })
         .collect()
 }

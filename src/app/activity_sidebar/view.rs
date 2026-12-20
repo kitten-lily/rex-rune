@@ -3,7 +3,7 @@
 use super::subtasks::{Subtask, summary};
 use super::{Process, Workspace, pane_key, sanitize_text};
 use crate::app::{
-    activity::blocked_word,
+    activity::{blocked_word, dots_for, working_dots},
     activity_list::elapsed,
     panel::Intent,
     sidebar::{self, host_header},
@@ -301,7 +301,7 @@ impl Process {
         // One name column, so the messages start together; a long name truncates in it.
         let names = shown
             .iter()
-            .map(|t| rune::text::advance(&t.name, ui(11.5)))
+            .map(|t| rune::text::advance(&t.name, ui(11.)))
             .fold(0., f32::max)
             .ceil()
             .min(SUBTASK_NAME_MAX);
@@ -343,6 +343,7 @@ impl Process {
             ProgramState::Blocked => (blocked_word(task.kind), warning()),
             ProgramState::Error => ("Error", danger()),
             ProgramState::Working => ("Working", muted_on_rail()),
+            ProgramState::Done if task.unread => ("Done", accent()),
             ProgramState::Done => ("Done", muted_on_rail()),
             ProgramState::Idle => ("Idle", muted_on_rail()),
         };
@@ -373,8 +374,9 @@ impl Process {
                     .inert(),
             )
             .child(
+                // The message's size, so the two share a baseline.
                 text(task.name.clone())
-                    .font(ui(11.5))
+                    .font(ui(11.))
                     // A step quieter than the message beside it, unless it needs you or failed.
                     // An Axel agent in its own colour, from this machine's Axel.
                     .color(if bright {
@@ -401,14 +403,26 @@ impl Process {
                     .min_w(0.),
             );
         // The agent's state, not when it last reported: the time is the word's tooltip.
-        let mut state = text(word)
-            .key(format!("{key}:word"))
-            .font(medium(10.5))
-            .color(rgb(activity_ink(ink_tone, muted_on_rail())));
-        if let Some(since) = &since {
-            state = state.help(format!("{} ({})", since.label, since.text));
-        }
-        line = line.child(state);
+        let tooltip = since
+            .as_ref()
+            .map(|since| format!("{} ({})", since.label, since.text));
+        // Settings → Notifications' activity dots stand in for Working here too.
+        let state = if dots_for(&s.settings.notifications, word) {
+            working_dots(
+                format!("{key}:word"),
+                rgb(muted_on_rail()),
+                tooltip.clone().unwrap_or_else(|| word.to_owned()),
+            )
+        } else {
+            text(word)
+                .key(format!("{key}:word"))
+                .font(medium(10.5))
+                .color(rgb(activity_ink(ink_tone, muted_on_rail())))
+        };
+        line = line.child(match tooltip {
+            Some(tooltip) => state.help(tooltip),
+            None => state,
+        });
         if bars && let Some(n) = task.progress {
             line = line.child(bar(
                 format!("{key}:progress"),
