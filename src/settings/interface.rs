@@ -2,6 +2,69 @@
 use serde::{Deserialize, Serialize};
 
 /// How the local interface moves. Keep today's timing for older or unknown settings.
+/// How Settings → Activity lists a pane's subtask records: OSC 7501 records below the pane's
+/// own (`task/1` under the root, `build/fetch` under `build`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySubtasks {
+    /// A row under the pane's row per subtask.
+    Nested,
+    /// Rows only for subtasks that need you or failed.
+    NestedTrouble,
+    /// "2/3" done beside the pane's name.
+    Count,
+    /// A coloured dot per subtask beside the pane's name.
+    Pips,
+    /// "1 of 3 done · 1 needs you" in place of the pane's message.
+    Summary,
+    #[default]
+    #[serde(other)]
+    Hidden,
+}
+
+impl ActivitySubtasks {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Which record decides an Activity row's section and word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityParentState {
+    /// The pane's own record (the shallowest), leaving its subtasks' states to their display.
+    Own,
+    /// The highest state among all the pane's records, subtasks included.
+    #[default]
+    #[serde(other)]
+    Highest,
+}
+
+impl ActivityParentState {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Progress bars on Activity rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityBars {
+    /// The pane's bar: its OSC 9;4 report, else its own record's percentage.
+    Parents,
+    /// The pane's bar, and one on each nested subtask that reports a percentage.
+    All,
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+impl ActivityBars {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationStyle {
@@ -191,6 +254,13 @@ pub struct InterfaceConfig {
     /// Grouping of the By state sidebar's Activity view, independent of the Activity popup.
     #[serde(skip_serializing_if = "super::ActivityView::is_priority")]
     pub activity_grouping: super::ActivityView,
+    /// Settings → Activity: how a pane's subtask records show in the sidebar's Activity view.
+    #[serde(skip_serializing_if = "ActivitySubtasks::is_default")]
+    pub activity_subtasks: ActivitySubtasks,
+    #[serde(skip_serializing_if = "ActivityParentState::is_default")]
+    pub activity_parent_state: ActivityParentState,
+    #[serde(skip_serializing_if = "ActivityBars::is_default")]
+    pub activity_bars: ActivityBars,
     /// Uncheck Show Idle Tabs in By state's All Tabs view.
     #[serde(
         skip_serializing_if = "std::ops::Not::not",
@@ -309,6 +379,9 @@ impl Default for InterfaceConfig {
             keep_tabs_in_toolbar: false,
             sidebar_activity: false,
             activity_grouping: super::ActivityView::default(),
+            activity_subtasks: ActivitySubtasks::default(),
+            activity_parent_state: ActivityParentState::default(),
+            activity_bars: ActivityBars::default(),
             hide_idle_tabs: false,
             hide_idle_activity: false,
             tabs_fill_available_space: false,

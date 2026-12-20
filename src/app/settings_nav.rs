@@ -89,6 +89,9 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
                 "agents skill hooks claude codex opencode pi agy antigravity"
             }
             SettingsSection::Notifications => "alerts sound bell desktop activity status working",
+            SettingsSection::Activity => {
+                "activity list subtasks swarm workers progress bars grouping session priority"
+            }
             SettingsSection::Hosts if ssh_available => {
                 "servers ssh agent 1password bitwarden secretive gpg yubikey custom socket identityagent tailscale tailnet endpoint remote control prompts script rex.ui shared host rex hosts sync"
             }

@@ -8,7 +8,7 @@ use rex_rune::{
 };
 use std::time::{Duration, Instant};
 
-fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
+pub(super) fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
     let (mut ws, rx) = fixture();
     ws.sidebar.set_width(304.);
     ws.hosts.truncate(1);
@@ -53,14 +53,14 @@ fn sample() -> (Workspace, Vec<flume::Receiver<HostCommand>>) {
     (ws, rx)
 }
 
-fn key(ws: &Workspace, block: &str) -> String {
+pub(super) fn key(ws: &Workspace, block: &str) -> String {
     format!(
         "activity-pane:{}:{}:{block}",
         ws.hosts[0].id.0, ws.hosts[0].model.activity_epoch
     )
 }
 
-fn settle(rt: &mut Runtime<Workspace>) {
+pub(super) fn settle(rt: &mut Runtime<Workspace>) {
     for _ in 0..55 {
         rt.frame(1. / 60.);
     }

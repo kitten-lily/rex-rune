@@ -1,5 +1,6 @@
 //! Sidebar Activity rows: 44 pt rows on the rail, no status dots, using DESIGN.md's state
 //! words, program glyphs and current-row fill.
+use super::subtasks::{Subtask, summary};
 use super::{Process, Workspace, pane_key, sanitize_text};
 use crate::app::{
     activity::blocked_word,
@@ -12,8 +13,14 @@ use crate::app::{
     theme::*,
     widgets::glyph,
 };
-use rex_rune::{connection::activity::ProgramState, settings::ActivityView};
-use rune::{Cursor, El, PointerButton, Tx, col, row, text};
+use rex_rune::{
+    connection::activity::ProgramState,
+    settings::{
+        ActivityView,
+        interface::{ActivityBars, ActivitySubtasks},
+    },
+};
+use rune::{Cursor, El, PointerButton, Tx, col, el, row, text};
 use std::{borrow::Cow, time::Instant};
 
 const ROW_HEIGHT: f32 = 44.;
@@ -58,8 +65,12 @@ impl Process {
             }
             parts.push(&host);
         }
-        if let Some(msg) = self.message.as_deref() {
-            parts.push(msg);
+        let summary = (s.settings.interface.activity_subtasks == ActivitySubtasks::Summary
+            && !self.muted
+            && !self.subtasks.is_empty())
+        .then(|| summary(&self.subtasks));
+        if let Some(line) = summary.as_deref().or(self.message.as_deref()) {
+            parts.push(line);
         }
         if parts.is_empty() {
             self.program.icon().name.to_owned()
@@ -98,6 +109,13 @@ impl Process {
                 .grow(1.)
                 .min_w(0.),
         );
+        if !self.muted && !self.subtasks.is_empty() {
+            match s.settings.interface.activity_subtasks {
+                ActivitySubtasks::Count => first = first.child(count_chip(&key, &self.subtasks)),
+                ActivitySubtasks::Pips => first = first.child(pips(&key, &self.subtasks)),
+                _ => {}
+            }
+        }
         if let Some((word, tone)) = &word {
             first = first.child(
                 text(word.to_string())
@@ -219,7 +237,202 @@ impl Process {
         } else {
             item = item.hover(tint(0.06));
         }
+        if s.settings.interface.activity_bars != ActivityBars::Off
+            && let Some(progress) = self.progress
+        {
+            item = item.child(bar(format!("{key}:progress"), progress, 10. + indent));
+        }
         item.child(first).child(second)
+    }
+
+    /// Settings → Activity's nested subtask rows, under a guide from the row's icon; None
+    /// when there are none to show.
+    pub(super) fn subtask_rows(&self, s: &Workspace, now: Instant) -> Option<El> {
+        let prefs = &s.settings.interface;
+        let trouble_only = match prefs.activity_subtasks {
+            ActivitySubtasks::Nested => false,
+            ActivitySubtasks::NestedTrouble => true,
+            _ => return None,
+        };
+        if self.muted {
+            return None;
+        }
+        let shown: Vec<&Subtask> = self
+            .subtasks
+            .iter()
+            .filter(|t| {
+                !trouble_only || matches!(t.state, ProgramState::Blocked | ProgramState::Error)
+            })
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let key = pane_key(self.target.tab.host, self.target.epoch, &self.target.block);
+        let count = prefs.tab_icon_count.min(1);
+        let indent = tab_icons::leading_width(
+            tab_icons::icons_of(std::slice::from_ref(&self.program), count).len(),
+        );
+        let guide = 10. + (indent - 8.).max(0.) / 2.;
+        let bars = prefs.activity_bars == ActivityBars::All;
+        let mut rows = col().key(format!("{key}:subtasks")).child(
+            el().pin(Some(guide - 0.5), Some(0.), None, Some(6.))
+                .w(1.)
+                .fill(border_strong())
+                .inert(),
+        );
+        for (i, task) in shown.into_iter().enumerate() {
+            rows = rows.child(self.subtask_row(&key, i, task, indent, guide, bars, now));
+        }
+        Some(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn subtask_row(
+        &self,
+        key: &str,
+        i: usize,
+        task: &Subtask,
+        indent: f32,
+        guide: f32,
+        bars: bool,
+        now: Instant,
+    ) -> El {
+        let bright = matches!(task.state, ProgramState::Blocked | ProgramState::Error);
+        let word = match task.state {
+            ProgramState::Blocked => Some((blocked_word(task.kind), warning())),
+            ProgramState::Error => Some(("Error", danger())),
+            _ => None,
+        };
+        let key = format!("{key}:subtask:{i}");
+        let target = self.target.clone();
+        let mut line = row()
+            .key(key.clone())
+            .h(24.)
+            .pl(10. + indent)
+            .pr(10.)
+            .gap(6.)
+            .center_y()
+            .radius(6.)
+            .cursor(Cursor::Pointer)
+            .hover(tint(0.06))
+            .label(format!(
+                "{}: {}",
+                task.name,
+                word.map_or_else(|| format!("{:?}", task.state), |(w, _)| w.to_owned())
+            ))
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+                s.choose_activity_pane(target.clone(), tx);
+                tx.blur();
+            })
+            .child(
+                el().pin(Some(guide - 3.), Some(9.), None, None)
+                    .size(6., 6.)
+                    .radius(3.)
+                    .fill(rgb(palette().surface_rail))
+                    .border(1., rgb(tone(task.state)))
+                    .inert(),
+            )
+            .child(
+                text(task.name.clone())
+                    .font(ui(11.5))
+                    .color(rgb(if bright { ink() } else { muted_on_rail() }))
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                text(task.message.clone().unwrap_or_default())
+                    .font(ui(11.))
+                    .color(rgb(muted_on_rail()))
+                    .truncate()
+                    .help_when_truncated(task.message.clone().unwrap_or_default())
+                    .grow(1.)
+                    .min_w(0.),
+            );
+        if let Some((word, color)) = word {
+            line = line.child(
+                text(word)
+                    .font(medium(10.5))
+                    .color(rgb(activity_ink(color, muted_on_rail()))),
+            );
+        } else if let Some(age) = task.age {
+            line = line.child(
+                text(elapsed(age, task.state, now).text)
+                    .font(ui(11.))
+                    .color(rgb(muted_on_rail())),
+            );
+        }
+        if bars && let Some(n) = task.progress {
+            line = line.child(bar(
+                format!("{key}:progress"),
+                (Some(n), accent()),
+                10. + indent,
+            ));
+        }
+        line
+    }
+}
+
+/// The colour that stands for a subtask's state in its pip and nested dot.
+fn tone(state: ProgramState) -> u32 {
+    match state {
+        ProgramState::Blocked => warning(),
+        ProgramState::Error => danger(),
+        ProgramState::Done => accent(),
+        ProgramState::Working => ink(),
+        ProgramState::Idle => muted_on_rail(),
+    }
+}
+
+/// "2/3": a pane's done subtasks of all, beside its name.
+fn count_chip(key: &str, subtasks: &[Subtask]) -> El {
+    let done = subtasks
+        .iter()
+        .filter(|t| t.state == ProgramState::Done)
+        .count();
+    row()
+        .key(format!("{key}:subtask-count"))
+        .h(14.)
+        .px(4.)
+        .radius(4.)
+        .border(1., border_strong())
+        .center_y()
+        .child(
+            text(format!("{done}/{}", subtasks.len()))
+                .font(medium(10.))
+                .color(rgb(muted_on_rail())),
+        )
+}
+
+/// A dot per subtask, in its state's colour, beside the pane's name.
+fn pips(key: &str, subtasks: &[Subtask]) -> El {
+    let mut dots = row().key(format!("{key}:subtask-pips")).gap(3.).center_y();
+    for (i, task) in subtasks.iter().take(8).enumerate() {
+        let dot = el().key(format!("{key}:pip:{i}")).size(6., 6.).radius(3.);
+        dots = dots.child(if task.state == ProgramState::Idle {
+            dot.fill(tint(0.14))
+        } else {
+            dot.fill(rgb(tone(task.state)))
+        });
+    }
+    dots
+}
+
+/// A 2 pt bar along the bottom of a row, from its text to its right inset.
+fn bar(key: String, (percent, color): (Option<u8>, u32), left: f32) -> El {
+    let line = row()
+        .key(key)
+        .pin(Some(left), None, Some(10.), Some(3.))
+        .h(2.)
+        .radius(1.)
+        .inert();
+    match percent {
+        Some(percent) => {
+            let fraction = (f32::from(percent.min(100)) / 100.).max(0.02);
+            line.fill(tint(0.08))
+                .child(el().grow(fraction).h_full().radius(1.).fill(rgb(color)))
+                .child(el().grow(1. - fraction))
+        }
+        None => line.fill(rgb(color)).opacity(0.35),
     }
 }
 
@@ -315,6 +528,9 @@ pub(in crate::app) fn list(s: &Workspace, mut list: El, viewport: [f32; 4]) -> (
         for (index, process) in section.iter().enumerate() {
             let place = [i, index, process.section() as usize];
             group = group.child(process.item(s, now, place, viewport));
+            if let Some(rows) = process.subtask_rows(s, now) {
+                group = group.child(rows);
+            }
         }
         list = list.child(group.pb(BETWEEN));
     }

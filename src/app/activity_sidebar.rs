@@ -1,5 +1,6 @@
 //! In By state, the sidebar eye switches from All Tabs to Activity: one row per pane with a
 //! cached Rex program status, with no extra polling or server requests.
+pub(super) mod subtasks;
 mod view;
 pub(super) use view::list;
 
@@ -104,6 +105,10 @@ pub(super) struct Process {
     pub(super) age: Option<Age>,
     pub(super) program: PaneProgram,
     pub(super) unread: bool,
+    /// Its subtask records, for Settings → Activity's subtask display.
+    pub(super) subtasks: Vec<subtasks::Subtask>,
+    /// Its progress bar, when Settings → Activity shows bars.
+    pub(super) progress: Option<(Option<u8>, u32)>,
 }
 
 impl Process {
@@ -180,9 +185,9 @@ impl Workspace {
         model: &'a HostModel,
         block: &str,
     ) -> Option<&'a StatusRecord> {
-        report(model, block).filter(|r| {
-            !self.settings.interface.hide_idle_activity || r.state != ProgramState::Idle
-        })
+        subtasks::row_record(model, block, self.settings.interface.activity_parent_state).filter(
+            |r| !self.settings.interface.hide_idle_activity || r.state != ProgramState::Idle,
+        )
     }
 
     pub(super) fn active_activity_place(&self) -> Option<(String, usize)> {
@@ -288,6 +293,8 @@ impl Workspace {
                     state: record.state,
                     kind: record.kind,
                     age: record.age.filter(|_| !muted),
+                    subtasks: subtasks::subtasks(&host.model, block, muted),
+                    progress: subtasks::row_progress(&host.model, block, record.state),
                     program,
                     unread: !muted
                         && record.state == ProgramState::Done

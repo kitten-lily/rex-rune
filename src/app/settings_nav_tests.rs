@@ -156,7 +156,8 @@ fn the_sidebar_lists_the_sections_in_groups_behind_their_tiles() {
             "hosts",
             "updates",
             "about",
-            "experimental"
+            "experimental",
+            "activity"
         ]
     );
     // Five groups: Server; Interface; terminal/host preferences; app information; previews.
@@ -202,7 +203,7 @@ fn the_sidebar_lists_the_sections_in_groups_behind_their_tiles() {
         .into_iter()
         .map(|section| crate::app::settings_shell::section_icon(section).name)
         .collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), SettingsSection::ALL.len(), "an icon a section");
     // The search field's band is the page header's: both are centred on one line.
     let header = rect(&rt, "settings-header");
     assert!(

@@ -1221,6 +1221,7 @@ pub(super) fn body(s: &Workspace, page: super::settings_nav::Page) -> El {
         SettingsSection::Interface => interface(s),
         SettingsSection::Terminal => terminal(s),
         SettingsSection::Notifications => notifications(s),
+        SettingsSection::Activity => super::activity_settings::section(s),
         SettingsSection::Integrations => super::integrations::section(s),
         SettingsSection::Hosts => hosts(s),
         SettingsSection::Shortcuts => super::shortcuts_page::page(s),

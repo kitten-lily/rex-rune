@@ -1,0 +1,217 @@
+//! Settings → Activity: subtask records on the sidebar's Activity rows.
+use super::activity_sidebar_tests::{key, sample, settle};
+use super::pane_verb_tests::rect;
+use super::*;
+use crate::app::activity_sidebar::subtasks::{own_record, subtasks, summary};
+use crate::app::panel::SettingsSection;
+use rex_rune::{
+    connection::activity::{ProgramState, StatusRecord},
+    settings::interface::{ActivityBars, ActivityParentState, ActivitySubtasks},
+};
+use std::collections::BTreeMap;
+
+fn record(state: ProgramState, title: Option<&str>, progress: Option<u8>) -> StatusRecord {
+    StatusRecord {
+        state,
+        title: title.map(Into::into),
+        msg: Some(format!("{state:?}")),
+        progress,
+        ..Default::default()
+    }
+}
+
+/// The "build" pane becomes a test suite at 40% with three subtasks, one of them failed.
+fn suite() -> Workspace {
+    let (mut ws, _rx) = sample();
+    let records = ws.hosts[0].model.activity.get_mut("build").unwrap();
+    records.clear();
+    records.insert("".into(), record(ProgramState::Working, None, Some(40)));
+    records.insert("unit".into(), record(ProgramState::Done, None, None));
+    records.insert(
+        "integration".into(),
+        record(ProgramState::Working, Some("integration tests"), Some(15)),
+    );
+    records.insert("lint".into(), record(ProgramState::Error, None, None));
+    ws
+}
+
+fn shown(ws: Workspace, change: impl FnOnce(&mut Workspace)) -> (Runtime<Workspace>, String) {
+    let mut ws = ws;
+    change(&mut ws);
+    let row = key(&ws, "build");
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    (rt, row)
+}
+
+#[test]
+fn the_pane_record_is_the_shallowest_and_the_rest_are_its_subtasks() {
+    let mut records = BTreeMap::new();
+    records.insert(
+        "build/link".to_owned(),
+        record(ProgramState::Idle, None, None),
+    );
+    records.insert(
+        "build".to_owned(),
+        record(ProgramState::Working, None, Some(58)),
+    );
+    records.insert(
+        "build/fetch".to_owned(),
+        record(ProgramState::Done, None, None),
+    );
+    assert_eq!(own_record(&records).unwrap().0, "build");
+    let ws = suite();
+    let tasks = subtasks(&ws.hosts[0].model, "build", false);
+    let names: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["integration tests", "lint", "unit"],
+        "title, else the id"
+    );
+    assert_eq!(tasks[0].progress, Some(15));
+    assert_eq!(summary(&tasks), "1 of 3 done · 1 failed");
+    assert!(
+        subtasks(&ws.hosts[0].model, "build", true)[0]
+            .message
+            .is_none(),
+        "muted"
+    );
+}
+
+#[test]
+fn the_pane_state_rule_picks_the_rows_section() {
+    let ws = suite();
+    let state = |ws: &Workspace| {
+        ws.activity_processes()
+            .into_iter()
+            .find(|p| p.target.block == "build")
+            .unwrap()
+            .state
+    };
+    assert_eq!(
+        state(&ws),
+        ProgramState::Error,
+        "the failed lint step, as today"
+    );
+    let mut ws = ws;
+    ws.settings.interface.activity_parent_state = ActivityParentState::Own;
+    assert_eq!(state(&ws), ProgramState::Working, "the suite's own record");
+}
+
+#[test]
+fn hidden_subtasks_draw_nothing_extra_by_default() {
+    let (rt, row) = shown(suite(), |_| {});
+    assert!(has(&rt, &row));
+    for part in ["subtask:0", "subtask-count", "subtask-pips", "progress"] {
+        assert!(!has(&rt, &format!("{row}:{part}")), "{part}");
+    }
+}
+
+#[test]
+fn nested_rows_list_every_subtask_or_only_the_trouble() {
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+    });
+    let rows: Vec<_> = (0..3)
+        .map(|i| rect(&rt, &format!("{row}:subtask:{i}")))
+        .collect();
+    let parent = rect(&rt, &row);
+    assert!(rows[0][1] >= parent[1] + parent[3], "under the pane's row");
+    assert!(rows[0][1] < rows[1][1] && rows[1][1] < rows[2][1]);
+    assert!((rows[0][3] - 24.).abs() < 0.5);
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::NestedTrouble;
+    });
+    assert!(has(&rt, &format!("{row}:subtask:0")) && !has(&rt, &format!("{row}:subtask:1")));
+}
+
+#[test]
+fn count_and_dots_sit_beside_the_name() {
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Count;
+    });
+    assert!(has(&rt, &format!("{row}:subtask-count")));
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Pips;
+    });
+    assert!(has(&rt, &format!("{row}:subtask-pips")));
+    assert!(has(&rt, &format!("{row}:pip:2")) && !has(&rt, &format!("{row}:pip:3")));
+}
+
+#[test]
+fn bars_follow_the_panes_own_record_and_hide_on_trouble() {
+    // Highest of all: the failed step makes the row an Error row, which has no bar.
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_bars = ActivityBars::Parents;
+    });
+    assert!(!has(&rt, &format!("{row}:progress")));
+    let (rt, row) = shown(suite(), |ws| {
+        let prefs = &mut ws.settings.interface;
+        prefs.activity_bars = ActivityBars::All;
+        prefs.activity_parent_state = ActivityParentState::Own;
+        prefs.activity_subtasks = ActivitySubtasks::Nested;
+    });
+    assert!(has(&rt, &format!("{row}:progress")), "the suite's 40%");
+    assert!(
+        has(&rt, &format!("{row}:subtask:0:progress")),
+        "integration's 15%"
+    );
+    assert!(
+        !has(&rt, &format!("{row}:subtask:1:progress")),
+        "lint failed"
+    );
+}
+
+#[test]
+fn the_settings_are_omitted_at_their_defaults_and_round_trip() {
+    let settings: Settings = serde_json::from_str("{}").unwrap();
+    let value = serde_json::to_value(&settings).unwrap();
+    for field in [
+        "activity_subtasks",
+        "activity_parent_state",
+        "activity_bars",
+    ] {
+        assert!(value["interface"].get(field).is_none(), "{field}");
+    }
+    let saved: Settings = serde_json::from_value(serde_json::json!({ "interface": {
+        "activity_subtasks": "nested_trouble",
+        "activity_parent_state": "own",
+        "activity_bars": "all",
+    }}))
+    .unwrap();
+    assert_eq!(
+        saved.interface.activity_subtasks,
+        ActivitySubtasks::NestedTrouble
+    );
+    assert_eq!(
+        saved.interface.activity_parent_state,
+        ActivityParentState::Own
+    );
+    assert_eq!(saved.interface.activity_bars, ActivityBars::All);
+    let unknown: Settings = serde_json::from_value(
+        serde_json::json!({ "interface": { "activity_subtasks": "future" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        unknown.interface.activity_subtasks,
+        ActivitySubtasks::Hidden
+    );
+}
+
+#[test]
+fn settings_has_an_activity_section_with_the_options() {
+    let mut ws = suite();
+    ws.perform(Intent::Settings, &mut rune::Tx::default());
+    let mut rt = runtime_at(ws, (1440., 1000.));
+    rt.update(|s, _| s.navigate(SettingsSection::Activity));
+    settle(&mut rt);
+    for key in [
+        "activity-grouping",
+        "activity-subtasks",
+        "activity-parent-state",
+        "activity-bars",
+    ] {
+        assert!(has(&rt, key), "{key}");
+    }
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
