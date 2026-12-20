@@ -272,3 +272,31 @@ fn text_of(rt: &Runtime<Workspace>, key: &str) -> String {
         .and_then(|e| e.text)
         .unwrap_or_else(|| panic!("{key} has text"))
 }
+
+#[test]
+fn an_axel_agents_name_takes_its_colour_from_this_machines_axel() {
+    use crate::app::axel_colors::parse_agents;
+    let mut ws = suite();
+    let records = ws.hosts[0].model.activity.get_mut("build").unwrap();
+    records.get_mut("unit").unwrap().app = Some("axel".into());
+    ws.axel_colors.by_name = parse_agents(r#"[{"name":"unit","color":"red"}]"#).unwrap();
+    let red = ws.agent_color("unit").expect("a known agent");
+    assert_eq!(ws.agent_color("lint"), None, "not an agent Axel knows");
+    let tasks = subtasks(&ws.hosts[0].model, "build", false);
+    assert!(tasks.iter().find(|t| t.name == "unit").unwrap().axel);
+    assert!(!tasks.iter().find(|t| t.name == "lint").unwrap().axel);
+    let (rt, row) = shown(ws, |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+    });
+    // "unit" is the third subtask by id; its name is the row's first text.
+    let name = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            !e.exiting
+                && e.path.contains(&format!("{row}:subtask:2"))
+                && e.text.as_deref() == Some("unit")
+        })
+        .expect("the unit row's name");
+    assert_eq!(name.text_color, Some(crate::app::rgb(red)));
+}

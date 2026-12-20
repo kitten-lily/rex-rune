@@ -319,15 +319,18 @@ impl Process {
             .inert(),
         );
         for (i, task) in shown.into_iter().enumerate() {
-            rows = rows.child(self.subtask_row(&key, i, task, [indent, guide, names], bars, now));
+            rows =
+                rows.child(self.subtask_row(s, &key, i, task, [indent, guide, names], bars, now));
         }
         Some(rows)
     }
 
     /// A nested subtask row. `[indent, guide, names]`: where the text starts, the guide's x and
     /// the shared name column's width.
+    #[allow(clippy::too_many_arguments)]
     fn subtask_row(
         &self,
+        s: &Workspace,
         key: &str,
         i: usize,
         task: &Subtask,
@@ -373,8 +376,13 @@ impl Process {
                 text(task.name.clone())
                     .font(ui(11.5))
                     // A step quieter than the message beside it, unless it needs you or failed.
+                    // An Axel agent in its own colour, from this machine's Axel.
                     .color(if bright {
                         rgb(ink())
+                    } else if let Some(color) =
+                        task.axel.then(|| s.agent_color(&task.name)).flatten()
+                    {
+                        rgb(color)
                     } else {
                         rgb(muted_on_rail()).alpha(SUBTASK_NAME_ALPHA)
                     })

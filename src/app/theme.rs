@@ -315,6 +315,16 @@ pub fn see_through(fill: u32, radius: f32, inset: f32) -> El {
         .blend_mode(rune::BlendMode::SrcAtop)
         .inert()
 }
+impl Palette {
+    /// The eight host-dot hues made readable on `surface`, if it is one the palette knows.
+    pub fn host_colors_on(&self, surface: u32) -> Option<[u32; 8]> {
+        self.host_colors
+            .iter()
+            .find(|(bg, _)| *bg == surface)
+            .map(|(_, colors)| *colors)
+    }
+}
+
 pub fn palette() -> Arc<Palette> {
     ACTIVE.with_borrow(Arc::clone)
 }

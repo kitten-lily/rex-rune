@@ -21,6 +21,8 @@ pub(in crate::app) struct Subtask {
     pub message: Option<String>,
     pub progress: Option<u8>,
     pub age: Option<Age>,
+    /// Reported by Axel (`app=axel`), so its name is an agent's.
+    pub axel: bool,
 }
 
 fn depth(id: &str) -> usize {
@@ -90,6 +92,7 @@ pub(in crate::app) fn subtasks(model: &HostModel, block: &str, muted: bool) -> V
                 .flatten(),
             progress: r.progress.filter(|_| r.state == ProgramState::Working),
             age: r.age.filter(|_| !muted),
+            axel: r.app.as_deref() == Some("axel"),
         })
         .collect()
 }

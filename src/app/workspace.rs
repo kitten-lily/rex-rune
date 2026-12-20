@@ -311,6 +311,8 @@ pub struct Workspace {
     #[cfg(test)]
     pub notification_outbox: super::notify::Outbox,
     pub integrations: super::integrations::Integrations,
+    /// Axel agents' colours for nested subtask rows ([`super::axel_colors`]).
+    pub(super) axel_colors: super::axel_colors::AxelColors,
     pub shared_hosts: super::shared_hosts::SharedHostsState,
     pub ssh_agent: super::ssh_agent::SshAgentState,
     pub ssh_setup: super::ssh_setup::Setup,
@@ -619,6 +621,7 @@ impl Workspace {
             #[cfg(test)]
             notification_outbox: Default::default(),
             integrations: Default::default(),
+            axel_colors: Default::default(),
             shared_hosts: Default::default(),
             ssh_agent: Default::default(),
             ssh_setup: Default::default(),

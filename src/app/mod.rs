@@ -46,6 +46,7 @@ mod tailnet_relay;
 mod terminal_links;
 pub use notify::notify_restart_failure;
 mod activity_settings;
+mod axel_colors;
 mod host_key;
 mod pair_device;
 mod pane_focus;
@@ -408,6 +409,9 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     }
     let (terminals_changed, next_terminal) = s.poll_terminal_list(now);
     if let Some(delay) = next_terminal {
+        tx.wake_after(delay);
+    }
+    if let Some(delay) = s.poll_axel_colors(now) {
         tx.wake_after(delay);
     }
     let (server_changed, next_server) = s.refresh_server_at(now);
