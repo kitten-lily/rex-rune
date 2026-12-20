@@ -350,6 +350,7 @@ impl Process {
         let since = task.age.map(|age| elapsed(age, task.state, now));
         let key = format!("{key}:subtask:{i}");
         let target = self.target.clone();
+        let message = task.message.clone();
         let mut line = row()
             .key(key.clone())
             .h(24.)
@@ -362,7 +363,7 @@ impl Process {
             .hover(tint(0.06))
             .label(format!("{}: {word}", task.name))
             .on_press(move |s: &mut Workspace, tx: &mut Tx| {
-                s.choose_activity_pane(target.clone(), tx);
+                s.reveal_subtask(target.clone(), message.as_deref(), tx);
                 tx.blur();
             })
             .child(

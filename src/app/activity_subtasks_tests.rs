@@ -360,3 +360,27 @@ fn a_tab_whose_focused_pane_doesnt_report_keeps_its_reporting_row_current() {
     quiet.focused_block_id = Some("build".into());
     assert_eq!(ws.current_activity_block(model, &quiet), Some("build"));
 }
+
+#[test]
+fn clicking_a_subtask_row_finds_its_message_in_the_pane() {
+    let mut ws = suite();
+    let records = ws.hosts[0].model.activity.get_mut("build").unwrap();
+    records.get_mut("lint").unwrap().msg =
+        Some("Found `2` problems in the **sidebar** code".into());
+    let (mut rt, row) = shown(ws, |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+    });
+    // integration tests, lint, unit: lint is the second row.
+    click(&mut rt, &format!("{row}:subtask:1"));
+    let reveal = rt
+        .state
+        .pending_reveal
+        .as_ref()
+        .expect("a search waits for the pane");
+    assert_eq!(reveal.key, (rt.state.hosts[0].id, "build".to_owned()));
+    assert_eq!(
+        reveal.needle, "problems in the",
+        "the first plain run long enough"
+    );
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}

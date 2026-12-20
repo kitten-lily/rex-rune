@@ -313,6 +313,8 @@ pub struct Workspace {
     pub integrations: super::integrations::Integrations,
     /// Axel agents' colours for nested subtask rows ([`super::axel_colors`]).
     pub(super) axel_colors: super::axel_colors::AxelColors,
+    /// A clicked subtask row's message, to find in its pane once it has the focus.
+    pub(super) pending_reveal: Option<super::activity_sidebar::Reveal>,
     pub shared_hosts: super::shared_hosts::SharedHostsState,
     pub ssh_agent: super::ssh_agent::SshAgentState,
     pub ssh_setup: super::ssh_setup::Setup,
@@ -622,6 +624,7 @@ impl Workspace {
             notification_outbox: Default::default(),
             integrations: Default::default(),
             axel_colors: Default::default(),
+            pending_reveal: None,
             shared_hosts: Default::default(),
             ssh_agent: Default::default(),
             ssh_setup: Default::default(),
