@@ -9,6 +9,11 @@ dependencies' licenses. If you redistribute or package Rex Rune, check that doin
 acceptable to Superlogical, or replace these files; ask Superlogical for the terms before reusing
 them outside Rex Rune.
 
+The exception is `tiles/axel.svg` and `glyphs/axel.svg`: [Axel](https://github.com/kitten-lily/axel)'s
+logo (its ⌘ glyph on its sunset gradient, from Axel's `web/src/components/logo.tsx`), set in the
+same tile shape by hand. They are listed in `src/app/program_icons/extra.rs`, which the script
+leaves alone.
+
 `scripts/program-icons.py` made these files from a copy of the set. It changed:
 
 - Colours, from Display P3 and OKLCH mixes to sRGB, and long gradients to the stops that

@@ -6,6 +6,7 @@
 //! glyphs; colour tab icons draw that silhouette in the icon's tint.
 
 mod catalog;
+mod extra;
 
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -233,8 +234,7 @@ const NOT_COMMANDS: &[&str] = &[
 ];
 
 static BY_COMMAND: LazyLock<HashMap<&'static str, &'static ProgramIcon>> = LazyLock::new(|| {
-    let mut map: HashMap<_, _> = catalog::ALL
-        .iter()
+    let mut map: HashMap<_, _> = icons()
         .filter(|icon| !NOT_COMMANDS.contains(&icon.slug))
         .map(|icon| (icon.slug, icon))
         .collect();
@@ -244,13 +244,18 @@ static BY_COMMAND: LazyLock<HashMap<&'static str, &'static ProgramIcon>> = LazyL
     map
 });
 
+/// The set's icons, then the ones drawn here ([`extra`]).
+fn icons() -> impl Iterator<Item = &'static ProgramIcon> {
+    catalog::ALL.iter().chain(extra::EXTRA.iter())
+}
+
 #[cfg(test)]
-pub fn all() -> &'static [ProgramIcon] {
-    &catalog::ALL
+pub fn all() -> Vec<&'static ProgramIcon> {
+    icons().collect()
 }
 
 pub fn by_slug(slug: &str) -> Option<&'static ProgramIcon> {
-    catalog::ALL.iter().find(|icon| icon.slug == slug)
+    icons().find(|icon| icon.slug == slug)
 }
 
 static SHELL: LazyLock<&'static ProgramIcon> =
