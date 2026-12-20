@@ -215,3 +215,27 @@ fn settings_has_an_activity_section_with_the_options() {
     }
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
+
+#[test]
+fn nested_messages_start_in_one_column_after_the_names() {
+    let (rt, row) = shown(suite(), |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+    });
+    // "integration tests", "lint" and "unit": names of different widths, one column.
+    let starts: Vec<f32> = (0..3)
+        .map(|i| {
+            let line = format!("{row}:subtask:{i}");
+            let texts: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.path.contains(&line) && e.text.is_some())
+                .map(|e| e.rect)
+                .collect();
+            texts[1][0]
+        })
+        .collect();
+    assert!(
+        starts.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+        "{starts:?}"
+    );
+}

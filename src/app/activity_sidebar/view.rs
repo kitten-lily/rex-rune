@@ -26,6 +26,10 @@ use std::{borrow::Cow, time::Instant};
 const ROW_HEIGHT: f32 = 44.;
 const GAP: f32 = 2.;
 const BETWEEN: f32 = 12.;
+/// The widest a nested subtask's name column grows before names truncate.
+const SUBTASK_NAME_MAX: f32 = 96.;
+/// A nested subtask's name, against its message in `MUTED`.
+const SUBTASK_NAME_ALPHA: f32 = 0.7;
 
 impl Process {
     fn state_word(&self, by_session: bool) -> Option<(Cow<'static, str>, u32)> {
@@ -274,6 +278,13 @@ impl Process {
         );
         let guide = 10. + (indent - 8.).max(0.) / 2.;
         let bars = prefs.activity_bars == ActivityBars::All;
+        // One name column, so the messages start together; a long name truncates in it.
+        let names = shown
+            .iter()
+            .map(|t| rune::text::advance(&t.name, ui(11.5)))
+            .fold(0., f32::max)
+            .ceil()
+            .min(SUBTASK_NAME_MAX);
         let mut rows = col().key(format!("{key}:subtasks")).child(
             el().pin(Some(guide - 0.5), Some(0.), None, Some(6.))
                 .w(1.)
@@ -281,19 +292,19 @@ impl Process {
                 .inert(),
         );
         for (i, task) in shown.into_iter().enumerate() {
-            rows = rows.child(self.subtask_row(&key, i, task, indent, guide, bars, now));
+            rows = rows.child(self.subtask_row(&key, i, task, [indent, guide, names], bars, now));
         }
         Some(rows)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A nested subtask row. `[indent, guide, names]`: where the text starts, the guide's x and
+    /// the shared name column's width.
     fn subtask_row(
         &self,
         key: &str,
         i: usize,
         task: &Subtask,
-        indent: f32,
-        guide: f32,
+        [indent, guide, names]: [f32; 3],
         bars: bool,
         now: Instant,
     ) -> El {
@@ -335,8 +346,15 @@ impl Process {
             .child(
                 text(task.name.clone())
                     .font(ui(11.5))
-                    .color(rgb(if bright { ink() } else { muted_on_rail() }))
+                    // A step quieter than the message beside it, unless it needs you or failed.
+                    .color(if bright {
+                        rgb(ink())
+                    } else {
+                        rgb(muted_on_rail()).alpha(SUBTASK_NAME_ALPHA)
+                    })
                     .truncate()
+                    .help_when_truncated(task.name.clone())
+                    .w(names)
                     .shrink(),
             )
             .child(
