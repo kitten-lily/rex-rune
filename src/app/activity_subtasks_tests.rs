@@ -239,3 +239,36 @@ fn nested_messages_start_in_one_column_after_the_names() {
         "{starts:?}"
     );
 }
+
+#[test]
+fn nested_rows_say_each_subtasks_state_and_the_pane_stops_repeating_it() {
+    let mut ws = suite();
+    let records = ws.hosts[0].model.activity.get_mut("build").unwrap();
+    // Axel's thread record repeats its agent's message after the agent's name.
+    let root = records.get_mut("").unwrap();
+    root.msg = Some("integration tests: Working".into());
+    let (rt, row) = shown(ws, |ws| {
+        ws.settings.interface.activity_subtasks = ActivitySubtasks::Nested;
+        ws.settings.interface.activity_parent_state = ActivityParentState::Own;
+    });
+    let words: Vec<_> = (0..3)
+        .map(|i| text_of(&rt, &format!("{row}:subtask:{i}:word")))
+        .collect();
+    assert_eq!(words, ["Working", "Error", "Done"]);
+    let process = rt
+        .state
+        .activity_processes()
+        .into_iter()
+        .find(|p| p.target.block == "build")
+        .unwrap();
+    assert!(process.repeats_a_nested_subtask(&rt.state, "integration tests: Working"));
+    assert!(!process.repeats_a_nested_subtask(&rt.state, "running the suite"));
+}
+
+fn text_of(rt: &Runtime<Workspace>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .and_then(|e| e.text)
+        .unwrap_or_else(|| panic!("{key} has text"))
+}

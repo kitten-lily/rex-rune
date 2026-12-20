@@ -73,7 +73,11 @@ impl Process {
             && !self.muted
             && !self.subtasks.is_empty())
         .then(|| summary(&self.subtasks));
-        if let Some(line) = summary.as_deref().or(self.message.as_deref()) {
+        let message = self
+            .message
+            .as_deref()
+            .filter(|m| !self.repeats_a_nested_subtask(s, m));
+        if let Some(line) = summary.as_deref().or(message) {
             parts.push(line);
         }
         if parts.is_empty() {
@@ -81,6 +85,36 @@ impl Process {
         } else {
             parts.join(" · ")
         }
+    }
+
+    /// The subtasks listed under the row, by Settings → Activity's choice.
+    fn nested(&self, s: &Workspace) -> impl Iterator<Item = &Subtask> {
+        let mode = s.settings.interface.activity_subtasks;
+        let shown = !self.muted
+            && matches!(
+                mode,
+                ActivitySubtasks::Nested | ActivitySubtasks::NestedTrouble
+            );
+        self.subtasks.iter().filter(move |t| {
+            shown
+                && (mode == ActivitySubtasks::Nested
+                    || matches!(t.state, ProgramState::Blocked | ProgramState::Error))
+        })
+    }
+
+    /// Whether the row's message only repeats a subtask listed under it, as Axel's thread
+    /// record says "adora: Run Terminal" over its adora record's "Run Terminal".
+    pub(in crate::app) fn repeats_a_nested_subtask(&self, s: &Workspace, message: &str) -> bool {
+        self.nested(s).any(|t| {
+            let Some(said) = t.message.as_deref() else {
+                return false;
+            };
+            let rest = message
+                .strip_prefix(t.name.as_str())
+                .and_then(|m| m.strip_prefix(": "))
+                .unwrap_or(message);
+            !rest.is_empty() && (rest == said || said.starts_with(rest) || rest.starts_with(said))
+        })
     }
 
     fn item(&self, s: &Workspace, now: Instant, place: [usize; 3], viewport: [f32; 4]) -> El {
@@ -253,21 +287,7 @@ impl Process {
     /// when there are none to show.
     pub(super) fn subtask_rows(&self, s: &Workspace, now: Instant) -> Option<El> {
         let prefs = &s.settings.interface;
-        let trouble_only = match prefs.activity_subtasks {
-            ActivitySubtasks::Nested => false,
-            ActivitySubtasks::NestedTrouble => true,
-            _ => return None,
-        };
-        if self.muted {
-            return None;
-        }
-        let shown: Vec<&Subtask> = self
-            .subtasks
-            .iter()
-            .filter(|t| {
-                !trouble_only || matches!(t.state, ProgramState::Blocked | ProgramState::Error)
-            })
-            .collect();
+        let shown: Vec<&Subtask> = self.nested(s).collect();
         if shown.is_empty() {
             return None;
         }
@@ -286,10 +306,17 @@ impl Process {
             .ceil()
             .min(SUBTASK_NAME_MAX);
         let mut rows = col().key(format!("{key}:subtasks")).child(
-            el().pin(Some(guide - 0.5), Some(0.), None, Some(6.))
-                .w(1.)
-                .fill(border_strong())
-                .inert(),
+            // From 2 pt under the pane's icon (6 pt top padding, 16 pt first line) to the
+            // last subtask's dot.
+            el().pin(
+                Some(guide - 0.5),
+                Some(-(ROW_HEIGHT - 6. - 16. - 2. + GAP)),
+                None,
+                Some(12.),
+            )
+            .w(1.)
+            .fill(border_strong())
+            .inert(),
         );
         for (i, task) in shown.into_iter().enumerate() {
             rows = rows.child(self.subtask_row(&key, i, task, [indent, guide, names], bars, now));
@@ -309,11 +336,14 @@ impl Process {
         now: Instant,
     ) -> El {
         let bright = matches!(task.state, ProgramState::Blocked | ProgramState::Error);
-        let word = match task.state {
-            ProgramState::Blocked => Some((blocked_word(task.kind), warning())),
-            ProgramState::Error => Some(("Error", danger())),
-            _ => None,
+        let (word, ink_tone) = match task.state {
+            ProgramState::Blocked => (blocked_word(task.kind), warning()),
+            ProgramState::Error => ("Error", danger()),
+            ProgramState::Working => ("Working", muted_on_rail()),
+            ProgramState::Done => ("Done", muted_on_rail()),
+            ProgramState::Idle => ("Idle", muted_on_rail()),
         };
+        let since = task.age.map(|age| elapsed(age, task.state, now));
         let key = format!("{key}:subtask:{i}");
         let target = self.target.clone();
         let mut line = row()
@@ -326,11 +356,7 @@ impl Process {
             .radius(6.)
             .cursor(Cursor::Pointer)
             .hover(tint(0.06))
-            .label(format!(
-                "{}: {}",
-                task.name,
-                word.map_or_else(|| format!("{:?}", task.state), |(w, _)| w.to_owned())
-            ))
+            .label(format!("{}: {word}", task.name))
             .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                 s.choose_activity_pane(target.clone(), tx);
                 tx.blur();
@@ -366,19 +392,15 @@ impl Process {
                     .grow(1.)
                     .min_w(0.),
             );
-        if let Some((word, color)) = word {
-            line = line.child(
-                text(word)
-                    .font(medium(10.5))
-                    .color(rgb(activity_ink(color, muted_on_rail()))),
-            );
-        } else if let Some(age) = task.age {
-            line = line.child(
-                text(elapsed(age, task.state, now).text)
-                    .font(ui(11.))
-                    .color(rgb(muted_on_rail())),
-            );
+        // The agent's state, not when it last reported: the time is the word's tooltip.
+        let mut state = text(word)
+            .key(format!("{key}:word"))
+            .font(medium(10.5))
+            .color(rgb(activity_ink(ink_tone, muted_on_rail())));
+        if let Some(since) = &since {
+            state = state.help(format!("{} ({})", since.label, since.text));
         }
+        line = line.child(state);
         if bars && let Some(n) = task.progress {
             line = line.child(bar(
                 format!("{key}:progress"),
