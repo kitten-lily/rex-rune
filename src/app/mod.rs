@@ -413,6 +413,9 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = next_terminal {
         tx.wake_after(delay);
     }
+    if let Some(delay) = s.poll_reveal(now) {
+        tx.wake_after(delay);
+    }
     if let Some(delay) = s.poll_axel_colors(now) {
         tx.wake_after(delay);
     }

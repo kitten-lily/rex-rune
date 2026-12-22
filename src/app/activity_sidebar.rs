@@ -1,7 +1,9 @@
 //! In By state, the sidebar eye switches from All Tabs to Activity: one row per pane with a
 //! cached Rex program status, with no extra polling or server requests.
+mod reveal;
 pub(super) mod subtasks;
 mod view;
+pub(super) use reveal::Reveal;
 pub(super) use view::list;
 
 use super::{
