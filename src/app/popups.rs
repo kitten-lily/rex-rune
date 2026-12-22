@@ -729,6 +729,10 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                     surface: surface_id,
                     search_focused,
                     activity: entry.activity.as_ref(),
+                    // The switcher's opt-in Working word, as dots when Settings asks for them.
+                    dots: entry.activity.is_none()
+                        && entry.tone.is_some()
+                        && super::activity::dots_for(&s.settings.notifications, &entry.detail),
                     program: entry.program,
                     icon: host.map(|i| s.host_icon(i)),
                     leading: match &entry.action {

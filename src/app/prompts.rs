@@ -1444,6 +1444,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                             let label = format!("Use \"{typed}\"");
                             list_row(
                                 Row {
+                                    dots: false,
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     search_focused: active.edit.focused,
@@ -1486,6 +1487,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> El {
                             };
                             list_row(
                                 Row {
+                                    dots: false,
                                     key: format!("prompt-row:{row_index}"),
                                     surface: "prompt-pick",
                                     search_focused: active.edit.focused,

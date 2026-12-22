@@ -2,7 +2,8 @@
 //! scroller, but share presentation, input, and drag handling.
 use super::{
     activity::{
-        progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
+        dots_for, progress_bar, tab_activity, tab_name, tab_programs, tab_progress,
+        tab_word_with_working, working_dots,
     },
     drag::{self, Item, Rail},
     navigation::Visit,
@@ -225,12 +226,22 @@ fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) 
             (14., 8.)
         };
         let inner = (room - 2. * pad).max(0.);
+        // Settings → Notifications can draw the Working word as dots, 18 pt wide.
+        let dots = word
+            .as_ref()
+            .is_some_and(|(word, _)| dots_for(&s.settings.notifications, word));
         let word_width = word.as_ref().map_or(0., |(word, _)| {
             if local && single {
-                let measured = rune::text::measure(word, &[], medium(11.5), None).0.ceil();
+                let measured = if dots {
+                    18.
+                } else {
+                    rune::text::measure(word, &[], medium(11.5), None).0.ceil()
+                };
                 // One handle or a short, truncated title plus the whole word.
                 reserved = measured + 27. + if digits.is_some() { 10. } else { 0. };
                 measured
+            } else if dots {
+                18.
             } else {
                 word.chars().count() as f32 * 7.
             }
@@ -328,7 +339,13 @@ fn append_tabs(s: &Workspace, cx: SlotCtx<'_>, mut names: El) -> (El, f32, f32) 
                     .shrink(),
             );
         }
-        if let Some((word, tone)) = word {
+        if let Some((word, _)) = word.as_ref().filter(|_| dots) {
+            let mut mark = working_dots(key("tab-word"), rgb(chip_ink(accent())), word.to_string());
+            if let Some(msg) = activity.msg.clone() {
+                mark = mark.help(msg);
+            }
+            e = e.child(mark);
+        } else if let Some((word, tone)) = word {
             let done = word == "Done";
             let tone = if tone == muted() {
                 secondary

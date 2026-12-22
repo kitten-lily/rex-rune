@@ -168,6 +168,8 @@ mod wheel_commit_tests;
 mod window_controls_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
+#[path = "working_dots_tests.rs"]
+mod working_dots_tests;
 #[path = "working_word_tests.rs"]
 mod working_word_tests;
 #[path = "workspace_fixes_tests.rs"]

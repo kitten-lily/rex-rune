@@ -7,7 +7,7 @@ use rex_rune::settings::MutedTab;
 
 /// Session `s` (the one on screen) has tabs `single` and `split`; session `other` has tabs
 /// `build` and `agent`, both out of sight.
-fn fixture() -> (Workspace, flume::Receiver<HostCommand>) {
+pub(super) fn fixture() -> (Workspace, flume::Receiver<HostCommand>) {
     let (mut ws, rx) = tabbed_workspace("single");
     ws.window_focused = true;
     ws.settings.notifications.system_notifications = false;
@@ -32,7 +32,7 @@ fn fixture() -> (Workspace, flume::Receiver<HostCommand>) {
     (ws, rx)
 }
 
-fn working(ws: &mut Workspace, block: &str) {
+pub(super) fn working(ws: &mut Workspace, block: &str) {
     ws.hosts[0].model.activity.insert(
         block.into(),
         [(
@@ -56,7 +56,7 @@ fn muted_tab(ws: &mut Workspace, session: &str, window: &str) {
     });
 }
 
-fn element(rt: &Runtime<Workspace>, key: &str) -> Option<rune::ElementInfo> {
+pub(super) fn element(rt: &Runtime<Workspace>, key: &str) -> Option<rune::ElementInfo> {
     rt.elements()
         .into_iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some(key))

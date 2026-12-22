@@ -122,6 +122,10 @@ pub struct NotificationsConfig {
     /// `show_in_tabs`; off by default and omitted from `workspace.json` when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_working_in_tabs: bool,
+    /// Draw that Working word as three pulsing dots. Needs `show_working_in_tabs`; off by
+    /// default and omitted when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub working_dots: bool,
     pub system_notifications: bool,
     /// Independent local sound channel; updates must never start making noise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -139,6 +143,7 @@ impl Default for NotificationsConfig {
         Self {
             show_in_tabs: true,
             show_working_in_tabs: false,
+            working_dots: false,
             system_notifications: true,
             play_sounds: false,
             working: false,

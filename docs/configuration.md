@@ -826,6 +826,13 @@ On macOS it reports the bundle and permission state in macOS's own words; see
 [the M11 record](parity-2026-11/M11-macos-notifications.md). Optional sounds are
 described in [sounds](parity-2026-11/M3.4-sounds.md).
 
+**Working in tabs** adds a muted "Working" word while a program works (see
+`notifications.show_working_in_tabs`). Below it, **Replace with activity dots**
+(`notifications.working_dots`, off by default and omitted when off) draws that
+word as three pulsing dots on tabs, sidebar rows and the session switcher. It is
+disabled until Working in tabs is on, and the dots hold still when the system
+reduces motion.
+
 Activity notifications follow each pane, not its tab. In a split, a pane that
 finishes, fails or asks something notifies even while the other pane is still
 working and the tab still says Working. A finish is announced once: a program

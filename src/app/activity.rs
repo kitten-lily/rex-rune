@@ -16,7 +16,7 @@ use rex_rune::connection::{
 };
 use rex_rune::notify_coord::{Claim, Request, SeenSnapshot, Server};
 use rexrs::api::session;
-use rune::{El, Tx, el, row};
+use rune::{El, LoopSpec, Tx, el, row};
 use std::{borrow::Cow, collections::HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -327,6 +327,33 @@ pub fn tab_progress(activity: &TabActivity) -> Option<(Option<u8>, u32)> {
 /// A 2 pt progress bar pinned along the bottom of a pill, inset to its text. A known
 /// percentage fills that much of a faint track; an unknown one is the whole track in the
 /// report's colour, dimmed. It never animates.
+/// Settings → Notifications' **Replace with activity dots**: where the opt-in Working word
+/// would show, three pulsing dots take its place.
+pub fn dots_for(settings: &rex_rune::settings::NotificationsConfig, word: &str) -> bool {
+    settings.show_in_tabs
+        && settings.show_working_in_tabs
+        && settings.working_dots
+        && word == "Working"
+}
+
+/// Three 4 pt dots in `color`, their opacity rising in turn on a 1.2 s loop, in place of the
+/// Working word. Under reduced motion they hold still at their dim pose. `label` names them
+/// for assistive technology, as the word did.
+pub fn working_dots(key: String, color: rune::Color, label: String) -> El {
+    (0..3).fold(
+        row().key(key).role("img").label(label).gap(3.).center_y(),
+        |dots, i| {
+            dots.child(
+                el().w(4.)
+                    .h(4.)
+                    .radius(2.)
+                    .fill(color)
+                    .looping(LoopSpec::opacity(1.2, f64::from(i) * 0.2, 0.35, 1.)),
+            )
+        },
+    )
+}
+
 pub fn progress_bar(key: String, (percent, tone): (Option<u8>, u32), inset: f32) -> El {
     let bar = row()
         .key(key)
