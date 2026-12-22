@@ -98,6 +98,8 @@ pub enum Intent {
     /// The endpoint form, from the Add host list.
     AddHostManually,
     EditHost(usize),
+    /// Publish a local-only host to Rex's shared host list (`rex hosts`).
+    ShareHost(usize),
     RemoveHost(usize),
     Retry,
     /// The terminal theme picker, from Settings.
@@ -271,6 +273,7 @@ impl Intent {
                 | Intent::MachineForm(_)
                 | Intent::AddHostManually
                 | Intent::EditHost(_)
+                | Intent::ShareHost(_)
                 | Intent::RemoveHost(_)
                 | Intent::SlotAction(_, super::slots::SlotAction::ClosePane)
                 | Intent::Pane(
@@ -425,6 +428,9 @@ pub enum Form {
     EditHost(usize),
     /// A saved workspace's name, by ID.
     RenameWorkspace(String),
+    /// The name to publish a local-only host under in `rex hosts`. By ID, not index, so a
+    /// host list that changes while the form is open can't retarget it.
+    ShareHost(super::workspace::HostId),
 }
 
 /// The options a Settings `select_row` lists in its popup, and what choosing one does.
@@ -625,6 +631,9 @@ pub struct Panel {
     /// For `Form::EditHost` / `PanelKind::RemoveHost`: the host's `shared.id` when the panel
     /// opened, so a stale dialog cannot mutate a host whose shared link changed meanwhile.
     pub opened_shared_id: Option<String>,
+    /// For `Form::ShareHost`: the `hosts.put` in flight from this form. The form stays open
+    /// until it answers, so a name conflict shows here.
+    pub share_write: Option<u64>,
 }
 
 impl Panel {
@@ -677,6 +686,7 @@ impl Panel {
             rename: None,
             save_shared: false,
             opened_shared_id: None,
+            share_write: None,
         }
     }
 
@@ -1089,6 +1099,18 @@ impl Workspace {
             let mut entry = Entry::new(label, "", "", intent).in_section(2);
             entry.enabled = self.host_beside(host, delta).is_some();
             entries.push(entry);
+        }
+        if self.share_candidate(host) {
+            let reason = self.share_blocked(host);
+            let mut share = Entry::new(
+                "Share via rex hosts…",
+                reason.as_deref().unwrap_or(""),
+                "",
+                Intent::ShareHost(host),
+            )
+            .in_section(2);
+            share.enabled = reason.is_none();
+            entries.push(share);
         }
         let mut remove = Entry::new(
             "Remove host…",
