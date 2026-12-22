@@ -32,6 +32,8 @@ mod cursor_blink_tests;
 mod directory_tests;
 #[path = "hot_path_bench_tests.rs"]
 mod hot_path_bench_tests;
+#[path = "pane_notification_tests.rs"]
+mod pane_notification_tests;
 #[path = "ports_tests.rs"]
 mod ports_tests;
 #[path = "program_resume_tests.rs"]

@@ -12,6 +12,7 @@ fn note(window: &str, kind: Kind) -> Note {
             session: "session".into(),
             window: Some(window.into()),
         }),
+        pane: Some(format!("{window}-pane")),
     }
 }
 
@@ -118,7 +119,8 @@ fn a_click_leads_once_and_a_replacement_with_its_id_is_a_new_notification() {
     let mut out = Outbox::default();
     let n = note("one", Kind::Activity(Blocked));
     out.execute(Command::Send(n.clone()));
-    assert_eq!(out.ledger.click(1), n.target);
+    let clicked = n.target.clone().map(|t| (t, n.pane.clone()));
+    assert_eq!(out.ledger.click(1), clicked, "with its pane");
     assert_eq!(
         out.ledger.click(1),
         None,
@@ -130,7 +132,7 @@ fn a_click_leads_once_and_a_replacement_with_its_id_is_a_new_notification() {
     assert_eq!(out.sent[1], (n.clone(), 1, 1));
     assert_eq!(
         out.ledger.click(1),
-        n.target,
+        clicked,
         "the new notification can be clicked"
     );
     out.ledger.closed(1);

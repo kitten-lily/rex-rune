@@ -73,6 +73,27 @@ impl Server {
         }
     }
 
+    /// One pane's state change: its own occurrence, so two panes of a tab finishing apart
+    /// are two pieces of news. It targets the tab, as [`Self::activity`] does: seeing the
+    /// tab suppresses it, and a newer note about the tab replaces it.
+    pub fn pane_activity(
+        &self,
+        session: &str,
+        window: &str,
+        block: &str,
+        state: ProgramState,
+    ) -> Event {
+        let tab = self.key(session, window);
+        let pane = self.key(session, block);
+        Event {
+            fingerprint: digest(&["pane", &tab, &pane, &format!("{state:?}")]),
+            target: Target {
+                tab: Some(tab),
+                block: None,
+            },
+        }
+    }
+
     pub fn program(&self, notice: &DesktopNotice, window: Option<&str>) -> Event {
         Event {
             fingerprint: digest(&[

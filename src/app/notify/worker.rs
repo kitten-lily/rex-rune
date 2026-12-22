@@ -126,13 +126,18 @@ impl Ledger {
 
     /// Where a clicked notification leads: once, however often its action is reported.
     /// The id stays remembered until seeing the tab closes it.
-    pub fn click(&mut self, id: u32) -> Option<NoteTarget> {
+    pub fn click(&mut self, id: u32) -> Option<(NoteTarget, Option<String>)> {
         let target = self.target(id)?;
         if self.clicked.contains(&id) {
             return None;
         }
         self.clicked.push(id);
-        Some(target)
+        let pane = self
+            .live
+            .iter()
+            .find(|(live, _)| *live == id)
+            .and_then(|(_, note)| note.pane.clone());
+        Some((target, pane))
     }
 
     pub fn target(&self, id: u32) -> Option<NoteTarget> {
