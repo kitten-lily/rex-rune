@@ -1567,6 +1567,15 @@ impl Workspace {
                     {
                         e.detail = word.into_owned();
                         e.tone = Some(tone);
+                    } else if sessions_only
+                        && !e.current
+                        && let Some((percent, tone)) =
+                            self.session_progress(index, &session.session_id)
+                    {
+                        // The switcher has no bar: name working progress instead. Paused and
+                        // failed reports already have a word.
+                        e.detail = percent.map_or_else(|| "Working".into(), |n| format!("{n}%"));
+                        e.tone = Some(tone);
                     }
                     // By its name, or every session of a host by the host's.
                     if let Some(key) = matching::label_or_fields(&query, &mut e, label) {

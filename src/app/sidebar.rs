@@ -553,6 +553,18 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 .color(rgb(activity_ink(tone, muted_on_rail()))),
         );
     }
+    // Like the word, a bar for a session whose tabs are out of sight.
+    if !selected
+        && !transfer
+        && !s.settings.vertical_tabs
+        && let Some(progress) = s.session_progress(index, id)
+    {
+        e = e.child(progress_bar(
+            format!("session-progress:{index}:{id}"),
+            progress,
+            10.,
+        ));
+    }
     if let Some(count) = count {
         e = e.child(
             text(count.to_string())

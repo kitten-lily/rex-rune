@@ -774,6 +774,39 @@ impl Workspace {
         self.attention_word(host, &self.hosts[host].model.views.get(session)?.windows)
     }
 
+    /// The progress bar a session's row draws while its tabs are out of sight: the most
+    /// pressing bar one of its tabs would draw (failed, then paused, then working), under the
+    /// same rules as [`Workspace::session_word`]. Working with progress is a bar, not a word,
+    /// so without this a session whose only news is a build at 42% would show nothing.
+    pub fn session_progress(&self, host: usize, session: &str) -> Option<(Option<u8>, u32)> {
+        let model = &self.hosts[host].model;
+        if !model.connected || !self.settings.notifications.show_in_tabs {
+            return None;
+        }
+        let rank = |tone: u32| {
+            if tone == danger() {
+                0
+            } else if tone == warning() {
+                1
+            } else {
+                2
+            }
+        };
+        model
+            .views
+            .get(session)?
+            .windows
+            .iter()
+            .filter(|window| {
+                window
+                    .window_id
+                    .as_deref()
+                    .is_some_and(|id| self.tab_activity_shown(host, id))
+            })
+            .filter_map(|window| tab_progress(&tab_activity(model, window)))
+            .min_by_key(|&(_, tone)| rank(tone))
+    }
+
     /// A closed disclosure uses the very same priority and mute rules as its children.
     pub(super) fn collapsed_word(&self, host: usize) -> Option<(Cow<'static, str>, u32, String)> {
         let model = &self.hosts[host].model;

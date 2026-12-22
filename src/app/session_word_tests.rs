@@ -511,3 +511,58 @@ fn another_hosts_selected_session_is_out_of_sight_and_a_dropped_host_says_nothin
     assert_eq!(ws.session_word(1, "s"), None);
     assert!(receivers.iter().all(|rx| rx.is_empty()));
 }
+
+#[test]
+fn a_session_working_with_progress_draws_a_bar_on_its_row() {
+    use rex_rune::connection::activity::TerminalProgress;
+    let (mut ws, rx) = fixture();
+    report(&mut ws, "build", ProgramState::Working, None);
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("build".into(), TerminalProgress::Set(Some(42)));
+    // The session on screen shows its progress on its own tabs, not on its row.
+    report(&mut ws, "block:b", ProgramState::Working, None);
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("block:b".into(), TerminalProgress::Set(Some(7)));
+    let mut rt = runtime(ws);
+    rx.drain();
+    assert!(
+        !has(&rt, "session-word:0:other"),
+        "working progress is a bar, not a word"
+    );
+    assert!(has(&rt, "session-progress:0:other"));
+    assert!(!has(&rt, "session-progress:0:s"));
+    rt.update(|s, _| s.settings.notifications.show_in_tabs = false);
+    for _ in 0..30 {
+        rt.frame(1. / 60.);
+    }
+    assert!(!has(&rt, "session-progress:0:other"));
+}
+
+#[test]
+fn the_switcher_names_a_sessions_working_progress() {
+    use rex_rune::connection::activity::TerminalProgress::{Indeterminate, Set};
+    let (mut ws, _rx) = fixture();
+    report(&mut ws, "build", ProgramState::Working, None);
+    ws.picker(true);
+    assert_eq!(
+        switcher_row(&ws, "other").detail,
+        "",
+        "working with no progress report has no bar, so no word"
+    );
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("build".into(), Set(Some(42)));
+    assert_eq!(switcher_row(&ws, "other").detail, "42%");
+    ws.hosts[0]
+        .model
+        .progress
+        .insert("build".into(), Indeterminate);
+    assert_eq!(switcher_row(&ws, "other").detail, "Working");
+    ws.settings.notifications.show_in_tabs = false;
+    assert_eq!(switcher_row(&ws, "other").detail, "");
+}
