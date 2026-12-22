@@ -128,6 +128,11 @@ pub struct Notice {
     pub at: std::time::Instant,
 }
 
+/// How long after its last use a focused window still claims panes that appear on their own,
+/// such as the panes another program splits into the tab on screen. Past it, the window is
+/// taken to be unattended and leaves them to a client that is in use (#13).
+pub const CLAIM_IDLE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 pub struct Workspace {
     pub images: Option<rune::ImageCache>,
     pub options: Options,
@@ -187,11 +192,19 @@ pub struct Workspace {
     /// Remote navigation waits for a pause in this alone, so the shortcut that opened a
     /// picker does not hold up the picker's own `session.select`.
     pub last_terminal_input: Option<std::time::Instant>,
+    /// When someone last used this window: a key, a pointer press or move, composed text, the
+    /// window coming forward, or the app starting. Panes that appear on their own are claimed
+    /// only while this is recent ([`CLAIM_IDLE`]).
+    pub last_input: std::time::Instant,
+    /// Where the pointer was last reported in the window, so a report of a pointer that did
+    /// not move doesn't count as use.
+    pub last_pointer: Option<(f32, f32)>,
     pub remote_off_notices: HashSet<HostId>,
     pub remote_navigation: Option<super::remote::Navigation>,
     pub remote_mutes: Vec<super::remote::PendingMute>,
     pub next_fetch_id: u64,
-    /// Panes this window has taken size ownership of since it last came forward.
+    /// Panes this window has taken size ownership of, or asked to, since it last came forward
+    /// or its host reconnected.
     pub claimed: HashSet<(HostId, String)>,
     /// Tabs `(host, session, window_id)` this window has already claimed in the current focus
     /// period, tracked independently of cached views so a reconnect does not re-claim them.
@@ -199,6 +212,9 @@ pub struct Workspace {
     /// Unanswered claims sent on the current connection epoch, for panes whose terminal
     /// arrives after the claim.
     pub claims_sent: HashMap<(HostId, String), super::term::PendingClaim>,
+    /// Panes whose claim the server refused and that were asked for again since this window
+    /// last came forward: a second refusal leaves them unclaimed until then (or until input).
+    pub claim_retried: HashSet<(HostId, String)>,
     pub handle: AppHandle<Workspace>,
     pub window_focused: bool,
     /// Monotonic counter incremented on every `window_focus` transition, mirrored to host
@@ -551,6 +567,8 @@ impl Workspace {
             focus_history: Default::default(),
             last_keypress: None,
             last_terminal_input: None,
+            last_input: std::time::Instant::now(),
+            last_pointer: None,
             remote_off_notices: HashSet::new(),
             remote_navigation: None,
             remote_mutes: Vec::new(),
@@ -558,6 +576,7 @@ impl Workspace {
             claimed: HashSet::new(),
             claimed_tabs: HashSet::new(),
             claims_sent: HashMap::new(),
+            claim_retried: HashSet::new(),
             handle,
             // Rune reports an already focused window at creation, but a background
             // window can receive no focus event at all until it comes forward.
@@ -810,6 +829,7 @@ impl Workspace {
         self.claimed_tabs.retain(|(host, _, _)| *host != id);
         self.claims_sent.retain(|(host, _), _| *host != id);
         self.tab_states.retain(|(host, _), _| *host != id);
+        self.claim_retried.retain(|(host, _)| *host != id);
         self.unseen_done.retain(|(host, _)| *host != id);
         self.unseen_bells.retain(|(host, _)| *host != id);
         self.activity_epochs.remove(&id);
@@ -1024,6 +1044,7 @@ impl Workspace {
             view_fetches,
             session_close_checks,
             auto_close,
+            claim_failures,
         ) = {
             let mut shared = self.hosts[index]
                 .connection
@@ -1051,6 +1072,7 @@ impl Workspace {
             config_reloads = std::mem::take(&mut shared.config_reloads);
             bring_up_claimed = std::mem::take(&mut shared.bring_up_claimed);
             claim_results = std::mem::take(&mut shared.claim_results);
+            let claim_failures = std::mem::take(&mut shared.claim_failures);
             let mut cloned = shared.clone();
             cloned.prompt_events.clear();
             (
@@ -1065,6 +1087,7 @@ impl Workspace {
                 view_fetches,
                 session_close_checks,
                 auto_close,
+                claim_failures,
             )
         };
         if !model.connected || model.connection_epoch != old_epoch {
@@ -1271,6 +1294,13 @@ impl Workspace {
         if index == self.active && animate_host_change(&self.hosts[index].model, &model) {
             tx.animated();
         }
+        if model.connection_epoch != self.hosts[index].model.connection_epoch {
+            // A new connection owns nothing yet, and claims queued while disconnected were
+            // dropped: claim what is on screen again.
+            self.claimed.retain(|(host, _)| *host != id);
+            self.claim_retried.retain(|(host, _)| *host != id);
+        }
+        self.claims_refused(id, claim_failures);
         self.hosts[index].model = model;
         self.publish_tailnet_relay();
         // Any host's keymap can change the map in effect on screen: this computer's is
@@ -1461,11 +1491,25 @@ impl Workspace {
         self.update_title(tx);
     }
 
+    /// Blocks a claim left unclaimed: each may be asked for once more while it stays on
+    /// screen (`claim_visible`, on this update), never again until the window comes forward.
+    fn claims_refused(&mut self, id: HostId, blocks: Vec<String>) {
+        for block in blocks {
+            let key = (id, block);
+            if self.claim_retried.insert(key.clone()) {
+                self.claimed.remove(&key);
+            }
+        }
+    }
+
     /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
-    /// do: once per pane while this window has focus, and again each time it comes forward.
-    /// Another client taking a pane back is left alone until then (or until input here).
+    /// do: once per pane while this window has focus and someone has used it within
+    /// [`CLAIM_IDLE`], and again each time it comes forward. Another client taking a pane back
+    /// is left alone until then (or until input here).
     pub fn claim_visible(&mut self) {
-        if !self.window_focused {
+        // An idle window is not the one being looked at, even when the desktop still gives it
+        // focus, as on a computer nobody is at: another client's window may be (#13).
+        if !self.window_focused || self.last_input.elapsed() >= CLAIM_IDLE {
             return;
         }
         if self.slots.in_workspace() {
@@ -1754,8 +1798,10 @@ impl Workspace {
             }
         }
         if focused {
+            self.last_input = std::time::Instant::now();
             self.claimed.clear();
             self.claimed_tabs.clear();
+            self.claim_retried.clear();
             self.claim_visible();
             // Seeing the tab on screen can take its row out of an open Activity list.
             let selection = self.activity_selection();

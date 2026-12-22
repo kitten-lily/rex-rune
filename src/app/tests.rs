@@ -16,6 +16,8 @@ mod alternate_scroll_tests;
 mod bindings_integration_tests;
 #[path = "blur_tests.rs"]
 mod blur_tests;
+#[path = "claim_tests.rs"]
+mod claim_tests;
 #[path = "close_if_program_tests.rs"]
 mod close_if_program_tests;
 #[path = "command_tests.rs"]

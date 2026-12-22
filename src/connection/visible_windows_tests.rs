@@ -243,6 +243,25 @@ async fn unowned_claim_refusal_keeps_the_notice_and_connection() {
         }),
     )
     .await;
+    // A refused claim reads the layout again (#13); a refused read leaves the block unclaimed.
+    let reread = tokio::time::timeout(Duration::from_secs(5), recv(&mut ws))
+        .await
+        .expect("request deadline");
+    assert!(
+        matches!(
+            reread["method"].as_str(),
+            Some("session.view" | "session.attach")
+        ),
+        "{reread}"
+    );
+    send(
+        &mut ws,
+        json!({
+            "type":"response", "id":reread["id"], "seq":6,
+            "error":{"code":"session_not_found","message":"Gone","status":404},
+        }),
+    )
+    .await;
     host.commands
         .send(HostCommand::Request {
             method: "test.still_connected".into(),
@@ -254,7 +273,7 @@ async fn unowned_claim_refusal_keeps_the_notice_and_connection() {
         host.model.lock().unwrap().notice.as_deref(),
         Some("Existing notice")
     );
-    reply(&mut ws, &fence, 6, json!({})).await;
+    reply(&mut ws, &fence, 7, json!({})).await;
     close(host, &mut ws).await;
 }
 
