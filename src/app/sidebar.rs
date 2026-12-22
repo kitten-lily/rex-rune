@@ -18,7 +18,7 @@ use super::{
 };
 use rex_rune::{
     connection::{HostCommand, perform::sanitize_text},
-    settings::HostFilter,
+    settings::{HostFilter, SessionList},
 };
 use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col, el, row, text};
 
@@ -433,8 +433,35 @@ fn workspaces_group(s: &Workspace) -> El {
     )
 }
 
-fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
-    use super::drag::Cue;
+/// Characters a flat list's host prefix keeps, before "…", while the session name shortens.
+const PREFIX_KEEP: usize = 3;
+
+/// The flat list's uppercase host prefix. It takes only the room the session name leaves
+/// (no basis of its own, at most its full width), so it shortens first, down to
+/// [`PREFIX_KEEP`] characters; the name truncates after that.
+fn host_prefix(host: &str, color: u32) -> El {
+    let host = host.to_uppercase();
+    let style = label_caps();
+    let full = rune::text::advance(&host, style).ceil();
+    let kept: String = host.chars().take(PREFIX_KEEP).collect();
+    let least = if kept.chars().count() < host.chars().count() {
+        rune::text::advance(&format!("{kept}…"), style).ceil()
+    } else {
+        full
+    };
+    text(host)
+        .font(style)
+        .color(rgb(color))
+        .truncate()
+        .grow(1.)
+        .min_w(least.min(full))
+        .max_w(full)
+}
+
+/// A session's row. `prefixed` starts it with its host's name, as the flat list does while
+/// two or more hosts are connected.
+fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: bool) -> El {
+    use super::drag::{self, Cue, Item};
     let host = &s.hosts[index];
     // In a workspace, the workspace is what is on screen; a session one of its slots shows
     // is named in ink.
@@ -471,10 +498,17 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
     let mut e = row()
         .key(format!("session:{index}:{id}"))
         .role("button")
-        .label(if selected {
-            format!("{label} (current)")
-        } else {
-            label.to_owned()
+        .label({
+            let named = if prefixed {
+                format!("{} · {label}", s.settings.hosts[index].label)
+            } else {
+                label.to_owned()
+            };
+            if selected {
+                format!("{named} (current)")
+            } else {
+                named
+            }
         })
         .h(if s.settings.vertical_tabs {
             24.
@@ -514,8 +548,9 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 0.65
             })
         }))
-        .child(
-            text(label.to_owned())
+        .child({
+            let name = text(label.to_owned())
+                .key(format!("session-label:{index}:{id}"))
                 .font(if s.settings.vertical_tabs {
                     medium(11.)
                 } else if selected {
@@ -533,10 +568,25 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str) -> El {
                 .truncate()
                 // On the name itself: a tooltip shows only for the text that was cut, and
                 // a word beside the name leaves it less room.
-                .help_when_truncated(format!("{} · {label}", s.settings.hosts[index].label))
-                .grow(1.)
-                .shrink(),
-        );
+                .help_when_truncated(format!("{} · {label}", s.settings.hosts[index].label));
+            if prefixed {
+                row()
+                    .key(format!("session-name:{index}:{id}"))
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.)
+                    .gap(5.)
+                    .center_y()
+                    .child(
+                        host_prefix(&s.settings.hosts[index].label, secondary)
+                            .key(format!("session-host:{index}:{id}")),
+                    )
+                    .child(text("·").font(label_caps()).color(rgb(secondary)))
+                    .child(name.shrink())
+            } else {
+                name.grow(1.).shrink()
+            }
+        });
     // A session on screen speaks through its tabs, and so does one whose tabs are listed
     // under it; any other says the most pressing thing one of its tabs would.
     if !selected
@@ -964,7 +1014,49 @@ fn hidden_hosts_note(s: &Workspace, hidden: usize) -> El {
         .label(word)
 }
 
+/// One host's session rows, and with Sidebar tab position each session's tabs under it.
+fn host_sessions(s: &Workspace, index: usize, prefixed: bool, mut group: El) -> El {
+    let host = &s.hosts[index];
+    for (i, session) in host.model.sessions.iter().enumerate() {
+        let id = &session.session_id;
+        let mut heading = session_row(s, index, id, &sanitize_text(&session.label, 160), prefixed);
+        if i > 0 && s.settings.vertical_tabs {
+            heading = heading.mt(6.);
+        }
+        group = group.child(heading);
+        if s.settings.vertical_tabs
+            && let Some(view) = host.model.views.get(id)
+            && view.windows.iter().any(|tab| tab.window_id.is_some())
+        {
+            // One continuous guide, outside the measured tab hit areas.
+            let mut tabs = col().gap(2.).child(
+                el().key(format!("sidebar-guide:{index}:{id}"))
+                    .pin(Some(10.), Some(0.), None, Some(0.))
+                    .w(1.)
+                    .fill(border_subtle())
+                    .inert(),
+            );
+            let digits = number_digits(view.windows.len());
+            for (position, tab) in view.windows.iter().enumerate() {
+                if tab.window_id.is_some() {
+                    let number = s
+                        .settings
+                        .interface
+                        .tab_numbers
+                        .then_some((position + 1, digits));
+                    tabs = tabs.child(window_row(s, index, id, tab, number));
+                }
+            }
+            group = group.child(tabs);
+        }
+    }
+    group
+}
+
 fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
+    if s.settings.sidebar_sessions == SessionList::Flat {
+        return flat_sessions(s, list);
+    }
     let mut hidden = 0;
     for (index, host) in s.hosts.iter().enumerate() {
         if !s.host_visible_in_sidebar(index) {
@@ -977,39 +1069,7 @@ fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
             .gap(2.)
             .child(host_header(s, index, None));
         if !config.collapsed {
-            for (i, session) in host.model.sessions.iter().enumerate() {
-                let id = &session.session_id;
-                let mut heading = session_row(s, index, id, &sanitize_text(&session.label, 160));
-                if i > 0 && s.settings.vertical_tabs {
-                    heading = heading.mt(6.);
-                }
-                group = group.child(heading);
-                if s.settings.vertical_tabs
-                    && let Some(view) = host.model.views.get(id)
-                    && view.windows.iter().any(|tab| tab.window_id.is_some())
-                {
-                    // One continuous guide, outside the measured tab hit areas.
-                    let mut tabs = col().gap(2.).child(
-                        el().key(format!("sidebar-guide:{index}:{id}"))
-                            .pin(Some(10.), Some(0.), None, Some(0.))
-                            .w(1.)
-                            .fill(border_subtle())
-                            .inert(),
-                    );
-                    let digits = number_digits(view.windows.len());
-                    for (position, tab) in view.windows.iter().enumerate() {
-                        if tab.window_id.is_some() {
-                            let number = s
-                                .settings
-                                .interface
-                                .tab_numbers
-                                .then_some((position + 1, digits));
-                            tabs = tabs.child(window_row(s, index, id, tab, number));
-                        }
-                    }
-                    group = group.child(tabs);
-                }
-            }
+            group = host_sessions(s, index, false, group);
             if host.model.sessions.is_empty() {
                 if host.model.connected {
                     group = group.child(new_session(s, index));
@@ -1022,6 +1082,40 @@ fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
         list = list.child(drag::host(s, index, group).mb(GROUP_GAP));
     }
     (list, hidden)
+}
+
+/// Every connected host's sessions in one list, in host order, without host headers.
+/// Offline hosts are left out (the switcher and the identity menu still list them); with two
+/// or more connected, each row names its host. Hosts the filter hides stay hidden.
+fn flat_sessions(s: &Workspace, list: El) -> (El, usize) {
+    let hidden = (0..s.hosts.len())
+        .filter(|&i| !s.host_visible_in_sidebar(i))
+        .count();
+    let connected: Vec<usize> = (0..s.hosts.len())
+        .filter(|&i| s.hosts[i].model.connected && s.host_visible_in_sidebar(i))
+        .collect();
+    let prefixed = connected.len() >= 2;
+    let mut group = col().key("group:flat").gap(2.);
+    for &index in &connected {
+        group = host_sessions(s, index, prefixed, group);
+    }
+    if connected
+        .iter()
+        .all(|&i| s.hosts[i].model.sessions.is_empty())
+    {
+        // Nothing to list: offer a session on the active host, or wait for one to connect.
+        let target = if connected.contains(&s.active) {
+            Some(s.active)
+        } else {
+            connected.first().copied()
+        };
+        group = match target {
+            Some(index) => group.child(new_session(s, index)),
+            None if !s.first_run() => group.child(note("Waiting for connection…", muted_on_rail())),
+            None => group,
+        };
+    }
+    (list.child(group.pb(GROUP_GAP)), hidden)
 }
 
 pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
