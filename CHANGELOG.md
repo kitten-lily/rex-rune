@@ -14,6 +14,8 @@
 
 - **Collapse sessions in the sidebar.** While the sidebar lists tabs, each session row has a disclosure chevron, and its menu has **Collapse session** / **Expand session**. A collapsed session shows its most pressing activity word and tab count instead of its tabs; the session on screen keeps its active tab listed. The state is saved per host and session. Host headers, session rows and tab rows now share one 32 pt height.
 
+- **Axel program icon.** Panes running [Axel](https://github.com/kitten-lily/axel), and panes whose status report names `app=axel` (Axel's agent hosts and swarm view), show Axel's ⌘ on its sunset gradient in tabs, headers, the sidebar and the switcher instead of Shell. The icon is drawn in the program icon set's tile shape and kept outside the generated catalog (`src/app/program_icons/extra.rs`), so refreshing the set keeps it.
+
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.

@@ -34,6 +34,9 @@ fn programs_get_the_official_clients_icons() {
         ("head", "shell-log"),
         // Names from the official client's own table.
         ("claude code", "claude-code"),
+        // Drawn here, not in the set: Axel's agent hosts and swarm report `app=axel`.
+        ("axel", "axel"),
+        ("/home/me/.local/bin/axel", "axel"),
         ("pool", "poolside"),
         ("grok-build", "grok"),
         ("agent", "cursor"),
