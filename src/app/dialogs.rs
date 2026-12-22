@@ -304,6 +304,14 @@ fn form(s: &Workspace, form: &Form) -> El {
                 .wrap(),
         );
     }
+    if let Form::TailscaleDeviceName = form {
+        body = body.child(
+            text("The name this machine's Rex server takes on the tailnet when it starts with built-in Tailscale. Rex Rune saves it in zz-tailscale.conf; it applies the next time the server restarts.")
+                .font(ui(12.))
+                .color(rgb(muted_on_popover()))
+                .wrap(),
+        );
+    }
     if let Form::SshAgentSocket = form {
         body = body.child(
             text("Path to a Unix SSH agent socket (/… or ~/…). Saved even if the agent is not running yet; IdentityAgent in ~/.ssh/config still chooses the agent for hosts it names.")

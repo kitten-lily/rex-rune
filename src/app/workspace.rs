@@ -161,6 +161,11 @@ pub struct Workspace {
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
     pub(super) pairing_watch: Option<(HostId, u64)>,
+    /// Where this machine's `rex.service` and its drop-ins live; none in tests unless a test
+    /// sets a temporary one.
+    pub(super) server_unit_place: Option<super::platform::server_unit::Place>,
+    /// What `zz-tailscale.conf` said when Settings > Server last looked.
+    pub(super) server_unit: Option<super::platform::server_unit::UnitState>,
     pub notices: Vec<Notice>,
     next_notice: u64,
     zoom_notice: Option<u64>,
@@ -550,6 +555,11 @@ impl Workspace {
             ports_watch: None,
             program_resume_watch: None,
             pairing_watch: None,
+            #[cfg(not(test))]
+            server_unit_place: super::platform::server_unit::Place::here(),
+            #[cfg(test)]
+            server_unit_place: None,
+            server_unit: None,
             notices: Vec::new(),
             next_notice: 0,
             zoom_notice: None,
@@ -4398,6 +4408,9 @@ impl Workspace {
                     super::downloads::folder_error(&values[0]).map(str::to_owned)
                 } else if let Form::SshAgentSocket = form {
                     super::ssh_agent::validate_socket_form(&values[0]).err()
+                } else if let Form::TailscaleDeviceName = form {
+                    (!super::platform::server_unit::valid_name(values[0].trim()))
+                        .then(|| super::platform::server_unit::NAME_RULE.to_owned())
                 } else if let Form::RenameWorkspace(_) = form {
                     values
                         .first()
@@ -4523,6 +4536,7 @@ impl Workspace {
                         self.save();
                     }
                     Form::DownloadFolder => self.set_download_folder(&values[0]),
+                    Form::TailscaleDeviceName => self.keep_tailscale_on_as(values[0].trim()),
                     Form::SshAgentSocket => {
                         if let Ok(socket) = super::ssh_agent::validate_socket_form(&values[0]) {
                             self.select_ssh_agent(rex_rune::settings::ssh::SshAgent::Socket(

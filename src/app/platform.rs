@@ -12,6 +12,7 @@ pub mod keys;
 pub mod notify;
 pub mod open;
 pub mod selection;
+pub mod server_unit;
 pub mod session_link;
 
 #[cfg(target_os = "linux")]

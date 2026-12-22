@@ -189,6 +189,24 @@ attaches. **Running for** uses the reported start time and this client’s clock
 and disappears while disconnected or when the time is unusable. [Checks and
 limits](parity-2026-11/M3.3-server-controls.md).
 
+**Keep on after restarts**, in Settings → Server's built-in Tailscale card, is
+offered on Linux for a host on a `unix://` socket when Rex's systemd user unit,
+`rex.service`, is installed. Turning built-in Tailscale on from the card lasts
+only until the server restarts; this switch makes it last. Turning it on writes
+`rex.service.d/zz-tailscale.conf` in `$XDG_CONFIG_HOME/systemd/user`, Rex's own
+documented way to change the server's start flags, and runs `systemctl --user
+daemon-reload`. The drop-in sets `ExecStart` to the command the unit and its other
+drop-ins give, read in systemd's order, so a drop-in that moves the `rex` binary is
+kept, plus `--tailscale --tailscale-hostname NAME`. NAME starts as `rex-` and this
+machine's host name; **Change…** sets another (one DNS label). If built-in Tailscale
+is off it is turned on at once as well. Turning the switch off removes the drop-in.
+Rex Rune never restarts the server, so a change to the drop-in applies at its next
+restart, which ends every session. An existing `zz-tailscale.conf` that starts the
+server with `--tailscale` is taken over; any other file by that name is left alone.
+When the unit or another drop-in later starts a different command, such as a moved
+binary, the card says so and **Update** writes the drop-in again. Commands with
+quotes or line continuations are not rewritten.
+
 **Pair device…** in Commands (unbound by default) opens the same local-only dialog
 as Server → Pair. It shows a black-on-white QR code and, under it, exactly what the
 code holds: the sanitized, last-reported HTTPS address (a bare origin without its
