@@ -29,6 +29,8 @@ mod layout_drop_tests;
 mod merged_keymap_tests;
 #[path = "navigation_tests.rs"]
 mod navigation_tests;
+#[path = "notification_queue_tests.rs"]
+mod notification_queue_tests;
 #[cfg(unix)]
 #[path = "pairing_tests.rs"]
 mod pairing_tests;
