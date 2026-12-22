@@ -1,5 +1,6 @@
 //! In By state, the sidebar eye switches from All Tabs to Activity: one row per pane with a
 //! cached Rex program status, with no extra polling or server requests.
+pub(super) mod subtasks;
 mod view;
 pub(super) use view::list;
 
@@ -68,7 +69,7 @@ pub(super) struct Results {
     epoch: u64,
     // Block -> reporter -> unread. A new reporter can finish while a previous reporter on this
     // pane is still Done. Ages are presentation only.
-    done: HashMap<String, HashMap<String, bool>>,
+    pub(in crate::app) done: HashMap<String, HashMap<String, bool>>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +107,10 @@ pub(super) struct Process {
     pub(super) age: Option<Age>,
     pub(super) program: PaneProgram,
     pub(super) unread: bool,
+    /// Its subtask records, for Settings → Activity's subtask display.
+    pub(super) subtasks: Vec<subtasks::Subtask>,
+    /// Its progress bar, when Settings → Activity shows bars.
+    pub(super) progress: Option<(Option<u8>, u32)>,
 }
 
 impl Process {
@@ -182,9 +187,9 @@ impl Workspace {
         model: &'a HostModel,
         block: &str,
     ) -> Option<&'a StatusRecord> {
-        report(model, block).filter(|r| {
-            !self.settings.interface.hide_idle_activity || r.state != ProgramState::Idle
-        })
+        subtasks::row_record(model, block, self.settings.interface.activity_parent_state).filter(
+            |r| !self.settings.interface.hide_idle_activity || r.state != ProgramState::Idle,
+        )
     }
 
     pub(super) fn active_activity_place(&self) -> Option<(String, usize)> {
@@ -192,9 +197,23 @@ impl Workspace {
         if !cx.model.connected || !self.host_visible_in_sidebar(cx.host) {
             return None;
         }
-        let block = focused_block(cx.window?)?;
-        self.visible_report(cx.model, block)?;
+        let block = self.current_activity_block(cx.model, cx.window?)?;
         Some((pane_key(cx.host_id, cx.model.activity_epoch, block), 0))
+    }
+
+    /// The pane whose Activity row stands for a tab on screen: its focused pane when that
+    /// reports, else its first pane that does. An Axel thread reports from its thread pane,
+    /// and its row stays current while the compose or tokens pane beside it has the keys.
+    pub(in crate::app) fn current_activity_block<'a>(
+        &self,
+        model: &HostModel,
+        window: &'a Window,
+    ) -> Option<&'a str> {
+        let focused = focused_block(window)?;
+        if self.visible_report(model, focused).is_some() {
+            return Some(focused);
+        }
+        blocks(window).find(|b| self.visible_report(model, b).is_some())
     }
 
     fn activity_titles(
@@ -245,7 +264,9 @@ impl Workspace {
             let host = &self.hosts[tab.host];
             let session = &tab.session.session_id;
             let front = self.tab_has_focus(tab.host, session, tab.id);
-            let focused = focused_block(tab.window).filter(|_| front);
+            let focused = front
+                .then(|| self.current_activity_block(&host.model, tab.window))
+                .flatten();
             let muted = self.tab_muted(tab.host, tab.id);
             for pane in tab.window.layers.iter().flat_map(|l| &l.blocks) {
                 let Some(block) = pane.block_id.as_deref() else {
@@ -291,6 +312,22 @@ impl Workspace {
                     state: record.state,
                     kind: record.kind,
                     age: record.age.filter(|_| !muted),
+                    subtasks: subtasks::subtasks(&host.model, block, muted)
+                        .into_iter()
+                        .map(|mut task| {
+                            task.unread = !muted
+                                && task.state == ProgramState::Done
+                                && host
+                                    .pane_results
+                                    .done
+                                    .get(block)
+                                    .and_then(|reports| reports.get(&task.id))
+                                    .copied()
+                                    .unwrap_or(false);
+                            task
+                        })
+                        .collect(),
+                    progress: subtasks::row_progress(&host.model, block, record.state),
                     program,
                     unread: !muted
                         && record.state == ProgramState::Done

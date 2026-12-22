@@ -456,6 +456,7 @@ pub enum SettingsSection {
     Interface,
     Terminal,
     Notifications,
+    Activity,
     Integrations,
     Hosts,
     Shortcuts,
@@ -464,7 +465,7 @@ pub enum SettingsSection {
     Experimental,
 }
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 10] = [
+    pub const ALL: [SettingsSection; 11] = [
         SettingsSection::Server,
         SettingsSection::Interface,
         SettingsSection::Terminal,
@@ -475,6 +476,7 @@ impl SettingsSection {
         SettingsSection::Updates,
         SettingsSection::About,
         SettingsSection::Experimental,
+        SettingsSection::Activity,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -482,6 +484,7 @@ impl SettingsSection {
             SettingsSection::Interface => "Interface",
             SettingsSection::Terminal => "Terminal",
             SettingsSection::Notifications => "Notifications",
+            SettingsSection::Activity => "Activity",
             SettingsSection::Integrations => "Integrations",
             SettingsSection::Hosts => "Remote Hosts",
             SettingsSection::Shortcuts => "Shortcuts",
@@ -496,6 +499,7 @@ impl SettingsSection {
             SettingsSection::Interface => "interface",
             SettingsSection::Terminal => "terminal",
             SettingsSection::Notifications => "notifications",
+            SettingsSection::Activity => "activity",
             SettingsSection::Integrations => "integrations",
             SettingsSection::Hosts => "hosts",
             SettingsSection::Shortcuts => "shortcuts",

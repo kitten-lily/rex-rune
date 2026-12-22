@@ -10,6 +10,8 @@ mod activity_chip_tests;
 mod activity_list_tests;
 #[path = "activity_sidebar_tests.rs"]
 mod activity_sidebar_tests;
+#[path = "activity_subtasks_tests.rs"]
+mod activity_subtasks_tests;
 #[path = "alternate_scroll_tests.rs"]
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]

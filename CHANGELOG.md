@@ -16,6 +16,8 @@
 
 - **Axel program icon.** Panes running [Axel](https://github.com/kitten-lily/axel), and panes whose status report names `app=axel` (Axel's agent hosts and swarm view), show Axel's ⌘ on its sunset gradient in tabs, headers, the sidebar and the switcher instead of Shell. The icon is drawn in the program icon set's tile shape and kept outside the generated catalog (`src/app/program_icons/extra.rs`), so refreshing the set keeps it.
 
+- **Settings → Activity, with subtask previews.** A new Settings section, after Experimental, holds the Activity view's grouping and three preview options for programs that report subtasks (Axel's swarm workers, a build's steps): how subtasks show on a pane's row (hidden, nested rows, nested rows for trouble only, a done count, status dots or a summary line), whether the highest state among a pane's records or its own record decides its section, and progress bars on pane rows and nested subtasks. The defaults keep Activity as it was. See [Configuration](docs/configuration.md).
+
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.

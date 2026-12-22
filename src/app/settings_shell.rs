@@ -111,6 +111,12 @@ icon!(
     r#"path d="M10 9.5v3.75""#,
     r#"path d="M10 6.75h.01""#
 );
+// A pulse line, for the Activity list.
+icon!(
+    ACTIVITY,
+    "rex-settings-activity",
+    r#"path d="M2.75 10h3.5l2-5 3.5 10 2-5h3.5""#
+);
 // A flask with a line of liquid in it.
 icon!(
     EXPERIMENTAL,
@@ -135,6 +141,7 @@ pub(super) fn section_icon(section: SettingsSection) -> &'static Icon {
         SettingsSection::Shortcuts => &SHORTCUTS,
         SettingsSection::Integrations => &INTEGRATIONS,
         SettingsSection::Notifications => &NOTIFICATIONS,
+        SettingsSection::Activity => &ACTIVITY,
         SettingsSection::Server => &SERVER,
         SettingsSection::Hosts => &HOSTS,
         SettingsSection::Updates => &UPDATES,
