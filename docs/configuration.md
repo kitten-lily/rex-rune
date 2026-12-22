@@ -72,7 +72,7 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   last non-maximized window size in points (`window_size`, saved after resizing
   settles for one second);
 - tab position (`vertical_tabs` and `tabs_by_state`), session list (`sidebar_sessions`:
-  `"flat"`, or absent for By host), pane density (`pane_density`: `"compact"` or
+  `"flat"`, `"auto"`, or absent for By host), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
   horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
@@ -522,6 +522,12 @@ capitals, which shortens to three characters before the session name does. A
 host's collapsed state is kept for **By host**; with Tab position → Sidebar, the
 flat list reads the tabs of collapsed hosts too. Saved as `sidebar_sessions:
 "flat"`; By host is written as nothing.
+
+**Session list → Auto** is By host while the sidebar shows more than one host,
+and Flat while it shows one. It counts the hosts the host filter leaves, offline
+ones included as By host lists them, so filtering to one host, or to Online Hosts
+with one connected, gives the flat list, and the layout switches as hosts connect
+or the filter changes. Saved as `sidebar_sessions: "auto"`.
 
 **Tab position → By state** opens the sidebar in **All Tabs** by default
 (`interface.sidebar_activity: false`) and remembers your last eye choice across

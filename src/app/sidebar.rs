@@ -19,7 +19,7 @@ use super::{
 };
 use rex_rune::{
     connection::{HostCommand, perform::sanitize_text},
-    settings::{HostFilter, SessionList},
+    settings::HostFilter,
 };
 use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col, el, row, text};
 
@@ -1119,7 +1119,7 @@ fn host_sessions(s: &Workspace, index: usize, prefixed: bool, mut group: El) -> 
 }
 
 fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
-    if s.settings.sidebar_sessions == SessionList::Flat {
+    if s.flat_session_list() {
         return flat_sessions(s, list);
     }
     let mut hidden = 0;

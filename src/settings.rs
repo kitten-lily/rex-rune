@@ -231,14 +231,16 @@ impl From<TerminalThemeChoice> for String {
     }
 }
 
-/// How the sidebar lists sessions: under a header per host, or in one list that names
-/// each session's host while two or more hosts are connected.
+/// How the sidebar lists sessions: under a header per host, in one list that names
+/// each session's host while two or more hosts are connected, or By host while the sidebar
+/// shows more than one host and Flat while it shows one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionList {
     #[default]
     ByHost,
     Flat,
+    Auto,
 }
 
 impl SessionList {
@@ -3638,6 +3640,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&saved).unwrap()["sidebar_sessions"],
             "flat"
+        );
+        let auto: Settings =
+            serde_json::from_value(serde_json::json!({ "sidebar_sessions": "auto" })).unwrap();
+        assert_eq!(auto.sidebar_sessions, SessionList::Auto);
+        assert_eq!(
+            serde_json::to_value(&auto).unwrap()["sidebar_sessions"],
+            "auto"
         );
     }
 
