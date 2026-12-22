@@ -826,6 +826,14 @@ On macOS it reports the bundle and permission state in macOS's own words; see
 [the M11 record](parity-2026-11/M11-macos-notifications.md). Optional sounds are
 described in [sounds](parity-2026-11/M3.4-sounds.md).
 
+A `workspace.json` from the Rex Rune fork loads too. Its notification table
+(tab, desktop, count and sound for each state) becomes these switches once: a
+state notifies where its desktop or sound cell was on, and **Activity in tabs**,
+**Desktop notifications** and **Play sounds** are on where any cell in their
+column was. The count column is dropped. The fork's Activity grouping and idle
+choice move to `interface.activity_grouping` and `interface.hide_idle_activity`.
+The file is written in this shape at once.
+
 ## Activity
 
 Open **Show activity…** from Commands or click the toolbar's activity chip when
