@@ -301,6 +301,8 @@ pub enum SessionAction {
     MoveDown,
     /// Copy its `rex://session` link; nothing is sent to the server.
     CopyLink,
+    /// Fold or unfold its tabs under its sidebar row; local to this client.
+    Collapse,
     Close,
 }
 
@@ -938,6 +940,22 @@ impl Workspace {
                 .in_section(1 + multi);
             entry.enabled = enabled && host.connected;
             entries.push(entry);
+        }
+        // While the sidebar lists tabs: fold them under the session's row. Local, so offline too.
+        if self.sidebar_tabs() && !self.by_state() {
+            entries.push(
+                Entry::new(
+                    if self.session_collapsed(target.host, &target.session) {
+                        "Expand session"
+                    } else {
+                        "Collapse session"
+                    },
+                    "",
+                    "",
+                    Intent::Session(target.clone(), SessionAction::Collapse),
+                )
+                .in_section(1 + multi),
+            );
         }
         // A link names the saved host and the session: offline too, as Mute tab is.
         entries.push(

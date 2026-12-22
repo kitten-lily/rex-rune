@@ -1468,6 +1468,7 @@ impl Workspace {
             self.warn("That pane is no longer available.");
         }
         self.sync_tabs(index, tx);
+        self.sync_collapsed_sessions(index);
         self.process_downloads(index, tx);
         self.process_directory(index);
         self.apply_shared_writes(shared_writes, tx);
@@ -2378,8 +2379,17 @@ impl Workspace {
                     || self.settings.sidebar_sessions == SessionList::Flat)
                 && self.host_visible_in_sidebar(index)
             {
-                let sessions = &self.hosts[index].model.sessions;
-                sessions.iter().map(|s| s.session_id.clone()).collect()
+                // A collapsed session's tabs are out of sight, except the selected
+                // session's active tab, which stays listed under its row.
+                let model = &self.hosts[index].model;
+                model
+                    .sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .filter(|id| {
+                        model.selected.as_ref() == Some(id) || !self.session_collapsed(index, id)
+                    })
+                    .collect()
             } else {
                 HashSet::new()
             };
@@ -3664,6 +3674,10 @@ impl Workspace {
                 self.session_request(&target, "session.move", payload);
             }
             SessionAction::CopyLink => self.copy_session_link(&target, tx),
+            SessionAction::Collapse => {
+                self.toggle_session_collapsed(target.host, &target.session);
+                self.close_panel(tx);
+            }
             SessionAction::Close => {
                 self.close_session(target, tx);
             }

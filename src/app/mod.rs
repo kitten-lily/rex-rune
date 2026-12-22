@@ -46,6 +46,7 @@ mod sounds;
 mod tailnet_relay;
 mod terminal_links;
 pub use notify::notify_restart_failure;
+mod collapsed_sessions;
 mod host_key;
 mod pair_device;
 mod pane_focus;

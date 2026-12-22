@@ -64,6 +64,9 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
 (default `~/.config/rex-rune/workspace.json`; on macOS
 `~/Library/Application Support/rex-rune/workspace.json`). The file holds:
 
+- sessions collapsed in the sidebar while it lists tabs (`collapsed_sessions`: host
+  endpoint and session ID; omitted when none, merged between windows like muted
+  tabs, and forgotten when the session ends or its host is removed);
 - saved hosts (label, endpoint, collapsed state, optional default shell), the last
   host and session per host, whether the sidebar is open and its width, and the
   last non-maximized window size in points (`window_size`, saved after resizing

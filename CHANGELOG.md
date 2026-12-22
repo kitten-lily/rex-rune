@@ -9,7 +9,10 @@
 - **Optional tab wrapping within a session ([#479](https://github.com/shuv1337/rex-rune/issues/479)).** Turn on **Wrap tab navigation** in Settings → Interface → Sidebar and tabs to cycle past the last tab with Next tab or past the first with Previous tab. It is off by default and stays within the current session. Thanks to [@rollsrobby](https://github.com/rollsrobby) for the suggestion.
 
 - **Reorder hosts in the sidebar.** Drag a host's header to move it and its sessions among the other hosts, with the same 4 pt slop, insertion bar and Escape as dragging a session; in **By state**, drag its row under **Machines**. **Move up** and **Move down** in a host's right-click menu, and **Move host … up** and **Move host … down** in Commands, move it one place. Offline and shared hosts move too. The order is the order of `hosts` in `workspace.json`: it is saved on this computer, survives a restart, and is never sent to a server or to Rex's shared host list. With hosts hidden by the sidebar's filter, a move passes only the hosts shown, and the hidden ones keep their order among the rest. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
+
 - **Keep built-in Tailscale on after restarts.** On Linux, Settings → Server's built-in Tailscale card has **Keep on after restarts** for this machine's own server. It writes a `zz-tailscale.conf` drop-in for `rex.service` that starts the server with `--tailscale` and a tailnet device name you can change, keeping any drop-in that moves the `rex` binary, and offers to update the drop-in when that command changes. Rex Rune never restarts the server: changes apply at its next restart.
+
+- **Collapse sessions in the sidebar.** While the sidebar lists tabs, each session row has a disclosure chevron, and its menu has **Collapse session** / **Expand session**. A collapsed session shows its most pressing activity word and tab count instead of its tabs; the session on screen keeps its active tab listed. The state is saved per host and session. Host headers, session rows and tab rows now share one 32 pt height.
 
 ### Fixed
 
