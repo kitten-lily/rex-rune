@@ -824,7 +824,10 @@ the platform's notification service on page open and offers **Send test
 notification**. See [notification quality](parity-2026-11/M3.4-notification-quality.md).
 On macOS it reports the bundle and permission state in macOS's own words; see
 [the M11 record](parity-2026-11/M11-macos-notifications.md). Optional sounds are
-described in [sounds](parity-2026-11/M3.4-sounds.md).
+described in [sounds](parity-2026-11/M3.4-sounds.md). On Linux and BSD every
+notification also asks the desktop for silence (`suppress-sound`), so a
+notification server that plays its own sound for each notification stays quiet
+and the only sound is Rex's own, when **Play sounds** is on.
 
 **Working in tabs** adds a muted "Working" word while a program works (see
 `notifications.show_working_in_tabs`). Below it, **Replace with activity dots**
