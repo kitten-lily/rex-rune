@@ -26,7 +26,6 @@ use rune::{Cursor, Cx, Edge, El, PointerButton, ScrollSpec, Transition, Tx, col,
 /// One height for every row of the session list: host headers, sessions and their tabs.
 const ROW: f32 = 32.;
 const HOST_ROW: f32 = ROW;
-const SESSION_ROW: f32 = ROW;
 const NOTE_ROW: f32 = ROW;
 pub(super) const GROUP_GAP: f32 = 12.;
 const TAB_INDENT: f32 = 14.;
