@@ -16,6 +16,11 @@ This does the same downloads first, each with bounded retries and backoff:
   4. Hand both to later steps through `$GITHUB_ENV`: `GHOSTTY_SOURCE_DIR` (which the build
      script copies instead of downloading) and `ZIG_GLOBAL_CACHE_DIR`.
 
+If a package fetch from `codeberg.org/ziglang/arocc` fails, the cached packages'
+`build.zig.zon` files are scanned for that dependency and its pinned hash, the matching
+commit is downloaded from the `Vexu/arocc` GitHub mirror, and `zig fetch` populates the
+global cache only when the fetched package has that exact hash. `zig build` is retried.
+
 `--fetch vt` (the default) fetches what the build script's `zig build` needs on this host:
 it lists the build's steps with the `-D` options the build script passes, which makes Zig
 fetch the lazy packages that configuration asks for (about 7 MB). `--fetch all` runs
@@ -29,6 +34,7 @@ Standard library only; runs on Linux, macOS and Windows (from Git Bash or PowerS
 `--fresh-cache` refuses a Zig cache that already has anything in it, for release builds.
 """
 import argparse
+import gzip
 import hashlib
 import http.client
 import json
@@ -41,11 +47,16 @@ import sys
 import tarfile
 import time
 import urllib.request
+import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCK_FIELDS = ('commit', 'version', 'url', 'sha256', 'root')
 DOWNLOAD_TIMEOUT = 300
 ZIG_TIMEOUT = 900
+AROCC_MIRROR_URL = 'https://github.com/Vexu/arocc/archive/{commit}.tar.gz'
+AROCC_URL_RE = re.compile(
+    r'\.url\s*=\s*"git\+https://codeberg\.org/ziglang/arocc#([0-9a-f]{40})"'
+)
 
 
 class Transient(Exception):
@@ -250,6 +261,192 @@ def extract(tarball, root, destination):
         raise Fatal(f'{tarball} has no {root}/build.zig')
 
 
+def strip_zon_comments(zon_text):
+    """Remove `//` line comments outside double-quoted ZON strings."""
+    result = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(zon_text):
+        char = zon_text[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == '/' and index + 1 < len(zon_text) and zon_text[index + 1] == '/':
+            while index < len(zon_text) and zon_text[index] not in '\r\n':
+                index += 1
+            continue
+        result.append(char)
+        index += 1
+    return ''.join(result)
+
+
+def arocc_dependencies(zon_text):
+    """The (commit, hash) pairs for codeberg ziglang/arocc in a build.zig.zon."""
+    found = []
+    for block in re.finditer(r'\.\{([^{}]*)\}', strip_zon_comments(zon_text), re.S):
+        body = block.group(1)
+        url = AROCC_URL_RE.search(body)
+        if not url:
+            continue
+        digest = re.search(r'\.hash\s*=\s*"([^"]+)"', body)
+        if digest:
+            found.append((url.group(1), digest.group(1)))
+    return found
+
+
+def package_cached(pkg_dir, package_hash):
+    """Whether the Zig global package cache already holds `package_hash`."""
+    return (pkg_dir / f'{package_hash}.tar.gz').is_file() or (pkg_dir / package_hash).exists()
+
+
+def scan_arocc_dependencies(pkg_dir):
+    """Every codeberg ziglang/arocc (commit, hash) pair in cached packages' manifests."""
+    if not pkg_dir.is_dir():
+        return []
+    found = []
+    for entry in sorted(pkg_dir.iterdir()):
+        if entry.is_file() and entry.name.endswith('.tar.gz'):
+            try:
+                with tarfile.open(entry, 'r:*') as archive:
+                    for member in archive:
+                        if not (member.isfile()
+                                and PurePosixPath(member.name).name == 'build.zig.zon'):
+                            continue
+                        source = archive.extractfile(member)
+                        if source is None:
+                            continue
+                        with source:
+                            text = source.read().decode('utf-8', errors='replace')
+                        found.extend(arocc_dependencies(text))
+            except (tarfile.TarError, OSError, EOFError, zlib.error, gzip.BadGzipFile):
+                continue
+        elif entry.is_dir():
+            zon = entry / 'build.zig.zon'
+            if zon.is_file():
+                found.extend(arocc_dependencies(
+                    zon.read_text(encoding='utf-8', errors='replace')))
+    unique = []
+    for pair in found:
+        if pair not in unique:
+            unique.append(pair)
+    return unique
+
+
+def remove_cached_package(pkg_dir, package_hash):
+    """Remove a cached package created by a failed hash check."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]*', package_hash):
+        return
+    for name in (f'{package_hash}.tar.gz', package_hash):
+        target = pkg_dir / name
+        if target.is_symlink():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+
+
+def zig_fetch_directory(zig, path, zig_cache, run=subprocess.run):
+    """Fetch a package directory into the global cache and return its Zig package hash."""
+    env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(zig_cache))
+    command = [zig, 'fetch', str(path)]
+    try:
+        result = run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                     encoding='utf-8', errors='replace', timeout=ZIG_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        raise Transient(f'timed out after {ZIG_TIMEOUT}s') from error
+    if result.returncode != 0:
+        stderr = result.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode('utf-8', errors='replace')
+        detail = (stderr or '').strip()
+        raise Transient(f'{" ".join(command)} exited {result.returncode}'
+                        + (f': {detail}' if detail else ''))
+    stdout = result.stdout
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode('utf-8', errors='replace')
+    lines = [line.strip() for line in (stdout or '').splitlines() if line.strip()]
+    if not lines:
+        raise Transient(f'{" ".join(command)} printed no package hash')
+    return lines[-1]
+
+
+def seed_arocc_mirrors(zig, zig_cache, attempts, delay, fetch=download, run=subprocess.run,
+                       sleep=time.sleep, log=print, fallback=False):
+    """Populate missing codeberg ziglang/arocc packages from the GitHub mirror.
+
+    Returns the number of packages seeded. A mirror package whose Zig package hash is not
+    the hash pinned in the cached build.zig.zon is removed and raises Fatal. Transient
+    mirror failures are logged and left to the outer Zig retry loop.
+    """
+    pkg_dir = zig_cache / 'p'
+    seeded = 0
+    for commit, expected in scan_arocc_dependencies(pkg_dir):
+        if package_cached(pkg_dir, expected):
+            continue
+        url = AROCC_MIRROR_URL.format(commit=commit)
+        log(f'arocc mirror: fetching {url} for {expected}', flush=True)
+        tarball = zig_cache / f'arocc-mirror-{commit}.tar.gz'
+        partial = tarball.with_name(tarball.name + '.part')
+        extracted = zig_cache / f'arocc-mirror-{commit}'
+
+        try:
+            def download_attempt():
+                if partial.exists():
+                    partial.unlink()
+                try:
+                    fetch(url, partial)
+                except Transient:
+                    partial.unlink(missing_ok=True)
+                    raise
+
+            try:
+                retry(download_attempt, 1 if fallback else attempts, delay,
+                      f'downloading {url}', sleep=sleep, log=log)
+            except Fatal as error:
+                log(f'arocc mirror: {error}; leaving Zig retries to continue', flush=True)
+                continue
+            os.replace(partial, tarball)
+            try:
+                extract(tarball, f'arocc-{commit}', extracted)
+            except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as error:
+                log(f'arocc mirror: could not extract {url}: {error}; '
+                    'leaving Zig retries to continue', flush=True)
+                continue
+            try:
+                actual = retry(
+                    lambda: zig_fetch_directory(zig, extracted, zig_cache, run=run),
+                    attempts, delay, f'zig fetch {url}', sleep=sleep, log=log)
+            except Fatal as error:
+                log(f'arocc mirror: {error}; leaving Zig retries to continue', flush=True)
+                continue
+            if actual != expected:
+                remove_cached_package(pkg_dir, actual)
+                raise Fatal(f'arocc mirror {url} has Zig package hash {actual}, '
+                            f'{commit} pins {expected}')
+            if not package_cached(pkg_dir, expected):
+                raise Fatal(f'zig fetch {url} reported {expected} but did not cache it')
+            seeded += 1
+        finally:
+            partial.unlink(missing_ok=True)
+            shutil.rmtree(extracted, ignore_errors=True)
+            tarball.unlink(missing_ok=True)
+    return seeded
+
+
 def zig_command(zig, mode, options):
     if mode == 'all':
         return [zig, 'build', '--fetch=all']
@@ -257,10 +454,11 @@ def zig_command(zig, mode, options):
 
 
 def fetch_packages(command, source, zig_cache, attempts, delay, run=subprocess.run,
-                   sleep=time.sleep):
+                   sleep=time.sleep, on_failure=None):
     env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(zig_cache))
+    use_fallback = on_failure is not None
 
-    def attempt():
+    def run_once():
         try:
             result = run(command, cwd=source, env=env, stdout=subprocess.DEVNULL,
                          timeout=ZIG_TIMEOUT)
@@ -268,6 +466,17 @@ def fetch_packages(command, source, zig_cache, attempts, delay, run=subprocess.r
             raise Transient(f'timed out after {ZIG_TIMEOUT}s') from error
         if result.returncode != 0:
             raise Transient(f'{" ".join(command)} exited {result.returncode}')
+
+    def attempt():
+        nonlocal use_fallback
+        try:
+            run_once()
+        except Transient:
+            if use_fallback and on_failure():
+                use_fallback = False
+                run_once()
+                return
+            raise
 
     retry(attempt, attempts, delay, 'fetching Zig packages', sleep=sleep)
 
@@ -334,7 +543,16 @@ def main(argv=None):
         command = zig_command(zig, args.fetch, options)
         print(f'zig {version}: {" ".join(command)} with ZIG_GLOBAL_CACHE_DIR={zig_cache}',
               flush=True)
-        fetch_packages(command, source, zig_cache, args.attempts, args.retry_delay)
+
+        def prefetch_fallback():
+            count = seed_arocc_mirrors(zig, zig_cache, args.attempts, args.retry_delay,
+                                       fallback=True)
+            if count:
+                print(f'arocc mirror: seeded {count} package(s); retrying Zig', flush=True)
+            return count > 0
+
+        fetch_packages(command, source, zig_cache, args.attempts, args.retry_delay,
+                       on_failure=prefetch_fallback)
         packages = sorted(p.name for p in (zig_cache / 'p').glob('*.tar.gz'))
         print(f'{len(packages)} Zig packages in {zig_cache / "p"}', flush=True)
 
