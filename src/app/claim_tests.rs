@@ -136,9 +136,12 @@ fn split_in(ws: &mut Workspace, block: &str) {
         .iter_mut()
         .find(|w| w.window_id.as_deref() == Some("split"))
         .unwrap();
-    tab.layers[0]
-        .blocks
-        .push(serde_json::from_value(serde_json::json!({"block_id": block})).unwrap());
+    tab.layers[0].blocks.push(
+        serde_json::from_value(
+            serde_json::json!({"block_id": block, "creator_name": "com.superlogical.terminal"}),
+        )
+        .unwrap(),
+    );
     drop(shared);
     ws.sync(0, &mut rune::Tx::default());
 }

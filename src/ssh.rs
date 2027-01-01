@@ -22,6 +22,8 @@ pub(crate) mod forward;
 pub mod hostkey;
 pub mod install;
 pub mod setup;
+#[cfg(all(test, unix))]
+pub(crate) mod tunnel_fixture;
 
 /// Propagate the chosen SSH agent to a child command via `SSH_AUTH_SOCK` only.
 /// Never passes `-o IdentityAgent=...`, so `IdentityAgent` in `~/.ssh/config` still takes
@@ -504,6 +506,11 @@ fn check_script(socket: &str) -> String {
     format!(
         "if [ -S \"{socket}\" ]; then printf \"sock %s\\n\" \"{socket}\"; else printf \"missing %s\\n\" \"{socket}\"; fi"
     )
+}
+
+/// Whether `endpoint` is reached over SSH, whatever else is wrong with it.
+pub fn is_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("ssh://")
 }
 
 /// A running `ssh -L` forward. Dropping it ends the forward.
@@ -1376,8 +1383,9 @@ exec cat
             ),
         );
         let target = Target::parse("ssh://me@gateway").unwrap().unwrap();
-        let tunnels = dir.path().join("tunnels");
-        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(&tunnels))
+        let tunnels = tunnel_fixture::TunnelDir::new();
+        let tunnels = tunnels.path();
+        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(tunnels))
             .await
             .unwrap();
         assert!(tunnel.endpoint().starts_with("unix://"));
@@ -1411,7 +1419,7 @@ exit 255
                 refused_log.display()
             ),
         );
-        let error = Tunnel::open_with(&target, refused.as_os_str(), None, Some(&tunnels))
+        let error = Tunnel::open_with(&target, refused.as_os_str(), None, Some(tunnels))
             .await
             .err()
             .expect("the forward is refused");
@@ -1461,8 +1469,8 @@ exec sh -c 'cat() {{ held=$(command cat); printf "%s" "$held"; }}; eval "$1"' lo
             ),
         );
         let target = Target::parse("ssh://me@box").unwrap().unwrap();
-        let tunnels = dir.path().join("tunnels");
-        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(&tunnels))
+        let tunnels = tunnel_fixture::TunnelDir::new();
+        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(tunnels.path()))
             .await
             .unwrap();
         assert!(tunnel.echoed.load(Ordering::Acquire));
@@ -1501,6 +1509,57 @@ exec sh -c 'cat() {{ held=$(command cat); printf "%s" "$held"; }}; eval "$1"' lo
                 "sh -c 'exec cat'",
             ]
         );
+    }
+
+    /// #413: under a `TMPDIR` of about 60 bytes a forward's socket in a `tunnels` folder of
+    /// the test's own folder had a path too long for a Unix socket, and the tunnel tests
+    /// timed out. `TMPDIR` is the run's and is not changed here, so a folder of that length
+    /// stands in for it.
+    #[tokio::test]
+    async fn a_forward_opens_under_a_sixty_byte_temporary_directory() {
+        // `None` when `TMPDIR` is that long already: then the run itself is the check.
+        let sixty = tunnel_fixture::folder_of_length(60);
+        let base = sixty
+            .as_ref()
+            .map_or_else(tunnel_fixture::temp_base, |folder| {
+                folder.path().to_path_buf()
+            });
+        let dir = tempfile::tempdir_in(&base).unwrap();
+        let server = dir.path().join("server.sock");
+        let _listener = tokio::net::UnixListener::bind(&server).unwrap();
+        let ssh = dir.path().join("ssh");
+        fake_tool::write(
+            &ssh,
+            &format!(
+                r#"#!/bin/sh
+for last in "$@"; do :; done
+case "$last" in
+  "rex server status --json --autostart=false") printf '{{"endpoint":"unix:///run/rex/server.sock"}}\n'; exit 0 ;;
+esac
+forward=""; prev=""
+for arg in "$@"; do
+  [ "$prev" = "-L" ] && forward="$arg"
+  prev="$arg"
+done
+ln -sf '{server}' "${{forward%%:*}}"
+exec cat
+"#,
+                server = server.display(),
+            ),
+        );
+        let target = Target::parse("ssh://me@box").unwrap().unwrap();
+        let tunnels = tunnel_fixture::TunnelDir::new_in(&base).unwrap();
+        let tunnel = Tunnel::open_with(&target, ssh.as_os_str(), None, Some(tunnels.path()))
+            .await
+            .unwrap();
+        assert!(tunnel.local.starts_with(tunnels.path()));
+        if sixty.is_some() {
+            // The socket is as long as it would be in a run whose `TMPDIR` is 60 bytes.
+            let pid = std::process::id().to_string().len();
+            assert_eq!(tunnel.local.as_os_str().len(), 60 + 6 + 5 + pid + 22);
+        }
+        assert!(tunnel.local.as_os_str().len() <= tunnel_fixture::socket_path_limit());
+        assert!(tokio::net::UnixStream::connect(&tunnel.local).await.is_ok());
     }
 
     #[test]

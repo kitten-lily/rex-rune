@@ -299,6 +299,7 @@ impl Workspace {
     /// on its way is going to, never from the server's active tab, which another client may
     /// have moved (#237).
     pub fn step_tab(&mut self, direction: isize, tx: &mut Tx) {
+        self.revoke_in_flight_clipboard_replies();
         self.observe_navigation();
         self.bindings.sequence.clear();
         let host = self.hosts[self.active].id;
@@ -704,9 +705,12 @@ impl Workspace {
         match action {
             TabAction::Rename => {
                 // The display title may be generated or program-owned. Saving an untouched
-                // form must not turn it into a permanent user label.
+                // form must not turn it into a permanent user label, so the field starts
+                // from the name a person chose, and empty for a tab nobody named: its
+                // default label ("Window 9dcd0a4c", or an older client's "Shell") is not one.
                 let name = self
                     .tab_window(&target)
+                    .filter(|w| !default_title(w))
                     .and_then(|w| w.label.clone())
                     .unwrap_or_default();
                 self.open_panel(

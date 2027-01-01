@@ -17,14 +17,16 @@ options are [not built yet](parity-rules.md#soften).
   is steady unless **Blink speed** is set
   ([Configuration](configuration.md#terminal-display-selection-and-fonts)); a
   program that asks for a steady cursor (DECSCUSR 2, 4 or 6) keeps it unless
-  Force style is on, and a program cannot turn blinking on. No other terminal
-  content animates.
+  Force style is on, and a program cannot turn blinking on. **Smooth movement**,
+  off by default, makes that cursor glide between cells. No other terminal content
+  animates.
 - **Underline styles** (single, double, curly, dotted and dashed) and colours that
   programs set with SGR 4:x and 58, and overlines (SGR 53).
-- **Box-drawing and block elements** (U+2500–U+259F) are drawn as shapes on whole
-  device pixels, as Ghostty draws them, rather than from the font, so borders,
-  tables and block graphics meet their neighbours without seams or overlaps at any
-  font or display scale.
+- **Box-drawing and block elements** (U+2500–U+259F), Powerline separators
+  (U+E0B0–U+E0BF) and Git branch drawing symbols (U+F5D0–U+F60D) are drawn as
+  shapes on whole device pixels, as Ghostty draws them, rather than from the font,
+  so borders, tables, block graphics, prompts and commit graphs meet their
+  neighbours without seams or overlaps at any font or display scale.
 - **Inline Kitty graphics** (RGB, RGBA and PNG), including image-bearing snapshots
   on reattach. Ghostty resolves placement, crop and paint order; the client caches
   decoded pixels and textures. Image storage is capped at 64 MiB per terminal.
@@ -98,6 +100,12 @@ it on a middle click, never during a drag or over a mouse-reporting program. Bot
 copy options default off. X11 clipboard acceptance is verified; Wayland PRIMARY
 depends on compositor support and is not yet validated.
 
+With **Primary selection** on, **Shift+middle-click paste** (also off by default)
+lets Shift+middle-click paste PRIMARY into a program that tracks the mouse. It
+pastes once, on release, and not after a drag. The program gets no mouse event
+from that click and the clipboard is left alone. A middle click without Shift
+still goes to the program.
+
 ## Clipboard (OSC 52)
 
 A program in a terminal copies to your desktop clipboard by writing an OSC 52
@@ -114,8 +122,45 @@ and on a private Wayland compositor, and through a private `ssh://` login).
 - The selections `c`, `p` and `s` (and an empty one) all go to the clipboard; the
   primary selection is never set. The server drops a target of several letters
   such as `cp`.
-- Read requests (`?`) are never answered, so a remote program can't read your
-  clipboard.
+- **Clipboard read access (`?`)** is controlled by Settings → Terminal →
+  Permissions → **Clipboard read access** (`terminal.clipboard_read`): **Ask**
+  (the default, omitted from `workspace.json`), **Allow** or **Deny**. Unknown
+  values fall back to **Ask**, never **Allow**.
+  - Only live post-snapshot 7-bit OSC 52 queries (`ESC ] 52 ; <sel> ; ? (BEL | ESC \\)`)
+    are scanned. Snapshot restores never trigger a read, 8-bit C1 sequences
+    (`0x9d`/`0x9c`) and queries inside DCS/APC/PM/SOS strings are ignored, and
+    only selectors `""`, `c`, `s` and `p` are accepted (cut-buffers `0`–`7`, `q`
+    and multi-letter targets such as `cp` are dropped).
+  - A query is eligible only from the focused, live, owned pane of the selected
+    session on the active host while the Rex window has keyboard focus and no
+    dialog, copy mode, find bar, shortcut recorder or pointer drag is active.
+    Ineligible panes and global **Deny** drop the query silently with zero
+    clipboard reads and zero PTY writes.
+  - Under **Ask**, a modal dialog attributes the saved host and sanitized pane
+    context, warns that the clipboard may contain passwords or private text
+    without previewing its contents, focuses **Deny** as the safe default and
+    guards **Allow** for 300 ms. Pressing **Deny**, Escape or clicking the scrim
+    sends an empty OSC 52 reply (`ESC ] 52 ; <sel> ; <term>`) if the pane is
+    still eligible so programs such as Neovim unblock immediately without
+    receiving clipboard data, and starts a 10-second per-pane cooldown. Window
+    blur, pane close, tab/session/host switch, changing the setting to **Deny**
+    or a 30-second timeout auto-dismiss the modal with zero PTY writes and start
+    the same 10-second cooldown.
+  - Under **Allow**, each pane is rate-limited to a burst of 4 reads refilling
+    at 1 per 250 ms.
+  - The clipboard is never pre-read before approval, and eligibility, connection
+    epoch, stream epoch, restore generation and pane identity are re-verified
+    both after the asynchronous clipboard read and on the host worker before
+    writing. Replies are standard RFC 4648 base64 (printable ASCII, no newlines)
+    sent via `com.superlogical.terminal.write`, chunked to the server's message
+    limit while fencing pipelined terminal input so keystrokes never interleave,
+    without claiming pane ownership or retrying on transport error.
+  - Clipboard text over 1 MiB is refused with a notice rather than truncated.
+  - Selector `p` reads the desktop PRIMARY selection only when **Primary
+    selection** is enabled (and labels the prompt "primary selection"); otherwise
+    it is silently dropped and never falls back to the system clipboard.
+  - Remote control (`client.perform`) and server config actions cannot read the
+    clipboard or change `terminal.clipboard_read`.
 - The server drops, without any event or notice here, a payload that is not valid
   base64, is empty or is not UTF-8 text, and a very large one: 6,000,000 bytes
   arrived and 6,291,456 did not in the server used for the check; the exact

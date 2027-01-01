@@ -14,7 +14,7 @@ use super::{
     tab_icons,
     tabs::{TabAction, muted_mark, number_digits, tab_number, target_ring},
     theme::*,
-    widgets::{SESSION_TILE, chrome_button, chrome_button_in, glyph, program_tile},
+    widgets::{SESSION_TILE, chrome_button, chrome_button_in, glyph, offline_word, program_tile},
     workspace::Workspace,
 };
 use rex_rune::{
@@ -80,7 +80,7 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
                 .key(format!("retry-host:{index}"))
                 .role("button")
                 .label(format!("Retry connection to {}", config.label))
-                .help(model.status.clone())
+                .help(model.status_line())
                 .h(24.)
                 .px(6.)
                 .center()
@@ -115,8 +115,9 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
         None
     } else if !connected {
         Some(
-            text("Offline")
+            text(offline_word(model, "Offline"))
                 .key(format!("host-offline:{index}"))
+                .help(model.status_line())
                 .font(medium(10.5))
                 .color(rgb(palette().warning_on_chip)),
         )
@@ -178,7 +179,7 @@ pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>)
                 .on_press(move |s: &mut Workspace, tx: &mut Tx| {
                     s.clear_focus_history_walk();
                     s.settings.hosts[index].collapsed = !s.settings.hosts[index].collapsed;
-                    s.save();
+                    s.save_state();
                     tx.blur();
                 })
                 .child(glyph(
@@ -1138,7 +1139,14 @@ fn sessions(s: &Workspace, mut list: El) -> (El, usize) {
                 if host.model.connected {
                     group = group.child(new_session(s, index));
                 } else if !(index == s.active && s.first_run()) {
-                    group = group.child(note("Waiting for connection…", muted_on_rail()));
+                    group = group.child(note(
+                        if host.model.awaits_retry() {
+                            "Automatic retries paused"
+                        } else {
+                            "Waiting for connection…"
+                        },
+                        muted_on_rail(),
+                    ));
                 }
             }
         }
@@ -1416,13 +1424,13 @@ pub fn sidebar_edge(s: &Workspace) -> El {
         tx.instant();
         if d.phase == rune::Phase::Up {
             s.sidebar_drag_start = None;
-            s.save();
+            s.save_state();
         }
     })
     .on_double_press(|s: &mut Workspace| {
         s.sidebar.reset_width();
         s.layout_sidebar();
-        s.save();
+        s.save_state();
     })
 }
 

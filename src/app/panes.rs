@@ -12,18 +12,21 @@ use super::{
     panel::{Form, Intent, PanelKind},
     slots::{SlotCtx, SlotDrag, SlotState},
     tab_icons,
-    term::{self, CursorLook, GridLook, Metrics, MouseGesture},
+    term::{self, CursorLook, GridLook, Metrics, MouseGesture, PrimaryPress},
     theme::*,
-    widgets::{Pill, glyph, pill},
+    widgets::{Pill, glyph, offline_word, pill},
     workspace::{DividerDrag, Workspace},
 };
 use rex_rune::{
-    connection::Command,
+    connection::{
+        Command,
+        block_ui::{BlockUi, BlockUiExt, availability_detail, is_unavailable},
+    },
     layers, layout,
     settings::{PaneDensity, PaneHeader},
     terminal::selection::Phase as SelectionPhase,
 };
-use rexrs::api::session::Window;
+use rexrs::api::session::{LayerBlock, Window};
 use rune::{Cursor, El, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row, text};
 use std::borrow::Cow;
 
@@ -115,6 +118,32 @@ enum CardState {
     Focused,
     Target,
     Plain,
+}
+
+fn window_block<'a>(window: &'a Window, block: &str) -> Option<&'a LayerBlock> {
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(block))
+}
+
+/// A centered message in a pane that has no terminal grid to draw yet.
+fn pane_message(block: &str, kind: &str, title: &str, detail: Option<String>) -> El {
+    col()
+        .key(format!("{kind}:{block}"))
+        .grow(1.)
+        .center()
+        .gap(4.)
+        .child(text(title).font(ui(13.)).color(rgb(muted())))
+        .children(detail.map(|detail| {
+            text(detail.clone())
+                .font(ui(11.))
+                .color(rgb(muted()))
+                .max_w(360.)
+                .center()
+                .help(detail)
+        }))
 }
 
 /// Return the header, any Retry below it and the horizontal span of its visible controls.
@@ -235,9 +264,7 @@ fn header(
             s.clear_focus_history_walk();
             if s.focused_key().as_ref() != Some(&key) {
                 s.exit_copy_mode();
-                if let Some(t) = s.terminals.get(&key) {
-                    let _ = t.connection.commands.focus();
-                }
+                s.focus_terminal(&key);
             }
             tx.blur();
         })
@@ -351,15 +378,10 @@ fn pane_name_in(s: &Workspace, cx: SlotCtx<'_>, window: &Window, block: &str) ->
     if cx.id.is_none() {
         return s.pane_name(block);
     }
-    window
-        .layers
-        .iter()
-        .flat_map(|l| &l.blocks)
-        .find(|b| b.block_id.as_deref() == Some(block))
-        .map_or_else(
-            || "Terminal".into(),
-            |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
-        )
+    window_block(window, block).map_or_else(
+        || "Terminal".into(),
+        |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
+    )
 }
 
 /// The tab's words for this pane alone, at `size`; Done and Bell stay with the tab, which
@@ -411,20 +433,57 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
     if !status.shows_strip() {
         return None;
     }
+    let availability = cx
+        .window
+        .and_then(|window| window_block(window, block))
+        .and_then(|b| b.availability.as_ref());
+    let tone = rgb(palette().warning_on_chip);
+    // The server brings the block back by itself. There is no Retry: a new stream would be
+    // refused, and it would drop one that may still be good.
+    if status.control
+        && let Some(a) = availability
+    {
+        let (short, reason) = if is_unavailable(a) {
+            ("Unavailable", "Block unavailable · input paused")
+        } else {
+            ("Starting", "Starting block · input paused")
+        };
+        let help = match availability_detail(a) {
+            Some(detail) => format!("{reason} · {detail}"),
+            None => reason.to_owned(),
+        };
+        let words = if width < 360. { short } else { reason };
+        return Some(
+            row().key("strip").center_y().shrink().min_w(0.).child(
+                text(words)
+                    .font(medium(11.5))
+                    .color(tone)
+                    .help(help)
+                    .truncate()
+                    .shrink(),
+            ),
+        );
+    }
     let hidden = t.hidden_rows(m.cell);
-    let mut reason = "Reconnecting · input paused".to_owned();
+    let mut reason = if cx.model.awaits_retry() {
+        "Automatic retries paused · input paused"
+    } else {
+        "Reconnecting · input paused"
+    }
+    .to_owned();
     if hidden > 0 {
         reason.push_str(&format!(
             " · {hidden} row{} hidden",
             if hidden == 1 { "" } else { "s" }
         ));
     }
-    let help = if status.status.is_empty() {
+    let help = if cx.model.awaits_retry() {
+        format!("{reason} · {}", cx.model.status_line())
+    } else if status.status.is_empty() {
         reason.clone()
     } else {
         format!("{reason} · {}", status.status)
     };
-    let tone = rgb(palette().warning_on_chip);
     let retry = row()
         .key(format!("strip-action:{block}"))
         .role("button")
@@ -677,6 +736,11 @@ fn pane_card(
                     .cursor_force
                     .then(|| s.settings.terminal.cursor_style.shape()),
                 blink_off: keyboard && s.cursor_blink.hides(&key),
+                glide: s.cursor_glide.at(&key).filter(|_| {
+                    keyboard
+                        && !s.cursor_blink.reduced_motion.get()
+                        && s.settings.terminal.cursor_glide
+                }),
                 ime: (keyboard && !s.copy_mode_on(&key)).then(|| s.terminal_option_as_alt()),
                 colors,
             };
@@ -767,10 +831,10 @@ fn pane_card(
                         if d.phase == Phase::Down {
                             let same_pane = s.copy_mode_on(&k2);
                             s.exit_copy_mode();
+                            if !same_pane && !focused {
+                                s.focus_terminal(&k2);
+                            }
                             if let Some(t) = s.terminals.get_mut(&k2) {
-                                if !same_pane && !focused {
-                                    let _ = t.connection.commands.focus();
-                                }
                                 t.mouse = None;
                                 t.mouse_cell = Some(t.cell_at(d.x, d.y, cell));
                                 t.pressed_link = None;
@@ -782,17 +846,23 @@ fn pane_card(
                     }
                     let primary = super::platform::keys::primary(tx.mods());
                     let options = s.link_options(k2.0, primary);
+                    let shift_pastes = s.shift_middle_click_paste();
+                    if d.phase == Phase::Down && !focused {
+                        s.focus_terminal(&k2);
+                    }
                     let Some(t) = s.terminals.get_mut(&k2) else {
                         return;
                     };
                     let mods = tx.mods();
                     let at = t.cell_at(d.x, d.y, cell);
                     if d.phase == Phase::Down {
-                        t.primary_press =
-                            (button == "middle" && !t.tracking()).then_some((d.x, d.y));
-                        if !focused {
-                            let _ = t.connection.commands.focus();
-                        }
+                        let over_tracking = mods.shift && shift_pastes;
+                        t.primary_press = (button == "middle" && (!t.tracking() || over_tracking))
+                            .then_some(PrimaryPress {
+                                at: (d.x, d.y),
+                                over_tracking,
+                                dragged: false,
+                            });
                         // Ctrl+click opens a link, even over a program that tracks the mouse.
                         t.pressed_link = None;
                         if button == "left"
@@ -845,16 +915,18 @@ fn pane_card(
                         return;
                     }
                     if button != "left" {
-                        if let Some((x, y)) = t.primary_press
-                            && (d.x - x).hypot(d.y - y) > 3.
+                        if let Some(press) = &mut t.primary_press
+                            && (d.x - press.at.0).hypot(d.y - press.at.1) > 3.
                         {
-                            t.primary_press = None;
+                            press.dragged = true;
                         }
-                        if d.phase == Phase::Up {
-                            let paste = t.primary_press.take().is_some() && !t.tracking();
-                            if paste {
-                                s.paste_primary(&k2.1);
-                            }
+                        // Escape and a lost focus end the gesture with a cancelled Up.
+                        if d.phase == Phase::Up
+                            && let Some(press) = t.primary_press.take()
+                            && !press.dragged
+                            && !d.cancelled()
+                        {
+                            s.paste_primary(&k2.1, press.over_tracking);
                         }
                         return;
                     }
@@ -912,6 +984,7 @@ fn pane_card(
                         || tx.mods().shift
                         || !focused
                         || t.mouse.is_some()
+                        || t.primary_press.is_some()
                         || !t.tracking()
                         || !t.status().live
                     {
@@ -950,9 +1023,7 @@ fn pane_card(
                     {
                         if !focused {
                             s.exit_copy_mode();
-                            if let Some(t) = s.terminals.get_mut(&k5) {
-                                let _ = t.connection.commands.focus();
-                            }
+                            s.focus_terminal(&k5);
                         }
                         if let Some(t) = s.terminals.get_mut(&k5) {
                             let at = t.cell_at(p.x, p.y, cell);
@@ -1115,17 +1186,35 @@ fn pane_card(
                     .children(veil),
             )
         }
-        None => c.child(
-            col().grow(1.).center().child(
-                text(if cx.model.connected {
-                    "Opening terminal…"
+        None => {
+            let block_info = window_block(window, block);
+            let availability = block_info.and_then(|b| b.availability.as_ref());
+            let message = if !cx.model.connected {
+                pane_message(block, "pane-waiting", "Waiting for host…", None)
+            } else if block_info
+                .is_some_and(|b| b.block_ui() == BlockUi::Unsupported && !b.may_be_terminal_ui())
+            {
+                let detail = availability
+                    .and_then(availability_detail)
+                    .unwrap_or_else(|| "Rex Rune can't display this block's interface yet.".into());
+                pane_message(
+                    block,
+                    "pane-unsupported",
+                    "Unsupported interface",
+                    Some(detail),
+                )
+            } else if let Some(a) = availability {
+                let title = if is_unavailable(a) {
+                    "Block unavailable"
                 } else {
-                    "Waiting for host…"
-                })
-                .font(ui(13.))
-                .color(rgb(muted())),
-            ),
-        ),
+                    "Starting block…"
+                };
+                pane_message(block, "pane-availability", title, availability_detail(a))
+            } else {
+                pane_message(block, "pane-opening", "Opening terminal…", None)
+            };
+            c.child(message)
+        }
     };
     // Flat terminal backgrounds cover the card's own paint. Draw the cue over
     // them without adding an inset or changing the grid when focus moves.
@@ -1178,7 +1267,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             match s.slot_state(slot).unwrap_or(SlotState::Vacant) {
                 SlotState::Offline => (
                     "Host unavailable",
-                    cx.model.status.clone(),
+                    cx.model.status_line(),
                     (Intent::RetryHost(host), "Retry connection"),
                     None,
                 ),
@@ -1278,7 +1367,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
     let (title, detail, label, intent) = if !model.connected {
         (
             unavailable.as_str(),
-            model.status.clone(),
+            model.status_line(),
             "Retry connection",
             Intent::Retry,
         )
@@ -1801,7 +1890,13 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     let (tabs, tab_minimum) = super::tab_rail::slot_tabs(s, cx, id);
     let reconnecting = !cx.model.connected && width >= 202.;
     let extra = if reconnecting {
-        rune::text::measure("Reconnecting", &[], medium(11.5), None).0 + 3.
+        rune::text::measure(
+            offline_word(cx.model, "Reconnecting"),
+            &[],
+            medium(11.5),
+            None,
+        )
+        .0 + 3.
     } else if merged.is_some() {
         // Three pane actions and the divider precede the slot controls.
         pane_header::action_width(3)
@@ -2002,7 +2097,7 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     };
     let header = header
         .children(reconnecting.then(|| {
-            text("Reconnecting")
+            text(offline_word(cx.model, "Reconnecting"))
                 .font(medium(11.5))
                 .color(rgb(p.warning_on_chip))
         }))

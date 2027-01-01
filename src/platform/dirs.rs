@@ -7,8 +7,8 @@
 //! | runtime | `$XDG_RUNTIME_DIR/rex-rune`, else `<tmp>/rex-rune-<uid>` | `<tmp>/rex-rune-<uid>` | `<state>/runtime` |
 //! | home | `$HOME` | `$HOME` | `%USERPROFILE%` |
 //!
-//! Settings are `workspace.json` and `shortcuts.json`; state is `update.json` and
-//! `downloads.json`; runtime holds notification coordination and SSH sockets. `<tmp>` on macOS is the
+//! Settings are `workspace.json` and `shortcuts.json`; state is `state.json` (the window
+//! state, see `settings::state`), `update.json` and `downloads.json`; runtime holds notification coordination and SSH sockets. `<tmp>` on macOS is the
 //! user's own temporary folder, whatever `TMPDIR` says. A relative `XDG_CONFIG_HOME` is
 //! used as it is given and a relative `XDG_STATE_HOME` is ignored, as before these moved
 //! here.
@@ -69,7 +69,7 @@ pub fn xdg_data_dir() -> PathBuf {
         .unwrap_or_else(|| home().join(".local/share"))
 }
 
-/// Where update and download records live.
+/// Where the window state and the update and download records live.
 pub fn state() -> PathBuf {
     state_base().join(APP)
 }
@@ -152,6 +152,29 @@ pub fn legacy_bases() -> Vec<PathBuf> {
     }
 }
 
+/// Ghostty files in which a desktop keeps its current theme, by the desktop's name. One that
+/// is not there is not offered, so another desktop only needs its own line here. Empty off
+/// Linux, where none of these desktops run, and without a home folder.
+///
+/// Omarchy writes under `~/.local/state` whatever `XDG_STATE_HOME` says, so that is where
+/// its file is looked for.
+pub fn desktop_themes() -> Vec<(&'static str, PathBuf)> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    desktop_themes_in(&home())
+}
+
+fn desktop_themes_in(home: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
+    if !home.is_absolute() {
+        return Vec::new();
+    }
+    vec![(
+        "Omarchy",
+        home.join(".local/state/omarchy/current/theme/ghostty.conf"),
+    )]
+}
+
 /// Ghostty's own themes where they are not under a data folder: on macOS, inside the app.
 /// Empty elsewhere, and when Ghostty is not installed there.
 pub fn ghostty_app_themes() -> Option<PathBuf> {
@@ -213,6 +236,31 @@ pub fn xdg_runtime() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktops_theme_file_is_looked_for_under_an_absolute_home_only() {
+        // Absolute on every platform, and never created.
+        let home = std::env::current_dir().unwrap().join("no-such-home");
+        assert!(home.is_absolute());
+        assert_eq!(
+            desktop_themes_in(&home),
+            [(
+                "Omarchy",
+                home.join(".local/state/omarchy/current/theme/ghostty.conf")
+            )]
+        );
+        // No home, or a relative one, would be read from the working directory.
+        assert!(desktop_themes_in(std::path::Path::new("")).is_empty());
+        assert!(desktop_themes_in(std::path::Path::new("relative/home")).is_empty());
+        // No desktop that keeps such a file runs anywhere but Linux.
+        if !cfg!(target_os = "linux") {
+            assert!(desktop_themes().is_empty());
+        }
+        for (name, path) in desktop_themes() {
+            assert!(path.is_absolute(), "{name}");
+            assert!(crate::terminal_theme::valid_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_windows_home_is_the_profile_or_the_home_drive_and_path() {

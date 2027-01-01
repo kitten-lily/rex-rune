@@ -70,7 +70,8 @@ client, launcher and icons, never the `rex` server.
   one confirmed start. Failed input pauses and is never replayed.
 - **Terminal emulation.** Ghostty decoding, snapshot restore, physical-layout
   keys, dead keys and IME, bracketed paste, mouse reporting, scrollback,
-  cursor/underline/overline styles, an optional cursor blink (off by default),
+  cursor/underline/overline styles, an optional cursor blink and smooth cursor
+  movement (both off by default),
   device-pixel box drawing, static Kitty graphics and synchronized output.
 - **Search, prompts and links.** `Ctrl Shift F` searches screen and scrollback;
   `Ctrl Shift Up/Down` moves between shell prompt marks without sending input.
@@ -107,7 +108,8 @@ client, launcher and icons, never the `rex` server.
   can print a path that refers to a different file on this computer.
 - **Selection and clipboard.** Word and line selection, drag autoscroll, Shift
   selection over mouse-reporting programs, copy on selection, opt-in PRIMARY
-  ownership and focused-pane OSC 52 copies that never answer reads.
+  ownership, focused-pane OSC 52 copies and opt-in OSC 52 clipboard reads
+  (**Ask** by default under Settings → Terminal → Permissions).
 - **Paths and uploads.** **Insert path…** and **Go to directory…** browse the
   terminal's machine and paste a quoted path, or `cd <path>`, without Enter;
   drop or paste files to upload them (API 11+).
@@ -133,7 +135,8 @@ client, launcher and icons, never the `rex` server.
   and `.itermcolors` themes, and optional **Match system appearance** with
   separate light and dark choices. A new install matches the system appearance
   from its first launch; on Linux a desktop that states no light or dark
-  preference gets the light theme. Optional terminal themes are declared to the server.
+  preference gets the light theme. Optional terminal themes are declared to the server,
+  and can be a light and a dark theme that follow the system apart from the interface.
   Installed fonts have a picker and ordered fallbacks, alongside
   bundled IBM Plex Mono and Symbols Nerd Font, font size and live metrics.
   **Font weight** lists the weights the terminal font has, **Italic** is a
@@ -307,7 +310,9 @@ split actions. Closing a slot leaves its terminals running.
 
 Preferences live in `$XDG_CONFIG_HOME/rex-rune/workspace.json` (on macOS,
 `~/Library/Application Support/rex-rune/workspace.json`); shortcut overrides live
-in `shortcuts.json` beside it. Use `--config <path>` for a separate workspace.
+in `shortcuts.json` beside it. The last host and session, folded hosts, sidebar
+and window size are kept apart, in `$XDG_STATE_HOME/rex-rune/state.json`, so
+`workspace.json` can be versioned. Use `--config <path>` for a separate workspace.
 Put custom palettes in `themes/` beside the settings file, such as
 `~/.config/rex-rune/themes/` on Linux. The Chrome picker also finds installed
 Ghostty themes without copying them. See [theme formats and an example](docs/configuration.md#themes).
@@ -375,10 +380,10 @@ details are in [Building and
 development](docs/building.md#vendored-dependencies).
 
 Thanks to [Superlogical Rex](https://www.superlogical.com/rex) for the server
-and protocol this client follows (API revision 41, with revisions 0-40 also
+and protocol this client follows (API revision 64, with revisions 0-63 also
 supported), and to [m4nik1/rex-linux-client](https://github.com/m4nik1/rex-linux-client)
 and [noahdunnagan/rmx](https://github.com/noahdunnagan/rmx) for protocol work
 that served as references.
 
-See [the API compatibility record](docs/server-api41.md) for the tested Rex
+See [the API compatibility record](docs/server-api64.md) for the tested Rex
 builds and their wire behavior.

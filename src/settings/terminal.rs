@@ -244,6 +244,31 @@ impl AppLinks {
     }
 }
 
+/// How this client answers OSC 52 clipboard read queries (`ESC ] 52 ; <sel> ; ?`) from
+/// terminal programs. Defaults to Ask. An unknown value falls back to Ask, never Allow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardReadAccess {
+    Allow,
+    Deny,
+    #[default]
+    #[serde(other)]
+    Ask,
+}
+
+impl ClipboardReadAccess {
+    /// In the order the control lists them.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Allow, Self::Deny];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
 /// Where a new tab's terminal starts when opened without an explicit `cwd` argument. A
 /// value this version doesn't know reads as Inherit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,6 +335,9 @@ pub struct TerminalConfig {
     /// One whole blink, on and off, in milliseconds, under [`CursorBlink::Custom`].
     #[serde(skip_serializing_if = "is_normal_blink")]
     pub cursor_blink_ms: u32,
+    /// The cursor glides to its new cell instead of appearing there (Smooth movement).
+    #[serde(skip_serializing_if = "is_default")]
+    pub cursor_glide: bool,
     /// Show the keys pressed so far of a multi-key shortcut in the toolbar.
     pub key_sequence_hints: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -327,6 +355,10 @@ pub struct TerminalConfig {
     /// Text selected with the pointer also becomes the desktop's primary selection, and a
     /// middle-click pastes that selection unless the program is tracking the mouse.
     pub primary_selection: bool,
+    /// Shift+middle-click pastes the primary selection even while the program tracks the
+    /// mouse. Used only while [`Self::primary_selection`] is on.
+    #[serde(skip_serializing_if = "is_default")]
+    pub shift_middle_click_paste: bool,
     pub selection_foreground: SelectionColor,
     pub selection_background: SelectionColor,
     pub selection_rounded: bool,
@@ -351,6 +383,9 @@ pub struct TerminalConfig {
         deserialize_with = "deserialize_optional_string"
     )]
     pub new_tab_cwd_path: String,
+    /// Whether terminal programs may read the clipboard via OSC 52 queries.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub clipboard_read: ClipboardReadAccess,
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -423,6 +458,7 @@ impl Default for TerminalConfig {
             cursor_force: false,
             cursor_blink: CursorBlink::default(),
             cursor_blink_ms: CursorBlink::NORMAL_MS,
+            cursor_glide: false,
             key_sequence_hints: true,
             option_key: OptionKey::default(),
             local_echo: LocalEcho::default(),
@@ -430,6 +466,7 @@ impl Default for TerminalConfig {
             show_recent_paths: true,
             copy_on_selection: false,
             primary_selection: false,
+            shift_middle_click_paste: false,
             selection_foreground: SelectionColor::default(),
             selection_background: SelectionColor::default(),
             selection_rounded: false,
@@ -437,6 +474,7 @@ impl Default for TerminalConfig {
             scroll_multiplier: DEFAULT_SCROLL_MULTIPLIER,
             new_tab_cwd: NewTabCwd::default(),
             new_tab_cwd_path: String::new(),
+            clipboard_read: ClipboardReadAccess::default(),
         }
     }
 }
@@ -527,6 +565,7 @@ mod tests {
                     cursor_force: true,
                     cursor_blink: CursorBlink::Custom,
                     cursor_blink_ms: 1500,
+                    cursor_glide: true,
                     key_sequence_hints: false,
                     option_key: OptionKey::Alt,
                     local_echo: LocalEcho::Adaptive,
@@ -534,6 +573,7 @@ mod tests {
                     show_recent_paths: false,
                     copy_on_selection: true,
                     primary_selection: true,
+                    shift_middle_click_paste: true,
                     selection_foreground: color,
                     selection_background: color,
                     selection_rounded: false,
@@ -541,6 +581,7 @@ mod tests {
                     scroll_multiplier: 1.75,
                     new_tab_cwd: NewTabCwd::Custom,
                     new_tab_cwd_path: "/srv/app".into(),
+                    clipboard_read: ClipboardReadAccess::Allow,
                     font: Default::default(),
                 };
                 Settings {
@@ -663,6 +704,23 @@ mod tests {
     }
 
     #[test]
+    fn shift_middle_click_paste_is_off_and_omitted_until_chosen() {
+        let old: Settings =
+            serde_json::from_str(r#"{"terminal": {"primary_selection": true}}"#).unwrap();
+        assert!(!old.terminal.shift_middle_click_paste);
+        let mut saved = serde_json::to_value(&old).unwrap();
+        assert!(saved["terminal"].get("shift_middle_click_paste").is_none());
+
+        saved["terminal"]["shift_middle_click_paste"] = true.into();
+        let on: Settings = serde_json::from_value(saved).unwrap();
+        assert!(on.terminal.shift_middle_click_paste);
+        assert_eq!(
+            serde_json::to_value(&on).unwrap()["terminal"]["shift_middle_click_paste"],
+            true
+        );
+    }
+
+    #[test]
     fn app_links_ask_for_old_or_unrecognized_settings() {
         for json in [r#"{}"#, r#"{"links_open_apps":"unknown"}"#] {
             let config: TerminalConfig = serde_json::from_str(json).unwrap();
@@ -750,6 +808,20 @@ mod tests {
             let saved = serde_json::to_value(&terminal).unwrap();
             assert_eq!(saved["cursor_blink_ms"], ms);
         }
+    }
+
+    #[test]
+    fn cursor_glide_defaults_off_and_is_saved_only_when_on() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"terminal": {"cursor_style": "bar"}}"#).unwrap();
+        assert!(!settings.terminal.cursor_glide);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert!(saved["terminal"].get("cursor_glide").is_none());
+        settings.terminal.cursor_glide = true;
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["terminal"]["cursor_glide"], true);
+        let read: Settings = serde_json::from_value(saved).unwrap();
+        assert!(read.terminal.cursor_glide);
     }
 
     #[test]
@@ -916,5 +988,56 @@ mod tests {
         assert_eq!(blank.terminal.new_tab_cwd, NewTabCwd::Custom);
         assert!(blank.terminal.new_tab_cwd_path.is_empty());
         assert_eq!(blank.terminal.custom_new_tab_cwd(), None);
+    }
+
+    #[test]
+    fn clipboard_read_defaults_to_ask_omits_default_and_maps_unknown_to_ask() {
+        let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
+        assert_eq!(old.terminal.clipboard_read, ClipboardReadAccess::Ask);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(
+            saved["terminal"].get("clipboard_read").is_none(),
+            "default Ask is omitted from serialized JSON"
+        );
+
+        for raw in [
+            r#"{"terminal": {"clipboard_read": "always"}}"#,
+            r#"{"terminal": {"clipboard_read": "auto"}}"#,
+            r#"{"terminal": {"clipboard_read": "future_mode"}}"#,
+        ] {
+            let unknown: Settings = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                unknown.terminal.clipboard_read,
+                ClipboardReadAccess::Ask,
+                "unknown values must fall back to Ask, never Allow: {raw}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (choice, wire) in [
+            (ClipboardReadAccess::Allow, "allow"),
+            (ClipboardReadAccess::Deny, "deny"),
+        ] {
+            let mut settings = Settings::default();
+            settings.terminal.clipboard_read = choice;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["terminal"]["clipboard_read"], wire);
+            settings.save(&path).unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().terminal.clipboard_read,
+                choice
+            );
+        }
+
+        // Explicit "ask" in JSON round-trips to Ask and omits on save.
+        let explicit_ask: Settings =
+            serde_json::from_str(r#"{"terminal": {"clipboard_read": "ask"}}"#).unwrap();
+        assert_eq!(
+            explicit_ask.terminal.clipboard_read,
+            ClipboardReadAccess::Ask
+        );
+        let saved = serde_json::to_value(&explicit_ask).unwrap();
+        assert!(saved["terminal"].get("clipboard_read").is_none());
     }
 }

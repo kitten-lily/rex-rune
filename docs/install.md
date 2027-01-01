@@ -5,7 +5,7 @@ only the `rex-rune` client binary, its `.desktop` launcher and icons. It never
 installs, replaces or shadows the `rex` server.
 
 Stable binary releases are Linux-only, for **x86_64** (amd64) and **aarch64**
-(arm64). The current release is **0.23.1**. macOS and Windows are source builds:
+(arm64). The current release is **0.25.1**. macOS and Windows are source builds:
 see [Building and development](building.md#macos) and
 [Building and development](building.md#windows).
 
@@ -287,7 +287,7 @@ are dynamically linked. Install your distribution's
 graphics drivers, fontconfig (including `fc-match`), xkbcommon, Wayland/X11,
 EGL/OpenGL/Vulkan libraries, CA certificates and `xdg-utils`. The `.deb` and `.rpm`
 declare the runtime library dependencies. Rust and Zig are **not** needed to run a
-binary. A running Rex server that supports an API revision from 0 through 41 is required.
+binary. A running Rex server that supports an API revision from 0 through 64 is required.
 
 ## Verify a download
 

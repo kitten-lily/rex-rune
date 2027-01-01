@@ -124,7 +124,7 @@ try:
         for _ in range(current, index):
             desk.key("Down")
         desk.key("Return")
-        wait(lambda: json.loads(config.read_text())["interface"]["tab_icon_color"] == mode,
+        wait(lambda: json.loads(config.read_text()).get("interface", {}).get("tab_icon_color") == mode,
              f"{mode} did not save")
         desk.capture(window, f"settings-{mode}")
         desk.key("Escape", "Escape")
@@ -145,7 +145,7 @@ try:
     time.sleep(2.8)
     click(835, 405)
     desk.key("Up", "Return")  # Never -> Active tab
-    wait(lambda: json.loads(config.read_text())["interface"]["tab_icon_color"] == "active_tab", "active_tab did not save")
+    wait(lambda: json.loads(config.read_text()).get("interface", {}).get("tab_icon_color") == "active_tab", "active_tab did not save")
     desk.key("Escape", "Escape")
     app.terminate()
     app.wait(timeout=5)
@@ -181,7 +181,7 @@ try:
     click(accept.NEXT_TAB_ARROW - 60, accept.TAB_Y, 3)
     desk.capture(window, "tab-menu")
     desk.key("Down", "Return")
-    wait(lambda: any(t["window"] == ids[-1] for t in json.loads(config.read_text())["muted_tabs"]), "tab menu did not mute target")
+    wait(lambda: any(t["window"] == ids[-1] for t in json.loads(config.read_text()).get("muted_tabs", [])), "tab menu did not mute target")
     click(accept.NEXT_TAB_ARROW - 60, accept.TAB_Y, 3)
     desk.key("Down", "Down", "Return")
     wait(lambda: view()["windows"][-2]["window_id"] == ids[-1], "tab menu did not move target left")

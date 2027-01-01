@@ -1,6 +1,7 @@
 //! Terminal display and selection settings. Previews reuse the real grid renderer.
 use super::widgets::Pill;
 use super::{
+    appearance::TerminalSlot,
     panel::Intent,
     settings_kit::{
         ChipTone, button, card, disclosure, footnote, page, preview_well, row_frame, section,
@@ -14,10 +15,13 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::settings::terminal::{
-    CursorBlink, CursorStyle, LocalEcho, NewTabCwd, OptionKey, SelectionColor, TerminalConfig,
-    sanitize_new_tab_cwd,
+    ClipboardReadAccess, CursorBlink, CursorStyle, LocalEcho, NewTabCwd, OptionKey, SelectionColor,
+    TerminalConfig, sanitize_new_tab_cwd,
 };
 use rune::{El, KeyEvent, TextEdit, TextStyle, Tx, col, row, text};
+
+pub(super) const PRIMARY_SELECTION: &str = "Primary selection";
+pub(super) const SHIFT_MIDDLE_CLICK: &str = "Shift+middle-click paste";
 
 /// What the previews draw in: the colours panes draw in now, and the terminal's default
 /// text, cursor and a few of its palette's colours.
@@ -203,12 +207,22 @@ fn cursor(s: &Workspace, inks: &Inks) -> El {
                     ),
                 ]
                 .into_iter()
-                .chain(custom),
+                .chain(custom)
+                .chain([setting(
+                    "Smooth movement",
+                    "The cursor of the pane you type in glides to its new place.",
+                    toggle(
+                        "cursor-glide",
+                        "Smooth movement",
+                        config.cursor_glide,
+                        |c| &mut c.cursor_glide,
+                    ),
+                )]),
             ),
             footnote(
                 "A program that asks for a steady cursor keeps it unless Force style is on. A \
-                 pane without the keyboard shows a hollow block, which never blinks. Nothing \
-                 blinks while the system asks for reduced motion.",
+                 pane without the keyboard shows a hollow block, which never blinks or glides. \
+                 Nothing blinks or glides while the system asks for reduced motion.",
             ),
         ],
     )
@@ -290,6 +304,43 @@ fn scrolling(s: &Workspace) -> El {
     )
 }
 
+/// The primary selection's switches, where the desktop has one: the paste over programs that
+/// track the mouse is offered while Primary selection is on.
+fn primary_selection(config: &TerminalConfig) -> Vec<El> {
+    use super::platform::selection::AVAILABLE;
+    if !AVAILABLE {
+        return Vec::new();
+    }
+    let mut rows = vec![setting(
+        PRIMARY_SELECTION,
+        "Selecting also sets the primary selection, and a middle-click pastes it.",
+        toggle(
+            "primary-selection",
+            PRIMARY_SELECTION,
+            config.primary_selection,
+            |c| &mut c.primary_selection,
+        ),
+    )];
+    if config.primary_selection {
+        rows.push(setting(
+            SHIFT_MIDDLE_CLICK,
+            "Shift+middle-click pastes even in a program that tracks the mouse.",
+            toggle(
+                "shift-middle-click-paste",
+                SHIFT_MIDDLE_CLICK,
+                config.shift_middle_click_paste,
+                |c| &mut c.shift_middle_click_paste,
+            ),
+        ));
+    } else {
+        super::settings_nav::index_row(
+            SHIFT_MIDDLE_CLICK,
+            "Available when Primary selection is on.",
+        );
+    }
+    rows
+}
+
 fn selection(s: &Workspace, inks: &Inks) -> El {
     let config = &s.settings.terminal;
     let mut sample = inks.sample(vec![vec![
@@ -329,19 +380,7 @@ fn selection(s: &Workspace, inks: &Inks) -> El {
                     ),
                 ]
                 .into_iter()
-                // A desktop without a primary selection is not offered the setting.
-                .chain(super::platform::selection::AVAILABLE.then(|| {
-                    setting(
-                        "Primary selection",
-                        "Selecting also sets the primary selection, and a middle-click pastes it.",
-                        toggle(
-                            "primary-selection",
-                            "Primary selection",
-                            config.primary_selection,
-                            |c| &mut c.primary_selection,
-                        ),
-                    )
-                }))
+                .chain(primary_selection(config))
                 .chain([
                     select_row(
                         "selection-foreground",
@@ -601,6 +640,64 @@ fn tabs_section(s: &Workspace) -> El {
     )
 }
 
+/// The theme terminals declare: one, or once **Match system appearance** is the Theme, a
+/// light and a dark one that follow the system apart from the chrome's (#514). The pair
+/// adds no row until it is chosen, and its rows stay searchable while they are not drawn:
+/// they land on Theme, which is where they are turned on
+/// (`settings_nav::open_settings_hit`).
+fn colours(s: &Workspace) -> El {
+    let follow = s.settings.match_system_terminal_theme;
+    let picker = |slot: TerminalSlot, key: &str, value: &str| {
+        setting(
+            slot.label(),
+            "",
+            value_popup(key, value, Intent::ChooseThemeSlot(slot)),
+        )
+    };
+    let chosen = |slot: TerminalSlot| Workspace::theme_label(slot.chosen(&s.settings));
+    let mut rows = vec![picker(
+        TerminalSlot::Manual,
+        "terminal-theme",
+        if follow {
+            TerminalSlot::MATCH_SYSTEM
+        } else {
+            chosen(TerminalSlot::Manual)
+        },
+    )];
+    for (slot, key) in [
+        (TerminalSlot::Light, TerminalSlot::LIGHT_KEY),
+        (TerminalSlot::Dark, TerminalSlot::DARK_KEY),
+    ] {
+        if follow {
+            rows.push(picker(slot, key, chosen(slot)));
+        } else {
+            super::settings_nav::index_row(
+                slot.label(),
+                "Available when Theme is Match system appearance.",
+            );
+        }
+    }
+    rows.push(setting(
+        "Keep program backgrounds",
+        "On this client, show the background a program sets for its pane (OSC 11).",
+        toggle(
+            "program-background",
+            "Keep program backgrounds",
+            s.settings.terminal.keep_program_background,
+            |c| &mut c.keep_program_background,
+        ),
+    ));
+    section(
+        "Colours",
+        [
+            card(rows),
+            footnote(
+                "Themes apply to panes this client owns or nobody owns. Follow server sends nothing until you set a theme, then resets each pane to Rex's colours once per connection.",
+            ),
+        ],
+    )
+}
+
 pub fn terminal(s: &Workspace) -> El {
     let inks = Inks::of(s);
     let shells = s.settings.hosts.iter().enumerate().map(|(i, host)| {
@@ -624,35 +721,7 @@ pub fn terminal(s: &Workspace) -> El {
                 ),
             ],
         ),
-        section(
-            "Colours",
-            [
-                card([
-                    setting(
-                        "Theme",
-                        "",
-                        value_popup(
-                            "terminal-theme",
-                            Workspace::theme_label(&s.settings.terminal_theme),
-                            Intent::ChooseTheme,
-                        ),
-                    ),
-                    setting(
-                        "Keep program backgrounds",
-                        "On this client, show the background a program sets for its pane (OSC 11).",
-                        toggle(
-                            "program-background",
-                            "Keep program backgrounds",
-                            s.settings.terminal.keep_program_background,
-                            |c| &mut c.keep_program_background,
-                        ),
-                    ),
-                ]),
-                footnote(
-                    "Themes apply to panes this client owns or nobody owns. Follow server sends nothing until you set a theme, then resets each pane to Rex's colours once per connection.",
-                ),
-            ],
-        ),
+        colours(s),
         cursor(s, &inks),
         keyboard(s),
         scrolling(s),
@@ -718,6 +787,29 @@ pub fn terminal(s: &Workspace) -> El {
                 ),
             ],
         ))
+        .child(section(
+            "Permissions",
+            [
+                card([select_row(
+                    "clipboard-read-access",
+                    "Clipboard read access",
+                    "When a terminal program asks to read your clipboard (OSC 52).",
+                    &ClipboardReadAccess::ALL.map(ClipboardReadAccess::name),
+                    ClipboardReadAccess::ALL
+                        .iter()
+                        .position(|mode| *mode == s.settings.terminal.clipboard_read)
+                        .unwrap_or_default(),
+                    |s, i, tx| {
+                        if let Some(&mode) = ClipboardReadAccess::ALL.get(i) {
+                            s.set_clipboard_read_access(mode, tx);
+                        }
+                    },
+                )]),
+                footnote(
+                    "Applies only to the focused terminal pane you own in an active window. Background, unfocused and unowned panes are ignored. Primary selection reads (p) also require Primary selection to be enabled.",
+                ),
+            ],
+        ))
         .gap(12.)
 }
 impl Workspace {
@@ -730,6 +822,17 @@ impl Workspace {
             self.hide_recent_paths();
         }
         self.save();
+    }
+
+    pub fn set_clipboard_read_access(&mut self, mode: ClipboardReadAccess, tx: &mut Tx) {
+        if self.settings.terminal.clipboard_read != mode {
+            self.settings.terminal.clipboard_read = mode;
+            self.save();
+        }
+        if mode == ClipboardReadAccess::Deny {
+            self.revoke_in_flight_clipboard_replies();
+            self.dismiss_clipboard_read(Some(tx));
+        }
     }
 
     /// The cursor every terminal draws until its program asks for a shape of its own: saved,

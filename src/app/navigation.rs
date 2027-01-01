@@ -281,7 +281,7 @@ impl Workspace {
         {
             self.active = host;
             self.update_visibility();
-            self.save();
+            self.save_state();
         }
     }
 
@@ -361,6 +361,7 @@ impl Workspace {
         let id = pending.id;
         let deadline = pending.deadline;
         let remote = pending.remote;
+        self.revoke_in_flight_clipboard_replies();
         let Some(host) = self.host_index(visit.host) else {
             self.navigation.cancel();
             return;
@@ -425,7 +426,7 @@ impl Workspace {
             // reconnect behaviour; don't queue an old window focus for replay.
             self.navigation.cancel();
             self.send(host, HostCommand::Select(visit.session));
-            self.save();
+            self.save_state();
             self.update_title(tx);
             return;
         }
@@ -451,7 +452,7 @@ impl Workspace {
             self.cancel_navigation();
             self.notify("Host worker stopped. Restart Rex to reconnect.");
         }
-        self.save();
+        self.save_state();
         self.update_title(tx);
         tx.wake_after(TIMEOUT);
     }

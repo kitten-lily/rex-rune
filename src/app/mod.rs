@@ -8,10 +8,12 @@ mod activity_sidebar;
 mod app_icon;
 mod appearance;
 mod bindings;
+mod clipboard_read;
 mod commands;
 mod compatibility;
 mod copy_mode;
 mod cursor_blink;
+mod cursor_glide;
 mod dialogs;
 mod directory;
 mod discover;
@@ -27,6 +29,7 @@ mod focus_history;
 mod font_page;
 mod font_picker;
 mod font_size;
+mod font_smoothing;
 mod fonts;
 mod help;
 mod home;
@@ -100,7 +103,7 @@ mod widgets;
 mod window_controls;
 mod workspace;
 
-use rex_rune::{connection::Options, settings::Settings};
+use rex_rune::{connection::Options, settings::Settings, terminal_theme::ThemeDirs};
 use rune::{AppSpec, Cx, El, ResizeEdge, Tx, col, el, row};
 use std::time::Duration;
 use theme::*;
@@ -154,7 +157,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     let insets = cx.chrome_insets();
     s.window_state
         .set(window_controls::WindowState::of(cx, maximized));
-    // Only the desktop preference suppresses cursor blinking. Animation style is for chrome.
+    // Only the desktop preference suppresses cursor blinking and gliding. Animation style is for chrome.
     let reduced = cx.system_reduced_motion();
     s.cursor_blink.reduced_motion.set(reduced);
     let animation = s.settings.interface.animation;
@@ -179,6 +182,13 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         && !maximized
         && !full_screen
         && !cx.tiled_edges().is_some_and(|edges| edges.any());
+    // The outline Rune casts the window's shadow from where Rex draws one itself (#490).
+    let corner = if rounded {
+        platform::chrome::WINDOW_RADIUS
+    } else {
+        0.
+    };
+    cx.set_window_corner_radius(corner, rounded);
     // Below 1 only where the desktop can show what is behind the window.
     let opacity = s.background_opacity();
     // Read every frame, so Rune rebuilds the view when the compositor grants or revokes it.
@@ -206,21 +216,19 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .pt(toolbar_reveal::row_height(s))
             .child(body),
     );
-    let bar = |s: &Workspace| {
+    let bar = |s: &Workspace, cx: &Cx<Workspace>| {
         if s.unified_title {
-            title_row::title_row(s)
+            title_row::title_row(s, cx)
         } else {
-            toolbar::toolbar(s)
+            toolbar::toolbar(s, cx)
         }
     };
-    if toolbar_reveal::shows_title_strip(s)
-        && toolbar_reveal::placement(s) == toolbar_reveal::Placement::None
-    {
+    if toolbar_reveal::title_strip_alone(s) {
         root = root.child(title_row::title_strip(s).absolute(0., 0.));
     }
     root = match toolbar_reveal::placement(s) {
-        toolbar_reveal::Placement::Row => root.child(bar(s).absolute(0., 0.)),
-        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s))),
+        toolbar_reveal::Placement::Row => root.child(bar(s, cx).absolute(0., 0.)),
+        toolbar_reveal::Placement::Floating => root.child(toolbar_reveal::floating(s, bar(s, cx))),
         // The title strip draws them.
         toolbar_reveal::Placement::None if toolbar_reveal::shows_title_strip(s) => root,
         toolbar_reveal::Placement::None => {
@@ -400,6 +408,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
 
 fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let appearance_changed = s.system_appearance(tx);
+    let theme_changed = s.poll_theme_file(clock, tx);
     let now = std::time::Instant::now();
     s.sync_option_layout();
     if s.option_choice && s.panel.is_none() && tx.focused().is_none() {
@@ -430,6 +439,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let updates_changed = s.poll_updates(now, tx);
     let settings_changed = s.poll_settings(now, tx);
     let prompts_changed = s.poll_prompts(now, tx);
+    let clipboard_read_changed = s.poll_clipboard_read(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
     let link_changed = s.poll_session_link(now, tx);
     let placement = toolbar_reveal::placement(s);
@@ -444,6 +454,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || updates_changed
         || settings_changed
         || prompts_changed
+        || clipboard_read_changed
         || focus_history_changed
         || link_changed
         || cursor_changed
@@ -451,7 +462,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || activity_changed
         || terminals_changed
         || server_changed
-        || appearance_changed;
+        || appearance_changed
+        || theme_changed;
     changed |= s.sync_rearrange() | s.end_pointer_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
@@ -543,6 +555,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    // Last, so the glide follows the focus, frame and local-echo changes this poll made.
+    changed |= s.poll_cursor_glide(clock, tx);
     changed
 }
 
@@ -606,6 +620,7 @@ pub fn run(
         settings.match_system_appearance = false;
         settings.rebase(&["match_system_appearance"])?;
     }
+    appearance::start_with_desktop_theme(&mut settings, &ThemeDirs::from_env());
     let size = options.startup_size(&settings);
     let transparent = workspace::transparent_window(&settings, options.background_opacity);
     let (family, fallbacks) = options.fonts(&settings);
@@ -617,6 +632,8 @@ pub fn run(
     }
     Workspace::clean_up_download_leftovers();
     let rune_args = std::mem::take(&mut options.rune);
+    let smoothing = settings.interface.font_smoothing;
+    let smoothing_flag = font_smoothing::flagged(&rune_args);
     let app = rune::App::new(AppSpec {
         min_size: Some((640., 480.)),
         fonts: fonts.files,
@@ -669,7 +686,7 @@ pub fn run(
         restart_request.clone(),
         restart,
     );
-    let mut app = app
+    let app = app
         .init(move || {
             let mut workspace = Workspace::new(options, settings, path, handle, terminal);
             workspace.fonts.drawn_in(&fonts);
@@ -677,6 +694,7 @@ pub fn run(
             workspace.sounds = sounds;
             workspace.notify_coord = coord;
             workspace.links.registration = links;
+            workspace.launch_font_smoothing = smoothing_flag;
             workspace.sync_presence();
             workspace.font_catalog();
             workspace.check_compositing();
@@ -700,10 +718,13 @@ pub fn run(
             rune::WindowOptions::default()
                 .borderless(platform::chrome::OWN_FRAME)
                 .transparent(transparent)
+                .wayland_csd_shadow(platform::chrome::OWN_FRAME)
                 .min_size((640., 480.)),
         )
         .on_ime(input::on_ime)
         .srgb_blend(true);
+    // The saved Font smoothing; Rune's `--font-smoothing` among `rune_args` replaces it.
+    let mut app = font_smoothing::at_launch(app, smoothing);
     if let Some(titlebar) = platform::chrome::TITLEBAR {
         app = app.titlebar(titlebar);
     }

@@ -9,11 +9,11 @@ use super::{
     panel::Intent,
     tab_rail,
     theme::*,
-    widgets::{chrome_button, chrome_button_in, glyph},
+    widgets::{chrome_button, chrome_button_in, glyph, offline_word},
     window_controls,
     workspace::Workspace,
 };
-use rune::{Cursor, El, Tx, el, row, text};
+use rune::{Cursor, Cx, El, Tx, el, row, text};
 
 /// The identity chip's width limits.
 const IDENTITY_MIN: f32 = 112.;
@@ -52,7 +52,9 @@ const DRAG_SPACE: f32 = 48.;
 /// The tab track's floor while both arrows are drawn: their whole 26 pt hit areas, the track's
 /// padding and the gaps between it and the scrolling strip. The arrows must never paint over
 /// the live chips that took the rest of the row.
-const TAB_TRACK_ARROWS: f32 = 2. * 2. + 26. + 1. + 26. + 1.;
+const TAB_TRACK_ARROWS: f32 = 2. * TAB_TRACK_PAD + 26. + 1. + 26. + 1.;
+/// The tab track's padding at each end.
+const TAB_TRACK_PAD: f32 = 2.;
 
 /// A chip's press: consume it (chips never drag the window) and keep the terminal focused.
 pub(super) fn chip_press(e: El) -> El {
@@ -105,8 +107,13 @@ pub(super) fn has_tab_track(s: &Workspace) -> bool {
 
 /// The minimum widths of the children actually mounted, in layout points. Both
 /// bars reserve the drag area, including when a desktop supplies no controls.
+/// The title strip that stands in for a toolbar with no row is the third bar: the sidebar
+/// toggle, the focused pane's title whatever the tabs, the chips that float, and a lone
+/// pane's buttons.
 fn over(s: &Workspace, split: bool) -> f32 {
-    let buttons = !s.settings.interface.hide_toolbar_buttons;
+    let strip = super::toolbar_reveal::title_strip_alone(s);
+    let toggle = !s.settings.interface.hide_toolbar_buttons;
+    let buttons = toggle && !strip;
     let unified = s.unified_title;
     let sequence = has_sequence(s);
     let download = super::downloads_view::chip_label(s).map(|chip| {
@@ -118,23 +125,26 @@ fn over(s: &Workspace, split: bool) -> f32 {
     });
     let merged = unified && super::title_row::merged(s);
     let divider = merged && (buttons || split);
+    let title = || {
+        s.focused_block()
+            .map(|_| super::title_row::title_floor(s, merged))
+    };
     let track = match item_count(s) {
-        0 if unified && !s.slots.in_workspace() && s.focused_block().is_some() => {
-            Some(super::title_row::title_floor(s, merged))
-        }
+        _ if strip => title(),
+        0 if unified && !s.slots.in_workspace() => title(),
         0 => None,
         1 => Some(68.),
         // Keep a visible, clickable part of the strip between the arrows.
         _ => Some(TAB_TRACK_ARROWS + 16.),
     };
     let parts = [
-        buttons.then_some(28.),
+        toggle.then_some(28.),
         buttons.then_some(IDENTITY_MIN),
         track,
         s.has_mode_chip().then_some(mode_floor(s)),
         sequence.then_some(SEQUENCE_CHIP_FLOOR),
         s.has_waiting_prompt().then_some(super::prompts::CHIP_FLOOR),
-        s.activity_chip_shown().map(|summary| {
+        activity_summary(s).map(|summary| {
             ACTIVITY_CHROME
                 + rune::text::measure(&summary.label(), &[], medium(11.5), None)
                     .0
@@ -164,9 +174,11 @@ fn over(s: &Workspace, split: bool) -> f32 {
     (ends + drawn.sum::<f32>() + gaps - s.viewport[0] / s.ui_scale()).max(0.)
 }
 
-/// Split workspace yields to the other buttons and live status chips.
+/// Split workspace yields to the other buttons and live status chips. The title strip has
+/// none.
 pub(super) fn split_fits(s: &Workspace) -> bool {
     s.multi_server_enabled()
+        && !super::toolbar_reveal::title_strip_alone(s)
         && over(s, true)
             <= if s.settings.interface.hide_toolbar_buttons {
                 0.
@@ -187,17 +199,18 @@ pub(super) struct Budget {
 }
 
 pub(super) fn shortfall(s: &Workspace) -> Budget {
-    let mut left = over(s, split_fits(s));
+    let split = split_fits(s);
+    let mut left = over(s, split);
+    // The identity chip and the window's buttons are the toolbar's; the title strip draws
+    // neither, and has no room of theirs to give.
+    let buttons =
+        !s.settings.interface.hide_toolbar_buttons && !super::toolbar_reveal::title_strip_alone(s);
     let mut squeeze = |present: bool, full: f32, floor: f32| {
         let give = if present { left.min(full - floor) } else { 0. };
         left -= give;
         full - give
     };
-    let identity = squeeze(
-        !s.settings.interface.hide_toolbar_buttons,
-        IDENTITY_MIN,
-        IDENTITY_SQUEEZED,
-    );
+    let identity = squeeze(buttons, IDENTITY_MIN, IDENTITY_SQUEEZED);
     let mode = squeeze(
         s.has_mode_chip() && !s.in_copy_mode(),
         mode_floor(s),
@@ -226,12 +239,15 @@ pub(super) fn shortfall(s: &Workspace) -> Budget {
         } else {
             GAP
         },
-        // Compact actions remove three pane buttons and the divider. Retry,
-        // when present, also moves out of the title row.
+        // Compact actions remove three pane buttons and the divider, where one
+        // is drawn. Retry, when present, also moves out of the title row.
         title_shortfall: (left
             - (action_width(FULL_BUTTONS) - action_width(2))
-            - 7.
-            - GAP
+            - if merged && (buttons || split) {
+                7. + GAP
+            } else {
+                0.
+            }
             - if s.unified_title && super::title_row::has_strip(s) {
                 64. + GAP
             } else {
@@ -272,7 +288,7 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
     let detail = if workspace.is_some() || s.first_run() {
         None
     } else if !model.connected {
-        Some(("Reconnecting", p.warning_on_chip))
+        Some((offline_word(model, "Reconnecting"), p.warning_on_chip))
     } else if !tight && s.hosts.iter().filter(|h| h.model.connected).count() > 1 {
         Some((host.as_str(), p.muted_on_track))
     } else {
@@ -345,7 +361,15 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
 /// The session's tabs on their track, `track` tall with `pill` tall tabs. With no tab to show
 /// (no session on screen, or one whose view hasn't arrived) there is no track: an empty one
 /// would be a sliver of chip.
-pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
+///
+/// The arrows take their room from the strip and never from the rest of the bar (#374). A track
+/// that drew them at its own natural width would ask the bar for 54 pt more than one without
+/// them, take a larger share where it shrinks beside the identity chip, and so measure more
+/// room with the arrows than without: content within a few points of the room then fits only
+/// while the arrows are shown, and they come and go until Rune stops answering. While they are
+/// drawn the track asks for exactly what it asks for without them, so its width, and the room
+/// `TabStrip::overflows` compares, is the same either way.
+pub(super) fn tab_track(s: &Workspace, cx: &Cx<Workspace>, track: f32, pill: f32) -> El {
     let pins = s.shown_pins();
     let count = item_count(s);
     let p = palette();
@@ -415,7 +439,7 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
                     .shrink(),
             );
         if active {
-            item = tab_rail::follow_selected(item, None, format!("pinned-tab:{index}"));
+            item = tab_rail::follow_selected(s, item, None, format!("pinned-tab:{index}"));
         } else {
             item = item.hover(tint(0.09));
         }
@@ -443,25 +467,25 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         names = all;
         floors += added;
     }
+    let floors = floors.max(0.);
     if fill {
         // A width of its own, so the scrolling strip does not size the row from its tabs'
         // names: it takes the strip's width, and never less than the tabs' floors.
-        let floors = floors.max(0.);
         names = names.grow(1.).w(floors).min_w(floors);
     }
     let overflow = count > 1 && s.tab_strip.overflows();
     let mut strip = s
         .tab_strip
         .scroller(row().key("tabs").min_w(0.).shrink().h(pill), overflow)
-        .on_layout(|s: &mut Workspace, r| s.tab_strip.viewport = r)
+        .on_layout(|s: &mut Workspace, r| s.tab_strip.laid_out(r))
         .child(names);
     strip = s.rearrange.measure_rail(strip, super::drag::Rail::Toolbar);
     let mut track = row()
         .key("tab-track")
-        .on_layout(|s: &mut Workspace, r| s.tab_strip.room = r[2] - 4.)
+        .on_layout(|s: &mut Workspace, r| s.tab_strip.room = r[2] - 2. * TAB_TRACK_PAD)
         .h(track)
         .radius(8.)
-        .px(2.)
+        .px(TAB_TRACK_PAD)
         .gap(1.)
         .center_y()
         .min_w(0.)
@@ -476,6 +500,16 @@ pub(super) fn tab_track(s: &Workspace, track: f32, pill: f32) -> El {
         strip = strip.grow(1.);
     }
     if overflow {
+        // What the row of tabs asks for: its floors while tabs fill, and otherwise its own
+        // width, read from this commit's layout so a title that changes it is answered in the
+        // commit that changed it and the strip never takes a second width a frame later.
+        let names = if fill {
+            floors
+        } else {
+            cx.layout_size("tab-names")
+                .map_or(s.tab_strip.content, |[width, _]| width)
+        };
+        track = track.w(names + 2. * TAB_TRACK_PAD);
         track = track.child(
             chrome_button_in(
                 "previous-tabs",
@@ -661,11 +695,20 @@ fn workspace_split(s: &Workspace) -> Option<El> {
     )
 }
 
+/// The Activity chip's summary where this bar draws the chip: the toolbar does, and the title
+/// strip, like the chips floated over a pane, never does.
+fn activity_summary(s: &Workspace) -> Option<super::activity_chip::Summary> {
+    if super::toolbar_reveal::title_strip_alone(s) {
+        return None;
+    }
+    s.activity_chip_shown()
+}
+
 /// One chip while a tab out of sight waits on the person, or failing that has errored:
 /// `3 need you`, `1 error`. A press opens the Activity list. It is drawn only in the
 /// toolbar, never floated over the terminal: a tab can wait for hours.
 pub(super) fn activity_chip(s: &Workspace) -> Option<El> {
-    let summary = s.activity_chip_shown()?;
+    let summary = activity_summary(s)?;
     let label = summary.label();
     let color = rgb(chip_ink(summary.tone()));
     Some(chip_press(chip(
@@ -865,6 +908,8 @@ pub(super) fn live_chips(s: &Workspace, budget: &Budget) -> impl Iterator<Item =
 }
 
 /// Only live status chips float when the toolbar is absent, never invisible bar controls.
+/// Where a title strip stands in for the toolbar it draws them itself, through
+/// [`live_chips`] and under the bar's budget.
 pub fn floating_status(s: &Workspace) -> Option<El> {
     let chips = [
         mode_chip(s),
@@ -878,29 +923,25 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
     let mut line = row().gap(GAP).shrink().min_w(0.);
     for chip in chips.into_iter().flatten() {
         line = line.child(
-            if s.unified_title && super::toolbar_reveal::shows_title_strip(s) {
-                chip.h(26.)
-            } else {
-                el().radius(8.)
-                    .fill(rgb(popover()))
-                    // Status-only chips have no handler of their own. Keep
-                    // presses off the terminal or slot tab underneath.
-                    .preserve_focus_on_press(true)
-                    .tab_index(-1)
-                    .pointer_buttons([rune::PointerButton::Middle])
-                    .on_press(|_: &mut Workspace| {})
-                    .on_secondary_press(|_: &mut Workspace, _, _| {})
-                    .shrink()
-                    .min_w(0.)
-                    .box_shadow(shadow(0., 4., 14., drop_shadow(0.45)))
-                    .child(chip)
-            },
+            el().radius(8.)
+                .fill(rgb(popover()))
+                // Status-only chips have no handler of their own. Keep
+                // presses off the terminal or slot tab underneath.
+                .preserve_focus_on_press(true)
+                .tab_index(-1)
+                .pointer_buttons([rune::PointerButton::Middle])
+                .on_press(|_: &mut Workspace| {})
+                .on_secondary_press(|_: &mut Workspace, _, _| {})
+                .shrink()
+                .min_w(0.)
+                .box_shadow(shadow(0., 4., 14., drop_shadow(0.45)))
+                .child(chip),
         );
     }
     Some(line)
 }
 
-pub fn toolbar(s: &Workspace) -> El {
+pub fn toolbar(s: &Workspace, cx: &Cx<Workspace>) -> El {
     let fill = s.settings.interface.tabs_fill_available_space && has_tab_track(s);
     let budget = shortfall(s);
     let split = workspace_split(s);
@@ -939,7 +980,7 @@ pub fn toolbar(s: &Workspace) -> El {
         }))
         .children(show_buttons.then(|| identity(s, &budget)))
         // A part that is absent is no child at all: an empty one would still take a gap.
-        .children(has_tab_track(s).then(|| tab_track(s, 28., 26.)))
+        .children(has_tab_track(s).then(|| tab_track(s, cx, 28., 26.)))
         .children(live_chips(s, &budget))
         // Always at least 48pt of window to drag, outside the tabs.
         .child(

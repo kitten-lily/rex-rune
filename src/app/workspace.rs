@@ -2,7 +2,7 @@
 //! Rendering lives in the sibling view modules; nothing here builds elements.
 use super::{
     activity::TabStates,
-    appearance::ChromeState,
+    appearance::{ChromeState, TerminalSlot},
     notify::{Note, Notifier},
     panel::*,
     term::{Term, TermColors},
@@ -11,8 +11,9 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
+        AutoRetry, Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
         Options, OwnMode,
+        block_ui::BlockUiExt,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
     },
@@ -143,6 +144,8 @@ pub struct Workspace {
     /// so the next plain launch, and other windows, do not reopen that launch's session.
     launch_endpoint: Option<String>,
     pub settings_path: PathBuf,
+    /// Where the window state goes (`Settings::state_path_for`), apart from the preferences.
+    pub state_path: PathBuf,
     /// Tests: the private folder this window's settings file lives in, removed with the
     /// window. A relaunch on the same path borrows the first window's folder and owns none.
     #[cfg(test)]
@@ -158,6 +161,7 @@ pub struct Workspace {
     /// Rune's wheel precision lock is window-scoped.
     pub(super) last_ticked_wheel: Option<(f64, f32)>,
     pub panel: Option<Panel>,
+    pub clipboard_read: super::clipboard_read::State,
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
     pub(super) pairing_watch: Option<(HostId, u64)>,
@@ -248,6 +252,8 @@ pub struct Workspace {
     pub blur_offered: std::cell::Cell<bool>,
     /// The blink of the cursor that has the keyboard, steady unless Blink speed is set.
     pub cursor_blink: super::cursor_blink::CursorBlink,
+    /// Where that cursor is on its way to its cell, while Smooth movement is on.
+    pub cursor_glide: super::cursor_glide::CursorGlide,
     /// The Blink cycle field on the Terminal page, shown under Custom.
     pub blink_cycle_input: rune_kit::NumberFieldState,
     /// The custom new-tab working directory field on the Terminal page, shown under Custom.
@@ -297,6 +303,9 @@ pub struct Workspace {
     pub sidebar: rune_kit::PaneState,
     /// Optional `--background-opacity` override for this launch; cleared when changed in Settings.
     launch_background_opacity: Option<f32>,
+    /// This launch gave Rune `--font-smoothing` (after `--`), which the window draws with in
+    /// place of the saved Font smoothing; cleared when one is chosen in Settings.
+    pub(super) launch_font_smoothing: bool,
     pub fonts: super::font_picker::FontState,
     pub title: String,
     #[cfg(test)]
@@ -380,18 +389,21 @@ pub struct Workspace {
 }
 
 /// Each horizontal strip owns its measurements and scroll position. Compare
-/// content with the space *without* arrows so they also disappear on resize.
+/// content with the space *without* arrows so they also disappear on resize. That space
+/// must be the same whether or not the arrows are drawn, or they decide for themselves
+/// whether they are needed: see `toolbar::tab_track` (#374).
 #[derive(Clone, Debug)]
 pub struct TabStrip {
     pub room: f32,
+    /// The strip's rect from its own layout report (`TabStrip::laid_out`).
     pub viewport: [f32; 4],
     /// The selected tab as its strip last saw it (`tab_rail::follow_selected`).
     pub followed: Option<super::tab_rail::Followed>,
     pub content: f32,
     pub pos: rune::Live<[f32; 2]>,
-    /// The viewport's width as the scroller reported it the time before last and last;
-    /// `tab_rail::follow_selected` levels the two once it has read them.
-    pub told: rune::Live<[f32; 2]>,
+    /// The strip's width now: what its scroller last reported, or its own layout report
+    /// after that. A view reads it for the width the strip had before that view's layout.
+    pub told: rune::Live<f32>,
     pub fade: [rune::Live<f32>; 2],
 }
 
@@ -403,7 +415,7 @@ impl Default for TabStrip {
             followed: None,
             content: 0.,
             pos: rune::Live::new([0.; 2]),
-            told: rune::Live::new([0.; 2]),
+            told: rune::Live::new(0.),
             fade: [rune::Live::new(0.35), rune::Live::new(1.)],
         }
     }
@@ -424,7 +436,7 @@ impl Workspace {
             handle,
             terminal_family,
             env_endpoint().as_deref(),
-            Self::connect_host,
+            Self::launch_host,
         )
     }
 
@@ -479,6 +491,7 @@ impl Workspace {
                 endpoint,
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
@@ -486,7 +499,11 @@ impl Workspace {
         }
         // Nothing named at launch and nothing chosen yet: the setup view may show.
         let first_run = super::first_run::FirstRun::new(
-            (settings.fresh_install || settings.only_builtin_local_host())
+            // An earlier launch may have saved window state and no settings file yet.
+            ((settings.fresh_install
+                && settings.sessions.is_empty()
+                && settings.workspaces.is_empty())
+                || settings.only_builtin_local_host())
                 && !explicit_launch
                 && env_endpoint.is_none()
                 && options.session_link.is_none(),
@@ -515,25 +532,27 @@ impl Workspace {
         settings.sidebar_width = sidebar.width();
         settings.sidebar_open = sidebar.is_open();
         settings
-            .rebase(&["last_host", "sidebar_width", "sidebar_open"])
+            .rebase_state(&["last_host", "sidebar_width", "sidebar_open"])
             .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
-        let theme_dirs = ThemeDirs::from_env();
+        let mut theme_dirs = ThemeDirs::from_env();
+        if cfg!(test) {
+            // A test never reads the theme of the desktop it happens to run on.
+            theme_dirs.desktop.clear();
+        }
         let chrome = ChromeState::new(&settings, &path, &theme_dirs);
         set_palette(chrome.palette.clone());
         handle.set_color_scheme(native_scheme(
             chrome.native_follows(&settings),
             &chrome.palette,
         ));
-        let (term_theme, theme_error) = if chrome.waiting_for_system(&settings)
-            && settings.terminal_theme == TerminalThemeChoice::FollowChrome
-        {
+        let (term_theme, theme_error) = if chrome.terminal_waits_for_system(&settings) {
             // Don't declare a provisional dark theme before the first native frame.
             (None, None)
         } else {
             match theme_dirs.resolve(
-                &settings.terminal_theme,
+                chrome.terminal_choice(&settings),
                 &chrome.active_theme(&settings).terminal,
             ) {
                 Ok(theme) => (theme, None),
@@ -548,6 +567,7 @@ impl Workspace {
             settings,
             force_close_confirmation: false,
             launch_endpoint: None,
+            state_path: Settings::state_path_for(&path),
             settings_path: path,
             #[cfg(test)]
             test_folder: None,
@@ -556,6 +576,7 @@ impl Workspace {
             terminals: HashMap::new(),
             last_ticked_wheel: None,
             panel: None,
+            clipboard_read: Default::default(),
             ports_watch: None,
             program_resume_watch: None,
             pairing_watch: None,
@@ -605,6 +626,7 @@ impl Workspace {
             window_composited: true,
             blur_offered: Default::default(),
             cursor_blink: Default::default(),
+            cursor_glide: Default::default(),
             blink_cycle_input: Default::default(),
             new_tab_cwd_input,
             #[cfg(test)]
@@ -630,6 +652,7 @@ impl Workspace {
             resized: None,
             sidebar,
             launch_background_opacity,
+            launch_font_smoothing: false,
             fonts,
             title: "Rex".into(),
             #[cfg(test)]
@@ -748,6 +771,13 @@ impl Workspace {
         this
     }
 
+    /// A launch connects every saved host, except that one with paused retries (#506) waits
+    /// for Retry unless it is the host in front.
+    pub(super) fn launch_host(&mut self, index: usize, explicit: bool) {
+        let state = self.spawn_host_with(index, explicit, index != self.active);
+        self.hosts.push(state);
+    }
+
     pub(super) fn connect_host(&mut self, index: usize, explicit: bool) {
         let state = self.spawn_host(index, explicit);
         self.hosts.push(state);
@@ -776,6 +806,17 @@ impl Workspace {
 
     /// A connection to saved host `index` under a fresh id, with its wake thread.
     pub(super) fn spawn_host(&mut self, index: usize, explicit: bool) -> HostState {
+        self.spawn_host_with(index, explicit, false)
+    }
+
+    /// [`Self::spawn_host`]; `unasked` when no person asked for this connection, which a host
+    /// with paused retries then leaves to Retry.
+    pub(super) fn spawn_host_with(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        unasked: bool,
+    ) -> HostState {
         let host = &self.settings.hosts[index];
         let watch_shared = self.settings.sync_shared_hosts && self.is_shared_source(index);
         let cli = explicit && index == self.active;
@@ -791,6 +832,11 @@ impl Workspace {
             self.ssh_agent_socket(),
             host.prompts,
             self.tailnet_relay.dial_for(&host.endpoint),
+            match (host.pauses_retries(), unasked) {
+                (false, _) => AutoRetry::On,
+                (true, false) => AutoRetry::Paused,
+                (true, true) => AutoRetry::PausedUntilAsked,
+            },
         );
         connection.set_window_focus(self.window_focused, self.focus_generation);
         let _ = connection
@@ -856,6 +902,7 @@ impl Workspace {
         self.shared_hosts.last_reconciled.remove(&id);
         self.shared_hosts.last_host_id.remove(&id);
         self.forget_host_prompts(id);
+        self.forget_host_clipboard_read(id);
         self.sync_presence();
     }
 
@@ -976,6 +1023,19 @@ impl Workspace {
             }
             self.update_visibility();
         }
+        self.save();
+    }
+
+    /// Pause or resume automatic retries for a saved `ssh://` host. Local to this client.
+    pub(super) fn set_pause_retries(&mut self, index: usize, pause: bool) {
+        let Some(host) = self.settings.hosts.get_mut(index) else {
+            return;
+        };
+        if host.pause_retries == pause {
+            return;
+        }
+        host.pause_retries = pause;
+        self.send(index, HostCommand::PauseRetries(pause));
         self.save();
     }
 
@@ -1347,6 +1407,7 @@ impl Workspace {
         }
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
+        self.reconcile_clipboard_read(tx);
         if let Some(request) = auto_close {
             self.finish_auto_close(index, request);
         }
@@ -1492,7 +1553,7 @@ impl Workspace {
             self.layer_drag = None;
         }
         if changed_session && self.hosts[index].model.selected.is_some() {
-            self.save();
+            self.save_state();
         }
         self.claim_visible();
         let cell = self.metrics().cell;
@@ -1527,7 +1588,10 @@ impl Workspace {
     /// do: once per pane while this window has focus and someone has used it within
     /// [`CLAIM_IDLE`], and again each time it comes forward. Another client taking a pane back
     /// is left alone until then (or until input here).
+    /// A block this client cannot draw has nothing to own, and one that is down is claimed
+    /// once it is back.
     pub fn claim_visible(&mut self) {
+        let claimable = |b: &rexrs::api::session::LayerBlock| b.is_terminal_ui() && b.takes_calls();
         // An idle window is not the one being looked at, even when the desktop still gives it
         // focus, as on a computer nobody is at: another client's window may be (#13).
         if !self.window_focused || self.last_input.elapsed() >= CLAIM_IDLE {
@@ -1549,6 +1613,7 @@ impl Workspace {
                         layer.blocks.iter().filter_map(|block| {
                             let id = block.block_id.as_ref()?;
                             (block.owner.is_none()
+                                && claimable(block)
                                 && cx.model.terminals.contains_key(id)
                                 && rex_rune::layout::block_visible(window, layer, id)
                                 && !self.claimed.contains(&cx.key(id)))
@@ -1591,6 +1656,7 @@ impl Workspace {
             .layers
             .iter()
             .flat_map(|l| &l.blocks)
+            .filter(|b| claimable(b))
             .filter_map(|b| b.block_id.clone())
             .filter(|b| !self.claimed.contains(&(id, b.clone())))
             .collect();
@@ -1807,8 +1873,12 @@ impl Workspace {
             self.pane_follow.forget();
         }
         if !focused {
+            self.revoke_in_flight_clipboard_replies();
             if self.panel.as_ref().is_some_and(Panel::is_context_menu) {
                 self.cancel_panel_quiet();
+            }
+            if self.is_clipboard_read_open() {
+                self.dismiss_clipboard_read(None);
             }
             self.cancel_layer_drag();
             self.cancel_slot_drag();
@@ -2347,11 +2417,29 @@ impl Workspace {
         }
         self.resized = None;
         self.settings.window_size = Some(self.viewport.map(f32::round));
-        self.save();
+        self.save_state();
         None
     }
 
+    /// Saves what the person chose, and any window state that changed with it. For a change
+    /// that is only window state, use [`Self::save_state`].
     pub fn save(&mut self) -> bool {
+        self.collect_state();
+        let result = self
+            .settings
+            .save_merged_with_state(&self.settings_path, &self.state_path);
+        self.saved(result)
+    }
+
+    /// Saves the window state alone: where the person is and how the window looks. It never
+    /// touches the settings file, which may be under version control (#491).
+    pub fn save_state(&mut self) -> bool {
+        self.collect_state();
+        let result = self.settings.save_state_merged(&self.state_path);
+        self.saved(result)
+    }
+
+    fn collect_state(&mut self) {
         self.settings.last_host = self
             .settings
             .hosts
@@ -2363,7 +2451,9 @@ impl Workspace {
             // A host was added, edited or removed, or something was chosen for it.
             self.end_first_run();
         }
-        let result = self.settings.save_merged(&self.settings_path);
+    }
+
+    fn saved(&mut self, result: anyhow::Result<()>) -> bool {
         self.sync_prefetch();
         if let Err(error) = result {
             self.notify(format!("Preferences not saved: {error:#}"));
@@ -2498,6 +2588,32 @@ impl Workspace {
     }
 
     pub fn send(&mut self, index: usize, command: HostCommand) {
+        if matches!(
+            &command,
+            HostCommand::Navigate { .. }
+                | HostCommand::Select(_)
+                | HostCommand::RestoreSelected(_)
+                | HostCommand::FocusActivityPane(_)
+                | HostCommand::ReverseFocusHistory { .. }
+                | HostCommand::Close { .. }
+                | HostCommand::Reconnect
+                | HostCommand::NewTerminal { .. }
+                | HostCommand::CreateSession { .. }
+        ) || matches!(
+            &command,
+            HostCommand::Request { method, .. }
+                if method.starts_with("session.focus")
+                    || matches!(
+                        method.as_str(),
+                        "session.new_window"
+                            | "session.new_split"
+                            | "session.new_layer"
+                            | "session.zoom_block"
+                            | "session.move_block"
+                    )
+        ) {
+            self.revoke_in_flight_clipboard_replies();
+        }
         if matches!(command, HostCommand::Reconnect) {
             // Asked to connect: from now on a failure says so.
             self.end_first_run();
@@ -2505,6 +2621,14 @@ impl Workspace {
         if self.hosts[index].connection.commands.send(command).is_err() {
             self.notify("Host worker stopped. Restart Rex to reconnect.");
         }
+    }
+
+    /// Focuses `key` on its host and revokes any in-flight clipboard replies first.
+    pub(super) fn focus_terminal(&mut self, key: &(HostId, String)) -> bool {
+        self.revoke_in_flight_clipboard_replies();
+        self.terminals
+            .get(key)
+            .is_some_and(|t| t.connection.commands.focus().is_ok())
     }
 
     pub fn request(&mut self, method: &str, mut payload: Value) {
@@ -2588,7 +2712,9 @@ impl Workspace {
         if let Some(dir) = cwd.as_deref() {
             rex_rune::layout::with_cwd(&mut layout, dir);
         }
-        let payload = json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true});
+        // No `window_label`: a label sent here reads as a chosen name to other Rex clients,
+        // which would then show it instead of the tab's directory or program (#523).
+        let payload = json!({"layout": layout, "focus": true});
         self.open_terminal(host, "session.new_window", payload, session, source_block);
     }
 
@@ -2626,17 +2752,42 @@ impl Workspace {
             .with_translucent_window(self.background_opacity() < 1.0)
     }
 
-    /// Declare the theme the user chose, `choice`, from now on, on every host, and remember
-    /// it; chrome palettes leave it alone from then on. Nothing changes when the theme can't
-    /// be read.
+    /// Remember the theme the user chose, `choice`, for the slot its picker is open for (the
+    /// one in effect without a picker); chrome palettes leave the terminal theme alone from
+    /// then on. A theme for the one Theme row ends matching the system, a theme for the slot
+    /// in effect is declared from now on, on every host, and one for the other appearance is
+    /// only saved, to be declared when the system switches to it. Nothing changes when the
+    /// theme can't be read.
     pub fn apply_theme(&mut self, choice: TerminalThemeChoice) -> anyhow::Result<()> {
-        self.term_theme = self
+        let slot = match self.panel.as_ref().map(|p| &p.kind) {
+            Some(PanelKind::Themes(slot)) => *slot,
+            _ => self.current_terminal_slot(),
+        };
+        let theme = self
             .theme_dirs
-            .resolve(&choice, &self.chrome.active_theme(&self.settings).terminal)?;
-        self.settings.terminal_theme = choice;
+            .resolve(&choice, &self.chrome_under(slot).terminal)?;
+        match slot {
+            TerminalSlot::Manual => {
+                self.settings.terminal_theme = choice;
+                self.settings.match_system_terminal_theme = false;
+            }
+            TerminalSlot::Light => self.settings.light_terminal_theme = Some(choice),
+            TerminalSlot::Dark => self.settings.dark_terminal_theme = Some(choice),
+        }
         self.settings.terminal_theme_chosen = true;
         self.save();
-        self.declare_theme();
+        if slot == self.current_terminal_slot() {
+            // While the theme in effect waits for a system that has not said which it is,
+            // through the terminals' own switch or a chrome that follows the system, the
+            // slot is a guess: nothing is held as declared, and the system's answer
+            // declares the right one.
+            self.term_theme = if self.chrome.terminal_waits_for_system(&self.settings) {
+                None
+            } else {
+                theme
+            };
+            self.declare_theme();
+        }
         Ok(())
     }
 
@@ -2644,9 +2795,7 @@ impl Workspace {
     /// without one, Rex's own colours once this client has ever declared a theme, since Rex
     /// keeps a client's last declaration per block across launches.
     pub fn declared_theme(&self) -> Option<SetTheme> {
-        if self.settings.terminal_theme == TerminalThemeChoice::FollowChrome
-            && self.chrome.waiting_for_system(&self.settings)
-        {
+        if self.chrome.terminal_waits_for_system(&self.settings) {
             return None;
         }
         match &self.term_theme {
@@ -2663,14 +2812,31 @@ impl Workspace {
     }
 
     /// Remember for good that a theme reached a server, so Follow server resets from now on.
+    /// It is saved at once, except while nothing has been chosen on a new install (see
+    /// [`Self::declares_unasked`]): then it is kept for this window, and the first save of
+    /// a choice writes it with the rest.
     fn note_theme_declared(&mut self) {
         if !self.settings.terminal_theme_declared {
             self.settings.terminal_theme_declared = true;
-            self.save();
+            if !self.declares_unasked() {
+                self.save();
+            }
             if self.term_theme.is_none() {
                 self.declare_theme();
             }
         }
+    }
+
+    /// A new install drawn in its desktop's theme declares that theme's terminal colours
+    /// without anybody having chosen a thing (`appearance::start_with_desktop_theme`), and
+    /// has no settings file until something is chosen. A server that takes the declaration
+    /// must not be what creates one: a launch writes no settings file. Once the file is
+    /// there, or a theme was chosen, a declaration is saved as it always was.
+    fn declares_unasked(&self) -> bool {
+        self.settings.fresh_install
+            && !self.settings.terminal_theme_chosen
+            && self.settings.terminal_theme == TerminalThemeChoice::FollowChrome
+            && !self.settings_path.exists()
     }
 
     /// The Theme setting's name for `choice`.
@@ -2701,6 +2867,14 @@ impl Workspace {
     }
 
     pub fn terminal_command(&mut self, key: &(HostId, String), command: Command) {
+        // A pane's Retry has no stream to resume while its host waits to be asked.
+        if matches!(command, Command::Reconnect)
+            && let Some(host) = self.host_index(key.0)
+            && self.hosts[host].model.awaits_retry()
+        {
+            self.send(host, HostCommand::Reconnect);
+            return;
+        }
         if let Some(term) = self.terminals.get_mut(key) {
             term.send(command);
         }
@@ -2711,6 +2885,7 @@ impl Workspace {
     }
 
     pub fn activate_host(&mut self, host: usize, tx: &mut Tx) {
+        self.revoke_in_flight_clipboard_replies();
         self.leave_for_server(tx);
         self.clear_focus_history_walk();
         self.exit_copy_mode();
@@ -2724,7 +2899,7 @@ impl Workspace {
         self.layer_drag = None;
         self.update_visibility();
         self.observe_navigation();
-        self.save();
+        self.save_state();
         self.update_title(tx);
     }
 
@@ -2732,6 +2907,7 @@ impl Workspace {
     /// on, so it ends here rather than at the next key: switching away and back must not bring
     /// back a mode nobody entered again.
     pub fn update_visibility(&mut self) {
+        self.reconcile_in_flight_clipboard_replies();
         self.sync_presence();
         self.cancel_rearrange();
         self.revalidate_key_modes();
@@ -2906,7 +3082,7 @@ impl Workspace {
         self.cancel_rearrange();
         self.sidebar.toggle();
         self.layout_sidebar();
-        self.save();
+        self.save_state();
     }
 
     pub fn toggle_sidebar_activity(&mut self, tx: &mut Tx) {
@@ -2971,6 +3147,7 @@ impl Workspace {
                 Intent::Port(_)
                     | Intent::InspectProgramResume
                     | Intent::Theme(_)
+                    | Intent::ThemeMatchSystem
                     | Intent::Chrome(_)
                     | Intent::SshAgent(_)
                     | Intent::Choose(_)
@@ -3045,6 +3222,11 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::PauseRetries(id, pause) => {
+                if let Some(host) = self.host_index(id) {
+                    self.set_pause_retries(host, pause);
+                }
+            }
             Intent::MoveHost(id, delta) => {
                 if let Some(onto) = self
                     .host_index(id)
@@ -3070,7 +3252,11 @@ impl Workspace {
                 filter.apply(self);
                 self.close_panel(tx);
             }
-            Intent::ChooseTheme => {
+            Intent::ChooseTheme | Intent::ChooseThemeSlot(_) => {
+                let slot = match action {
+                    Intent::ChooseThemeSlot(slot) => slot,
+                    _ => self.current_terminal_slot(),
+                };
                 // Read each file once on open. Filtering and repainting just look up colours.
                 (self.themes, self.theme_swatches) = self
                     .theme_dirs
@@ -3086,8 +3272,8 @@ impl Workspace {
                     })
                     .unzip();
                 self.open_panel(
-                    PanelKind::Themes,
-                    "Terminal theme",
+                    PanelKind::Themes(slot),
+                    slot.title(),
                     &[("", "Filter themes…", "")],
                 );
                 if let Some(current) = self.entries().iter().position(|e| e.current) {
@@ -3110,6 +3296,13 @@ impl Workspace {
             Intent::Choose(index) => self.choose(index, tx),
             Intent::Chrome(chrome) => {
                 self.set_chrome(chrome, tx);
+                match self.settings_back() {
+                    Some(back) => self.panel = Some(back),
+                    None => self.close_panel(tx),
+                }
+            }
+            Intent::ThemeMatchSystem => {
+                self.match_terminal_theme_to_system(tx);
                 match self.settings_back() {
                     Some(back) => self.panel = Some(back),
                     None => self.close_panel(tx),
@@ -3237,6 +3430,7 @@ impl Workspace {
             }
             Intent::Sidebar => self.toggle_sidebar(),
             Intent::Settings => {
+                self.revoke_in_flight_clipboard_replies();
                 self.cancel_slot_drag();
                 self.exit_copy_mode();
                 self.cancel_layer_drag();
@@ -3314,6 +3508,7 @@ impl Workspace {
                 );
                 if let Some(panel) = &mut self.panel {
                     panel.opened_shared_id = opened_shared_id;
+                    panel.pause_retries = h.pause_retries;
                 }
             }
             Intent::ShareHost(host) => {
@@ -3401,7 +3596,7 @@ impl Workspace {
         self.drag = None;
         self.layer_drag = None;
         self.update_visibility();
-        self.save();
+        self.save_state();
         self.update_title(tx);
         let shell = self.settings.hosts[host].shell.clone();
         self.send(host, HostCommand::CreateSession { label, shell });
@@ -3411,7 +3606,11 @@ impl Workspace {
     pub fn host_menu(&mut self, host: usize, anchor: (f32, f32)) {
         let mut title = self.settings.hosts[host].label.clone();
         if !self.hosts[host].model.connected {
-            title.push_str(" · Offline");
+            title.push_str(" · ");
+            title.push_str(super::widgets::offline_word(
+                &self.hosts[host].model,
+                "Offline",
+            ));
         }
         let scale = self.ui_scale();
         self.open_panel(PanelKind::Host(host), &title, &[]);
@@ -3894,6 +4093,18 @@ impl Workspace {
                 },
             );
         };
+        let needs_terminal = matches!(
+            action,
+            PaneAction::Download
+                | PaneAction::InsertPath
+                | PaneAction::GoToDirectory
+                | PaneAction::ProgramResume
+        );
+        if needs_terminal && !self.is_terminal_pane(&target) {
+            self.close_panel(tx);
+            self.inform("That works only in a terminal pane.");
+            return;
+        }
         match action {
             PaneAction::Split(direction) => {
                 let layout = self.new_terminal(target.host);
@@ -3990,6 +4201,7 @@ impl Workspace {
     pub(super) fn confirm(&mut self, title: &str, method: &str, payload: Value, description: &str) {
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();
@@ -4054,6 +4266,7 @@ impl Workspace {
     }
 
     pub fn open_panel(&mut self, kind: PanelKind, title: &str, fields: &[(&str, &str, &str)]) {
+        self.revoke_in_flight_clipboard_replies();
         self.cancel_slot_drag();
         self.clear_focus_history_walk();
         self.exit_copy_mode();
@@ -4080,7 +4293,7 @@ impl Workspace {
                     | PanelKind::PairDevice(_)
                     | PanelKind::PairingSheet(_)
                     | PanelKind::Prompt(_)
-                    | PanelKind::Themes
+                    | PanelKind::Themes(_)
                     | PanelKind::Fonts(_)
                     | PanelKind::Chromes(_)
                     | PanelKind::SshAgents
@@ -4204,6 +4417,18 @@ impl Workspace {
 
     pub(super) fn take_panel(&mut self) -> Option<Panel> {
         let panel = self.panel.take();
+        if let Some(Panel {
+            kind: PanelKind::ClipboardRead(pending),
+            ..
+        }) = &panel
+            && !self.clipboard_read.take_suppress_cooldown()
+        {
+            let now = self.clipboard_read_now(std::time::Instant::now());
+            self.clipboard_read.record_cooldown(
+                (pending.capture.host_id, pending.capture.block.clone()),
+                now,
+            );
+        }
         if let Some(PanelKind::PairingSheet(sheet)) = panel.as_ref().map(|p| &p.kind) {
             self.forget_pairing_link(sheet.host, sheet.epoch);
         }
@@ -4235,6 +4460,10 @@ impl Workspace {
             self.cancel_open_prompt(None);
             return;
         }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(None);
+            return;
+        }
         if self.leave_folder_field() {
             return;
         }
@@ -4253,6 +4482,10 @@ impl Workspace {
     pub fn cancel_panel(&mut self, tx: &mut Tx) {
         if self.is_prompt_open() {
             self.cancel_open_prompt(Some(tx));
+            return;
+        }
+        if self.is_clipboard_read_open() {
+            self.deny_clipboard_read(Some(tx));
             return;
         }
         if self.leave_folder_field() {
@@ -4553,6 +4786,12 @@ impl Workspace {
                     return;
                 }
                 let save_shared = self.panel.as_ref().is_some_and(|p| p.save_shared);
+                // Hidden for other endpoints, so a choice made before the endpoint changed
+                // away from SSH is not saved.
+                let pause_retries = self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.pause_retries && p.edits_ssh_host());
                 let target = self.panel.as_ref().and_then(|p| p.target.clone());
                 let tab = self.panel.as_ref().and_then(|p| p.tab.clone());
                 let back = self.settings_back();
@@ -4617,9 +4856,11 @@ impl Workspace {
                     // Submitted by `submit_share`, which keeps its form open.
                     Form::ShareHost(_) => {}
                     Form::AddHost if save_shared => {
-                        if let Err(reason) =
-                            self.start_shared_add(values[0].clone(), values[1].clone())
-                        {
+                        if let Err(reason) = self.start_shared_add(
+                            values[0].clone(),
+                            values[1].clone(),
+                            pause_retries,
+                        ) {
                             self.notify(reason);
                         }
                     }
@@ -4629,6 +4870,7 @@ impl Workspace {
                             endpoint: values[1].clone(),
                             remote_control: false,
                             prompts: true,
+                            pause_retries,
                             collapsed: false,
                             shell: None,
                             shared: None,
@@ -4646,6 +4888,7 @@ impl Workspace {
                                 endpoint,
                                 remote_control: false,
                                 prompts: true,
+                                pause_retries,
                                 collapsed: false,
                                 shell: None,
                                 shared: None,
@@ -4664,14 +4907,24 @@ impl Workspace {
                                 host,
                                 values[0].clone(),
                                 values[1].clone(),
-                                shell,
-                                true,
+                                Some(super::shared_hosts::LocalEdit {
+                                    shell,
+                                    pause_retries,
+                                }),
                                 None,
                             ) {
                                 self.notify(reason);
                             }
                         } else {
+                            // A new endpoint gets a new connection, which starts with the
+                            // choice; otherwise the running one is told.
+                            if let Some(saved) = self.settings.hosts.get_mut(host)
+                                && saved.endpoint != values[1]
+                            {
+                                saved.pause_retries = pause_retries;
+                            }
                             self.edit_host(host, values[0].clone(), values[1].clone(), shell);
+                            self.set_pause_retries(host, pause_retries);
                         }
                     }
                 }

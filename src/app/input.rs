@@ -108,6 +108,8 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
     let term = s.active_terminal();
     let searching = s.panel.is_none() && term.is_some_and(|t| t.search.is_some());
     let has_selection = term.is_some_and(super::term::Term::has_selection);
+    let text_focused = tx.text_focused();
+    let find_focused = s.panel.is_none() && text_focused;
     let step = s.bindings.sequence.advance(map, input, |i| {
         let binding = &map.bindings[i].binding;
         if !in_mode && binding.mode.is_some() {
@@ -128,6 +130,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
             actions::Kind::Local(spec) => {
                 !global_only
                     || spec.global()
+                    || spec.name == "pane.paste" && find_focused
                     || searching && matches!(spec.name, "client.find.next" | "client.find.previous")
             }
             actions::Kind::Forward | actions::Kind::Server { .. } | actions::Kind::Home { .. } => {
@@ -162,6 +165,7 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
                 && !has_selection;
             let copy_block_selection = binding.action == "pane.paste"
                 && in_copy
+                && !text_focused
                 && candidate.chords.as_deref() == Some(&[COPY_BLOCK_CHORD]);
             // The winner still shadows lower bindings when the terminal or copy mode
             // handles its chord.
@@ -192,13 +196,18 @@ fn dispatch(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx, global_only: bool) ->
             }
             match actions::classify_in(&binding, scope) {
                 actions::Kind::Local(spec) => {
+                    let consumed = suppress_repeat || !spec.repeats();
+                    // A paste shortcut the text editor passed on belongs to the focused field.
+                    if spec.name == "pane.paste" && find_focused {
+                        s.bindings.consumed.insert(identity, consumed);
+                        tx.request_paste();
+                        return true;
+                    }
                     if s.in_copy_mode() && spec.blocked_in_copy_mode() {
                         s.bindings.consumed.insert(identity, true);
                         return true;
                     }
-                    s.bindings
-                        .consumed
-                        .insert(identity, suppress_repeat || !spec.repeats());
+                    s.bindings.consumed.insert(identity, consumed);
                     actions::run(
                         s,
                         &binding.action,

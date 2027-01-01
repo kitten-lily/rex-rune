@@ -11,7 +11,7 @@ use super::{
         select_row_with_notes, setting, setting_wide, stepper, theme_popup, unavailable,
     },
     theme::*,
-    widgets::{Pill, glyph},
+    widgets::{Pill, glyph, offline_word},
     workspace::Workspace,
 };
 use rex_rune::settings::{
@@ -141,6 +141,7 @@ fn appearance(s: &Workspace, percent: i32) -> El {
                 })
             }),
     ));
+    rows.push(super::font_smoothing::row(s));
     if super::platform::chrome::ROUND_WINDOW && s.own_frame {
         const LABEL: &str = "Rounded window corners";
         rows.push(setting(
@@ -990,7 +991,9 @@ fn host_card(s: &Workspace, i: usize, last: bool) -> El {
     if !connected {
         actions = actions
             .child(
-                text("Offline")
+                text(offline_word(&s.hosts[i].model, "Offline"))
+                    .key(format!("host-offline:{i}"))
+                    .help(s.hosts[i].model.status_line())
                     .font(medium(12.))
                     .color(rgb(warning_on_tint())),
             )

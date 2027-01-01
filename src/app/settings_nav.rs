@@ -84,7 +84,7 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
                 "active host connection version build process listeners tailscale tailnet sign in sign out members login pair pairing device qr"
             }
             SettingsSection::Terminal => {
-                "font shell text padding scroll speed wheel touchpad multiplier scrolling new tab working directory cwd home"
+                "font shell text padding scroll speed wheel touchpad multiplier scrolling new tab working directory cwd home permissions clipboard read access"
             }
             SettingsSection::Shortcuts => "keys keyboard bindings keymap hotkeys",
             SettingsSection::Integrations => {
@@ -118,6 +118,16 @@ fn match_system_control(label: &str, follow: bool) -> bool {
             .into_iter()
             .any(|slot| label == slot.label())
     }
+}
+
+/// Whether `label` is a light or dark terminal theme row that is not drawn now: Theme, where
+/// **Match system appearance** is chosen, brings them back.
+fn hidden_terminal_theme(label: &str, follow: bool) -> bool {
+    use super::appearance::TerminalSlot;
+    !follow
+        && [TerminalSlot::Light, TerminalSlot::Dark]
+            .into_iter()
+            .any(|slot| label == slot.label())
 }
 
 /// A page Back can return to, and how far down it was left.
@@ -539,6 +549,10 @@ fn search(index: &[Indexed], query: &str, ssh_available: bool) -> Vec<Hit> {
             && found.label == "Character spacing"
         {
             "spacing unit points percent"
+        } else if found.page == SettingsSection::Terminal
+            && found.label == super::appearance::TerminalSlot::Manual.label()
+        {
+            "match system appearance light dark automatic"
         } else if found.page == SettingsSection::Terminal && found.heading == "Tabs" {
             "cwd working directory folder path home custom inherit"
         } else {
@@ -687,10 +701,19 @@ impl Workspace {
         {
             "Match system appearance".to_owned()
         } else if hit.page == Page::Section(SettingsSection::Terminal)
+            && hidden_terminal_theme(&hit.label, self.settings.match_system_terminal_theme)
+        {
+            super::appearance::TerminalSlot::Manual.label().to_owned()
+        } else if hit.page == Page::Section(SettingsSection::Terminal)
             && hit.label == "Custom directory"
             && self.settings.terminal.new_tab_cwd != rex_rune::settings::terminal::NewTabCwd::Custom
         {
             "New tab working directory".to_owned()
+        } else if hit.page == Page::Section(SettingsSection::Terminal)
+            && hit.label == super::terminal_page::SHIFT_MIDDLE_CLICK
+            && !self.settings.terminal.primary_selection
+        {
+            super::terminal_page::PRIMARY_SELECTION.to_owned()
         } else {
             hit.label
         };

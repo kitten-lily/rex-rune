@@ -22,8 +22,10 @@ mod active_tab;
 pub mod activity;
 pub mod auto_close;
 mod batch;
+pub mod block_ui;
 mod claim;
 use batch::{declare_themes, query_activity};
+use block_ui::{BlockUiExt, terminal_request};
 pub mod clipboard;
 pub mod directory;
 pub mod downloads;
@@ -54,7 +56,10 @@ pub use focus_history::{
 };
 pub use view_fetch::ViewFetchOutcome;
 
-/// The label new tabs get. A tab that still has it shows its program's terminal title.
+/// What an untitled tab is called on this client until its program sets a terminal title.
+/// New tabs are created without a label, so the server gives them its own default and other
+/// Rex clients derive their titles too (#523). Versions through 0.24 sent this as the tab's
+/// label, so a tab that still carries it counts as untitled as well.
 pub const DEFAULT_TAB_LABEL: &str = "Shell";
 
 /// A session to create, with one tab holding one terminal.
@@ -277,7 +282,8 @@ impl Options {
 
     /// The session this launch creates on the active host, whose terminal starts `shell`.
     /// `--new` names the session, else `--title` does; `--title` names its tab, else the tab
-    /// gets [`DEFAULT_TAB_LABEL`], so it shows its program's terminal title.
+    /// is left unlabelled, so the server gives it its default label and every client shows
+    /// its program's terminal title.
     pub fn new_session(&self, shell: Option<String>) -> Option<NewSession> {
         if !self.creates_session() {
             return None;
@@ -285,7 +291,7 @@ impl Options {
         let title = self.title.clone().filter(|t| !t.trim().is_empty());
         Some(NewSession {
             label: self.new.clone().or_else(|| title.clone()),
-            tab_label: Some(title.unwrap_or_else(|| DEFAULT_TAB_LABEL.into())),
+            tab_label: title,
             shell,
             command: self.exec.clone(),
             cwd: self.dir.clone(),
@@ -430,6 +436,46 @@ pub mod perform;
 pub mod prompt;
 pub mod relay;
 
+/// Minimum chunk payload size required to send an OSC 52 clipboard reply.
+/// Prevents tiny advertised `max_message_bytes` values from turning a 1 MiB reply
+/// into hundreds of thousands of sequential writes that stall the host worker.
+const MIN_CLIPBOARD_REPLY_CHUNK_BYTES: usize = 1024;
+/// Maximum number of `com.superlogical.terminal.write` chunks permitted per reply.
+const MAX_CLIPBOARD_REPLY_CHUNKS: usize = 256;
+
+/// Authorization and pane-identity proof attached to [`Command::ClipboardReply`].
+/// Re-verified on the host worker immediately before EVERY chunk write so a queued
+/// or multi-chunk reply aborts cleanly on revocation, blur, reconnect, snapshot
+/// restore, pane replacement, or ownership loss.
+#[derive(Clone)]
+pub struct ClipboardReplyAuth {
+    pub control_epoch: u64,
+    pub stream_epoch: u64,
+    pub restore_generation: u64,
+    /// Must match the worker's live pane `Arc<Mutex<Model>>` by pointer identity.
+    pub terminal: std::sync::Weak<Mutex<Model>>,
+    /// Must match `HostModel::window_focus` (focused + same focus generation).
+    pub focus_generation: u64,
+    /// Revoked immediately by the UI (`store(false, Release)`) on policy change to Deny,
+    /// window blur, pane close, or host/session switch.
+    pub authorized: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reply payload for an OSC 52 clipboard read query.
+/// Do not derive `Debug`: clipboard contents may be sensitive.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipboardPayload(String);
+
+impl ClipboardPayload {
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub enum Command {
     /// Local receipt carried beside a reset input, never serialized on the wire.
     EchoReset(Box<(Command, InputReceipt)>),
@@ -464,6 +510,12 @@ pub enum Command {
     Reset,
     /// `terminal.clear`: the screen and scrollback cleared, the current line kept.
     Clear,
+    /// Reply to a live OSC 52 clipboard read query via `com.superlogical.terminal.write`.
+    /// Scoped to `auth`, never claims ownership, never retried, and never logged.
+    ClipboardReply {
+        auth: ClipboardReplyAuth,
+        payload: ClipboardPayload,
+    },
 }
 
 impl Command {
@@ -653,6 +705,16 @@ pub struct Model {
     /// Columns and rows already sent for this pane by `bring_up`, so `Term::resize_if_owner`
     /// skips a duplicate matching resize on first layout.
     pub seeded_size: Option<(u16, u16)>,
+    /// Latest live post-snapshot OSC 52 clipboard read query, taken once by the UI.
+    pub clipboard_read: Option<crate::terminal::osc52::Osc52Query>,
+    /// Made by Rex's own terminal creator, set once when the pane starts. False for a plugin
+    /// block that presents a terminal: it never gets clipboard reads, uploads or local echo.
+    pub terminal_creator: bool,
+    /// The view says the block can't take calls or input right now. An open stream is kept
+    /// and nothing is sent until the view says it is back.
+    pub unavailable: bool,
+    /// Told when `unavailable` clears, so a pane without a stream connects at once.
+    pub available_again: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone)]
@@ -825,6 +887,9 @@ pub struct HostModel {
     pub foreground_window: Option<String>,
     pub connected: bool,
     pub status: String,
+    /// The worker is not connected and stays that way until asked (`AutoRetry`). `status`
+    /// keeps the last failure, and is empty when nothing was tried yet.
+    pub retries_paused: bool,
     pub notice: Option<String>,
     pub client_id: String,
     pub keymap: Option<Arc<keymap::Snapshot>>,
@@ -963,6 +1028,24 @@ pub struct HostModel {
     pub program_resume_unsupported: bool,
 }
 impl HostModel {
+    /// Whether the host is offline and waits for a person's Retry (#506).
+    pub fn awaits_retry(&self) -> bool {
+        self.retries_paused && !self.connected
+    }
+
+    /// The connection status as a sentence: `status`, or that nothing happens until Retry,
+    /// with the last failure if there was one.
+    pub fn status_line(&self) -> String {
+        if !self.awaits_retry() {
+            return self.status.clone();
+        }
+        let hint = "Automatic retries paused. Press Retry to connect.";
+        match self.status.strip_prefix("Disconnected · ") {
+            Some(why) if !why.is_empty() => format!("{hint} Last error: {why}"),
+            _ => hint.into(),
+        }
+    }
+
     /// Record a block's owner (none when nobody owns it), in its session's view and its pane.
     fn set_owner(&mut self, block: &str, owner: Option<&str>) {
         for view in self.views.values_mut() {
@@ -981,6 +1064,30 @@ impl HostModel {
         }
     }
 
+    /// `block` as `session`'s current view describes it.
+    pub fn view_block(&self, session: &str, block: &str) -> Option<&session::LayerBlock> {
+        self.views
+            .get(session)?
+            .windows
+            .iter()
+            .flat_map(|w| &w.layers)
+            .flat_map(|l| &l.blocks)
+            .find(|b| b.block_id.as_deref() == Some(block))
+    }
+
+    /// Whether `block` was made by Rex's own terminal creator. False for a block the view
+    /// does not have.
+    pub fn is_terminal_creator(&self, session: &str, block: &str) -> bool {
+        self.view_block(session, block)
+            .is_some_and(BlockUiExt::is_terminal_creator)
+    }
+
+    /// Whether the view says `block` can't take calls right now.
+    fn holds_calls(&self, session: &str, block: &str) -> bool {
+        self.view_block(session, block)
+            .is_some_and(|b| !b.takes_calls())
+    }
+
     /// Whether this client owns `block` in `session`'s current view.
     fn owns(&self, session: &str, block: &str) -> bool {
         self.views.get(session).is_some_and(|view| {
@@ -993,16 +1100,11 @@ impl HostModel {
         })
     }
 
-    /// Whether Rex applies this client's theme to `block` at once: this client owns it, or
-    /// nobody does.
+    /// Whether Rex applies this client's theme to `block` at once: it takes calls, and this
+    /// client owns it or nobody does.
     fn themable(&self, session: &str, block: &str) -> bool {
-        self.views.get(session).is_some_and(|view| {
-            view.windows
-                .iter()
-                .flat_map(|w| &w.layers)
-                .flat_map(|l| &l.blocks)
-                .find(|b| b.block_id.as_deref() == Some(block))
-                .is_some_and(|b| b.owner.as_deref().is_none_or(|o| o == self.client_id))
+        self.view_block(session, block).is_some_and(|b| {
+            b.takes_calls() && b.owner.as_deref().is_none_or(|o| o == self.client_id)
         })
     }
 
@@ -1607,6 +1709,9 @@ pub enum HostCommand {
         wake_auth_retry: bool,
     },
     Reconnect,
+    /// Pause or resume automatic retries of an `ssh://` host (#506); other hosts ignore it.
+    /// Pausing keeps a live connection. Resuming connects at once if the host is waiting.
+    PauseRetries(bool),
     /// The terminal theme to declare from now on, also while disconnected; none declares
     /// nothing (Follow server).
     Theme(Option<SetTheme>),
@@ -1671,7 +1776,11 @@ struct ControlState {
     fetch_stale: HashSet<String>,
     /// Last attempted declaration per block, including inconclusive replies.
     themed: HashMap<String, SetTheme>,
+    /// Whether Rex's own terminals take a theme. A plugin's answer says nothing about it.
     theme_set_supported: Option<bool>,
+    /// Blocks the view says are back after they could not take calls. Their size and theme
+    /// are sent again: the program behind them may be a new one.
+    recovered: HashSet<String>,
     // This pool is scoped to the terminal data ref and subprotocol; other sources
     // are filtered out before insertion. It lives only as long as this control socket.
     tickets: HashMap<(String, String), PendingTicket>,
@@ -1763,6 +1872,7 @@ impl ControlState {
         self.status_failed.remove(block);
         self.report_seqs.remove(block);
         self.themed.remove(block);
+        self.recovered.remove(block);
         self.tickets.retain(|(_, b), _| b != block);
         self.ports_seq.remove(block);
         self.ports_reads.cancel_block(block);
@@ -1980,6 +2090,7 @@ impl Shared {
                 if !connected {
                     pane.early_ticket = None;
                     pane.seeded_size = None;
+                    pane.clipboard_read = None;
                 } else {
                     pane.control_epoch = epoch;
                 }
@@ -2008,6 +2119,9 @@ impl PaneShared {
             if !connected || !m.connected {
                 m.stream_epoch += 1;
                 m.input_acks.disconnect();
+            }
+            if !connected {
+                m.clipboard_read = None;
             }
             m.connected = connected;
         });
@@ -2042,6 +2156,9 @@ struct PaneWorker {
     commands: flume::Sender<DataCommand>,
     task: tokio::task::JoinHandle<()>,
     size: Option<(u16, u16, u16, u16)>,
+    /// Made by the terminal creator, so its standard methods use that creator's full names.
+    /// Plugin terminal-UI blocks answer them through `block.method` instead.
+    terminal_creator: bool,
 }
 impl Drop for PaneWorker {
     fn drop(&mut self) {
@@ -2179,6 +2296,7 @@ impl HostConnection {
             ssh_auth_sock,
             false,
             transport::DialContext::direct(),
+            AutoRetry::On,
         )
     }
 
@@ -2195,10 +2313,12 @@ impl HostConnection {
         prompts_enabled: bool,
         // How the host's connections are dialed; `DialContext::direct()` never uses a relay.
         dial: transport::DialContext,
+        auto_retry: AutoRetry,
     ) -> Self {
         Self::spawn_internal(
             endpoint,
             Startup {
+                auto_retry,
                 preferred,
                 create,
                 block,
@@ -2232,6 +2352,7 @@ impl HostConnection {
         Self::spawn_internal(
             endpoint,
             Startup {
+                auto_retry: AutoRetry::On,
                 preferred,
                 create,
                 block,
@@ -2356,8 +2477,24 @@ async fn request(control: &mut Client, method: &str, mut payload: Value) -> Resu
 }
 
 /// Read on the server, not this machine or an OSC 7 cache. Bound the optional read so a
-/// missing/unsupported process query cannot hold up creation indefinitely.
-async fn shell_dir_of(control: &mut Client, session: &str, block: &str) -> Option<String> {
+/// missing/unsupported process query cannot hold up creation indefinitely. A plugin block has
+/// no shell to ask about, and Rex holds or refuses a call to a block that is down. A block the
+/// view does not have yet, such as one just created, is still asked.
+async fn shell_dir_of(
+    control: &mut Client,
+    shared: &Shared,
+    session: &str,
+    block: &str,
+) -> Option<String> {
+    let has_shell = shared
+        .model
+        .lock()
+        .expect("host model")
+        .view_block(session, block)
+        .is_none_or(|b| b.is_terminal_creator() && b.takes_calls());
+    if !has_shell {
+        return None;
+    }
     let method = format!("{}.process", activity::TERMINAL);
     let args = json!({"session_id":session,"block_id":block,"args":{}});
     let reply = tokio::time::timeout(Duration::from_secs(1), control.call_raw(&method, args));
@@ -2413,17 +2550,18 @@ fn replace_view(
             if old.revision > view.revision {
                 return;
             }
-            let previous: HashSet<_> = view_blocks(old).collect();
-            let current: HashSet<_> = view_blocks(&view).collect();
+            let previous: HashSet<_> = terminal_ui_blocks(old).collect();
+            let current: HashSet<_> = terminal_ui_blocks(&view).collect();
             let gone: Vec<_> = previous.difference(&current).cloned().collect();
-            added = current.difference(&previous).cloned().collect();
+            let previous_ports: HashSet<_> = view_blocks(old).collect();
+            let current_ports: HashSet<_> = view_blocks(&view).collect();
+            added = current_ports.difference(&previous_ports).cloned().collect();
             for block in gone {
                 // A window transferred to another session takes its blocks along: they
                 // left this view but are not closed, so keep what is known about them.
-                if m.views
-                    .iter()
-                    .any(|(other, view)| other != id && view_blocks(view).any(|b| b == block))
-                {
+                if m.views.iter().any(|(other, view)| {
+                    other != id && terminal_ui_blocks(view).any(|b| b == block)
+                }) {
                     continue;
                 }
                 // An undoable close removes the block from the view and ends its stream
@@ -2432,6 +2570,14 @@ fn replace_view(
                 sweep.cancel_block(&block);
                 state.forget_block(&block);
                 m.forget_block(&block);
+            }
+        }
+        for block in view_all_blocks(&view).filter(|b| b.takes_calls()) {
+            if let Some(block) = &block.block_id
+                && m.holds_calls(id, block)
+            {
+                state.themed.remove(block);
+                state.recovered.insert(block.clone());
             }
         }
         state.pending_tab_changes.remove(id);
@@ -2464,8 +2610,13 @@ fn apply_view_to_model(m: &mut HostModel, id: &str, view: session::ViewResponse)
         .flat_map(|l| &l.blocks)
     {
         if let Some(connection) = block.block_id.as_ref().and_then(|id| m.terminals.get(id)) {
-            connection.model.lock().expect("terminal model").owner =
-                block.owner.as_deref() == Some(&m.client_id);
+            let mut pane = connection.model.lock().expect("terminal model");
+            pane.owner = block.owner.as_deref() == Some(&m.client_id);
+            let unavailable = !block.takes_calls();
+            if pane.unavailable && !unavailable {
+                pane.available_again.notify_one();
+            }
+            pane.unavailable = unavailable;
         }
     }
     m.views.insert(id.into(), view);
@@ -2613,7 +2764,7 @@ async fn list_within(
             let blocks: Vec<String> = m
                 .views
                 .remove(&id)
-                .map(|view| view_blocks(&view).collect())
+                .map(|view| terminal_ui_blocks(&view).collect())
                 .unwrap_or_default();
             for block in &blocks {
                 m.forget_block(block);
@@ -2656,7 +2807,7 @@ fn reconcile(
                         .iter()
                         .flat_map(|w| &w.layers)
                         .flat_map(|l| &l.blocks)
-                        .any(|b| b.block_id.as_ref() == Some(id))
+                        .any(|b| b.block_id.as_ref() == Some(id) && b.may_be_terminal_ui())
                 })
         })
         .map(|(id, _)| id.clone())
@@ -2682,7 +2833,7 @@ fn reconcile(
                 let Some(id) = &block.block_id else {
                     continue;
                 };
-                if block.creator_name.as_deref() != Some("com.superlogical.terminal") {
+                if !block.may_be_terminal_ui() {
                     continue;
                 }
                 if !crate::layout::block_visible(window, layer, id) {
@@ -2723,6 +2874,10 @@ fn reconcile(
             }
             None => {}
         }
+        // Nothing to connect to until the block is back; the pane says why meanwhile.
+        if !block.takes_calls() {
+            continue;
+        }
         let seeded = model.early_sizes.get(&id).copied();
         let state = Arc::new(Mutex::new(Model {
             rtt: model.rtt.clone(),
@@ -2736,6 +2891,7 @@ fn reconcile(
             opening_since: Some(Instant::now()),
             early_ticket: model.early_tickets.get(&id).cloned(),
             seeded_size: seeded.map(|(cols, rows, _, _)| (cols, rows)),
+            terminal_creator: block.is_terminal_creator(),
             ..Default::default()
         }));
         shared.update(|m| {
@@ -2773,6 +2929,7 @@ fn reconcile(
                 commands,
                 task,
                 size: seeded,
+                terminal_creator: block.is_terminal_creator(),
             },
         );
     }
@@ -2921,12 +3078,30 @@ fn next_slot_attach(m: &HostModel, state: &ControlState) -> Option<String> {
         .cloned()
 }
 
+/// Blocks made by the terminal creator. Their methods and events carry terminal-only
+/// features (activity, ports, Program Resume, clipboard copies, titles), so those features
+/// keep this narrower list while terminal rendering uses [`terminal_ui_blocks`].
 fn view_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
     view.windows
         .iter()
         .flat_map(|w| &w.layers)
         .flat_map(|l| &l.blocks)
         .filter(|b| b.creator_name.as_deref() == Some(activity::TERMINAL))
+        .filter_map(|b| b.block_id.clone())
+}
+
+fn view_all_blocks(view: &session::ViewResponse) -> impl Iterator<Item = &session::LayerBlock> {
+    view.windows
+        .iter()
+        .flat_map(|w| &w.layers)
+        .flat_map(|l| &l.blocks)
+}
+
+/// Every block in the view a pane may hold a terminal for, including plugin blocks and those
+/// that are down.
+fn terminal_ui_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
+    view_all_blocks(view)
+        .filter(|b| b.may_be_terminal_ui())
         .filter_map(|b| b.block_id.clone())
 }
 
@@ -2950,7 +3125,7 @@ fn remove_session(
         m.sessions.retain(|s| s.session_id != id);
         m.background_views.remove(id);
         if let Some(view) = m.views.remove(id) {
-            for block in view_blocks(&view) {
+            for block in terminal_ui_blocks(&view) {
                 m.forget_block(&block);
                 forgotten.push(block);
             }
@@ -3182,7 +3357,7 @@ async fn handle_event(
                         let blocks: Vec<String> = m
                             .views
                             .get(id)
-                            .map(|v| view_blocks(v).collect())
+                            .map(|v| terminal_ui_blocks(v).collect())
                             .unwrap_or_default();
                         (has_view || m.selected.as_deref() == Some(id), blocks)
                     };
@@ -3198,7 +3373,7 @@ async fn handle_event(
                                     .expect("host model")
                                     .views
                                     .get(id)
-                                    .map(|v| view_blocks(v).collect())
+                                    .map(|v| terminal_ui_blocks(v).collect())
                                     .unwrap_or_default();
                                 forget.extend(new_blocks);
                             }
@@ -3311,6 +3486,20 @@ async fn handle_event(
                     m.forget_block(block);
                 });
             }
+            if let Some(id) = event.session_id.as_deref()
+                && shared
+                    .model
+                    .lock()
+                    .expect("host model")
+                    .views
+                    .contains_key(id)
+            {
+                refresh_for_event(control, shared, state, sweep, id).await?;
+            }
+        }
+        // A plugin went down or came back. A block that is back may list other interfaces,
+        // which the event leaves out, so the view is read again.
+        "block_availability_changed" => {
             if let Some(id) = event.session_id.as_deref()
                 && shared
                     .model
@@ -3435,8 +3624,34 @@ async fn handle_event(
     Ok(())
 }
 
+/// Whether a host worker connects to an `ssh://` host again on its own (#506). Every other
+/// endpoint always does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoRetry {
+    #[default]
+    On,
+    /// Connect once now, then only when asked.
+    Paused,
+    /// Do not connect until asked.
+    PausedUntilAsked,
+}
+
+/// Why a host worker's attempt ended without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptEnd {
+    /// The worker is done.
+    Quit,
+    /// Nothing was tried: the host waits until asked.
+    Held,
+    /// A person asked to connect again.
+    Reconnect,
+    /// This client stopped the server, which asks for no new connection.
+    Stopped,
+}
+
 /// What a host connection starts with.
 struct Startup {
+    auto_retry: AutoRetry,
     label: String,
     preferred: Option<String>,
     create: Option<NewSession>,
@@ -3462,6 +3677,7 @@ async fn run_host(
 ) -> Result<()> {
     let mut forwards = forwards::ForwardManager::new(&configured, &startup, shared);
     let Startup {
+        auto_retry,
         mut preferred,
         mut create,
         block: mut initial_block,
@@ -3490,6 +3706,9 @@ async fn run_host(
     // fresh one, and its end is a disconnect like any other.
     let ssh = crate::ssh::Target::parse(&configured)?;
     let mut tunnel: Option<crate::ssh::Tunnel> = None;
+    // Only an ssh:// host can wait for a person: each attempt there may prompt a hardware key.
+    let mut paused = ssh.is_some() && auto_retry != AutoRetry::On;
+    let mut hold = ssh.is_some() && auto_retry == AutoRetry::PausedUntilAsked;
     // A saved tailnet host waiting to reconnect tries again as soon as this computer's Rex
     // server offers a route to it, even one offered while the failed attempt was under way.
     let mut relay = shared
@@ -3501,7 +3720,12 @@ async fn run_host(
         if let Some(relay) = &mut relay {
             relay.borrow_and_update();
         }
-        let result: Result<bool> = async {
+        let held = std::mem::take(&mut hold);
+        if !held {
+            shared.update_if(|m| std::mem::take(&mut m.retries_paused));
+        }
+        let result: Result<AttemptEnd> = async {
+            if held { return Ok(AttemptEnd::Held); }
             let endpoint = match &ssh {
                 Some(target) => {
                     shared.status("Connecting over SSH…", false);
@@ -3530,11 +3754,14 @@ async fn run_host(
                         tokio::select! {
                             result = &mut opening => break result?,
                             command = commands.recv_async(), if forwards.has_jobs() => {
-                                let Ok(command) = command else { return Ok(true) };
-                                if matches!(command, HostCommand::Shutdown) { return Ok(true); }
-                                if !forwards.handle(&command) {
-                                    deferred_commands.push_back(command);
+                                let Ok(command) = command else { return Ok(AttemptEnd::Quit) };
+                                if matches!(command, HostCommand::Shutdown) { return Ok(AttemptEnd::Quit); }
+                                if forwards.handle(&command) { continue; }
+                                if let HostCommand::PauseRetries(pause) = command {
+                                    paused = pause && ssh.is_some();
+                                    continue;
                                 }
+                                deferred_commands.push_back(command);
                             }
                         }
                     };
@@ -3735,8 +3962,29 @@ async fn run_host(
             state.prune(&shared.model.lock().expect("host model"));
             shared.update(|m| m.ssh_problem = None);
             shared.status("Connected", true);
+            // A paused host gets one attempt per request, and Retry pressed again while this
+            // one was connecting asked for it. The rest keeps its order.
+            if ssh.is_some() {
+                let queued: Vec<_> = deferred_commands.drain(..).chain(commands.try_iter()).collect();
+                for command in queued {
+                    if forwards.handle(&command) { continue; }
+                    match command {
+                        HostCommand::Shutdown => {
+                            let _ = control.close().await;
+                            return Ok(AttemptEnd::Quit);
+                        }
+                        HostCommand::PauseRetries(pause) => paused = pause,
+                        HostCommand::Reconnect if paused => {}
+                        command => deferred_commands.push_back(command),
+                    }
+                }
+                if paused {
+                    deferred_commands.retain(|command| !matches!(command, HostCommand::Reconnect));
+                }
+            }
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
-            replay_sizes(&mut control, shared, &mut workers).await?;
+            replay_sizes(&mut control, shared, &mut workers, None).await?;
+            state.recovered.clear();
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
             declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
             query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
@@ -3767,6 +4015,10 @@ async fn run_host(
                     auto_close.start(&mut control, shared).await?;
                 }
                 if metadata_due && !exclusive && inputs.in_flight() == 0 {
+                    if !state.recovered.is_empty() {
+                        let recovered = std::mem::take(&mut state.recovered);
+                        replay_sizes(&mut control, shared, &mut workers, Some(&recovered)).await?;
+                    }
                     declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
                     query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
                     metadata_due = false;
@@ -4160,10 +4412,15 @@ async fn run_host(
                     } => {
                         // Closing is best effort: the Shutdown is spent, so a server already
                         // gone must not send the worker into a reconnect.
-                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(true); };
-                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(true); }
+                        let Ok(mut command) = command else { let _ = control.close().await; return Ok(AttemptEnd::Quit); };
+                        if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(AttemptEnd::Quit); }
                         if forwards.handle(&command) { continue; }
-                        if matches!(command, HostCommand::Reconnect) { return Ok(false); }
+                        // Never behind an input fence, which a later Reconnect passes.
+                        if let HostCommand::PauseRetries(pause) = command {
+                            paused = pause && ssh.is_some();
+                            continue;
+                        }
+                        if matches!(command, HostCommand::Reconnect) { return Ok(AttemptEnd::Reconnect); }
                         if let HostCommand::Prompts(enabled) = command {
                             prompts_enabled = enabled;
                             state.prompts_enabled = enabled;
@@ -4372,7 +4629,7 @@ async fn run_host(
                                     });
                                     // The API replies before shutdown and asks the caller to close.
                                     let _ = control.close().await;
-                                    return Ok(false);
+                                    return Ok(AttemptEnd::Stopped);
                                 }
                                 Err(error) => {
                                     let api = error.downcast_ref::<rexrs::Error>().and_then(|e| e.api());
@@ -4648,6 +4905,12 @@ async fn run_host(
                                 &mut deferred_commands,
                                 &commands,
                             );
+                            // The scan can stop at a pause, which must not wait behind a fence.
+                            if let Some(&HostCommand::PauseRetries(pause)) = deferred_commands.back() {
+                                forwards.handle(&HostCommand::PauseRetries(pause));
+                                paused = pause && ssh.is_some();
+                                deferred_commands.pop_back();
+                            }
                         }
                         let navigation = match &command { HostCommand::Navigate { id, .. } => Some(*id), _ => None };
                         let outcome = handle_command(
@@ -4705,9 +4968,16 @@ async fn run_host(
             }
         }.await;
         tunnel = None;
+        // The same for an attempt that failed before it connected: what is queued by now was
+        // asked for while it ran.
+        let mut during_attempt = if !held && !shared.model.lock().expect("host model").connected {
+            deferred_commands.len() + commands.len()
+        } else {
+            0
+        };
         tailscale::connection_lost(shared);
         pairing::connection_lost(shared);
-        if matches!(result, Ok(true)) {
+        if matches!(result, Ok(AttemptEnd::Quit)) {
             deferred_commands.clear();
             shared.update(|m| {
                 m.prompt_events.clear();
@@ -4725,9 +4995,12 @@ async fn run_host(
                 .as_ref()
                 .err()
                 .and_then(crate::ssh::Problem::from_error);
+            m.retries_paused = paused && !matches!(result, Ok(AttemptEnd::Reconnect));
         });
         shared.status(
-            match result {
+            match &result {
+                Ok(AttemptEnd::Held) => String::new(),
+                Ok(AttemptEnd::Stopped) if paused => String::new(),
                 Err(e) => format!("Disconnected · {e:#}"),
                 _ => "Reconnecting…".into(),
             },
@@ -4742,7 +5015,8 @@ async fn run_host(
         {
             retain_visible_workers(shared, &mut workers, &HashSet::new());
         }
-        let mut retry_now = false;
+        // A paused host asked to reconnect while it was connected makes its one attempt now.
+        let mut retry_now = paused && matches!(result, Ok(AttemptEnd::Reconnect));
         let mut delay = None;
         loop {
             // Settle the older, deferred work before reading newer commands or starting
@@ -4755,14 +5029,15 @@ async fn run_host(
                 };
                 (command, false)
             } else {
-                let delay = delay.get_or_insert_with(|| {
+                if !paused && delay.is_none() {
                     retry += 1;
-                    Box::pin(tokio::time::sleep(Duration::from_secs(
+                    delay = Some(Box::pin(tokio::time::sleep(Duration::from_secs(
                         (1_u64 << retry.min(3)).min(8),
-                    )))
-                });
+                    ))));
+                }
                 tokio::select! {
-                    _ = delay => {
+                    // No timer runs while paused: only a command ends the wait.
+                    Some(()) = async { delay.as_mut()?.await; Some(()) } => {
                         retry_now = true;
                         continue;
                     }
@@ -4785,12 +5060,25 @@ async fn run_host(
                     }
                 }
             };
+            let asked_during_attempt = during_attempt > 0;
+            during_attempt = during_attempt.saturating_sub(1);
             if forwards.handle(&command) {
                 continue;
             }
             match command {
                 HostCommand::Shutdown => return Ok(()),
+                HostCommand::Reconnect if paused && asked_during_attempt => {}
                 HostCommand::Reconnect => retry_now = true,
+                HostCommand::PauseRetries(pause) => {
+                    let pause = pause && ssh.is_some();
+                    if pause != paused {
+                        paused = pause;
+                        delay = None;
+                        retry = 0;
+                        retry_now = !pause;
+                        shared.update(|m| m.retries_paused = pause);
+                    }
+                }
                 HostCommand::Select(id) | HostCommand::RestoreSelected(id) => {
                     // Shown now, attached on reconnect: a later wake must not bring back the
                     // selection this replaced.
@@ -4814,6 +5102,7 @@ async fn run_host(
                     ssh_auth_sock = socket;
                     if in_backoff
                         && wake_auth_retry
+                        && !paused
                         && ssh.is_some()
                         && shared.model.lock().expect("host model").ssh_problem
                             == Some(crate::ssh::Problem::AuthFailed)
@@ -4970,6 +5259,10 @@ fn dispatch_disconnected_terminal(
     command: Command,
     in_backoff: bool,
 ) -> bool {
+    if matches!(command.untracked(), Command::ClipboardReply { .. }) {
+        // Stale or disconnected clipboard replies are silently dropped and never retried.
+        return true;
+    }
     if in_backoff {
         if let Command::Selection(input) = command {
             if let Some(worker) = workers.get(block).filter(|w| w.session == session) {
@@ -5025,6 +5318,14 @@ async fn upload(
     if files.is_empty() {
         return Ok(());
     }
+    anyhow::ensure!(
+        shared
+            .model
+            .lock()
+            .expect("host model")
+            .is_terminal_creator(session, block),
+        "this pane is not a terminal"
+    );
     anyhow::ensure!(
         control.welcome().api_revision >= upload::MIN_API_REVISION,
         "this host's Rex server is too old to receive files; update Rex there"
@@ -5347,7 +5648,8 @@ fn has_opening_panes(
     };
     window.layers.iter().any(|layer| {
         layer.blocks.iter().any(|b| {
-            b.creator_name.as_deref() == Some("com.superlogical.terminal")
+            b.is_terminal_ui()
+                && b.takes_calls()
                 && b.block_id.as_deref().is_some_and(|id| {
                     crate::layout::block_visible(window, layer, id) && !workers.contains_key(id)
                 })
@@ -5408,7 +5710,7 @@ async fn bring_up(
         focus_generation,
         size,
     } = arrival;
-    let (epoch, client_id, window_id, claim, blocks, already_ours, lone_tiled) = {
+    let (epoch, client_id, window_id, claim, blocks, already_ours, plugin_blocks, lone_tiled) = {
         let m = shared.model.lock().expect("host model");
         // Re-check live window focus right before claiming/resizing, and never take ownership
         // in experimental workspace-slot mode.
@@ -5426,6 +5728,7 @@ async fn bring_up(
         let mut sole_tiled_unzoomed = !crate::layout::any_zoomed(window);
         let mut blocks = Vec::new();
         let mut already_ours = Vec::new();
+        let mut plugin_blocks = HashSet::new();
         for layer in &window.layers {
             for b in &layer.blocks {
                 let Some(id) = b.block_id.as_ref() else {
@@ -5438,10 +5741,11 @@ async fn bring_up(
                 if layer.kind != "tiled" {
                     sole_tiled_unzoomed = false;
                 }
-                if b.creator_name.as_deref() == Some("com.superlogical.terminal")
-                    && !workers.contains_key(id)
-                {
+                if b.is_terminal_ui() && b.takes_calls() && !workers.contains_key(id) {
                     let ours = b.owner.as_deref().is_none_or(|o| o == m.client_id);
+                    if !b.is_terminal_creator() {
+                        plugin_blocks.insert(id.to_owned());
+                    }
                     blocks.push(id.clone());
                     already_ours.push(ours);
                 }
@@ -5454,6 +5758,7 @@ async fn bring_up(
             claim,
             blocks,
             already_ours,
+            plugin_blocks,
             visible_total == 1 && sole_tiled_unzoomed,
         )
     };
@@ -5482,11 +5787,14 @@ async fn bring_up(
         && let (Some((cols, rows, w, h)), [block]) = (size, blocks.as_slice())
     {
         let args = json!({"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h});
-        pipe.detach(
-            "com.superlogical.terminal.resize",
-            json!({"session_id":session,"block_id":block,"args":args}),
-        )
-        .await?;
+        let (method, payload) = terminal_request(
+            session,
+            block,
+            "resize",
+            args,
+            !plugin_blocks.contains(block),
+        );
+        pipe.detach(&method, payload).await?;
         sized = Some((block.clone(), (cols, rows, w, h)));
     }
     let mut themes = Vec::new();
@@ -5508,8 +5816,15 @@ async fn bring_up(
             if state.themed.get(block) == Some(theme) {
                 continue;
             }
-            let request = theme.clone().on(session.to_owned(), block.clone());
-            themes.push((block, *ours, pipe.detach(SetTheme::NAME, request).await?));
+            let args = serde_json::to_value(theme).context("terminal theme request")?;
+            let (method, payload) = terminal_request(
+                session,
+                block,
+                "set_theme",
+                args,
+                !plugin_blocks.contains(block),
+            );
+            themes.push((block, *ours, pipe.detach(&method, payload).await?));
         }
     }
     let connect = |block: &str| json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL});
@@ -5612,13 +5927,23 @@ async fn bring_up(
             .map(|text| transport::detached_result::<serde_json::Map<String, Value>>(&text))
         {
             Some(Ok(_)) => {
-                state.theme_set_supported = Some(true);
+                if !plugin_blocks.contains(block) {
+                    state.theme_set_supported = Some(true);
+                }
                 if ours || owned_after.contains(block) {
                     shared.update(|m| m.theme_declared = true);
                     state
                         .themed
                         .insert(block.clone(), theme.expect("themed").clone());
                 }
+            }
+            Some(Err(rexrs::Error::Api(
+                rexrs::ApiError::MethodNotFound { .. } | rexrs::ApiError::NotSupported { .. },
+            ))) if plugin_blocks.contains(block) => {
+                // The plugin's own answer: not asked again, and no word on real terminals.
+                state
+                    .themed
+                    .insert(block.clone(), theme.expect("themed").clone());
             }
             Some(Err(rexrs::Error::Api(
                 rexrs::ApiError::MethodNotFound { .. } | rexrs::ApiError::NotSupported { .. },
@@ -6057,7 +6382,7 @@ async fn handle_command(
                             .iter()
                             .flat_map(|w| &w.layers)
                             .flat_map(|l| &l.blocks)
-                            .any(|b| b.creator_name.as_deref() == Some("com.superlogical.terminal"))
+                            .any(|b| b.is_terminal_ui() && b.takes_calls())
                     })
                 };
                 if terminal {
@@ -6173,7 +6498,6 @@ async fn handle_command(
             state.attach_restored_selection = false;
             let new = NewSession {
                 label: label.filter(|l| !l.trim().is_empty()),
-                tab_label: Some(DEFAULT_TAB_LABEL.into()),
                 shell,
                 ..Default::default()
             };
@@ -6316,7 +6640,7 @@ async fn handle_command(
                 .as_str()
                 .context("new terminal session")?
                 .to_owned();
-            if let Some(dir) = shell_dir_of(control, &session, &cwd_from).await {
+            if let Some(dir) = shell_dir_of(control, shared, &session, &cwd_from).await {
                 crate::layout::with_cwd(&mut payload["layout"], &dir);
             }
             let chosen = tab_choice(shared, &method, &payload);
@@ -6342,6 +6666,16 @@ async fn handle_command(
                     .is_some_and(|worker| worker.session == session)
             {
                 let _ = reply.send(Err("Terminal is no longer visible".into()));
+                return Ok(CommandEffect::None);
+            }
+            // The pane waits for the view to say the block is back.
+            if shared
+                .model
+                .lock()
+                .expect("host model")
+                .holds_calls(&session, &block)
+            {
+                let _ = reply.send(Err("Block is unavailable".into()));
                 return Ok(CommandEffect::None);
             }
             state.prune(&shared.model.lock().expect("host model"));
@@ -6379,6 +6713,29 @@ async fn handle_command(
                 }
                 command => (command, None),
             };
+            // A call to a block that is down fails or waits, and Reconnect would drop a stream
+            // that may still be good. The last size is kept for when it is back.
+            if shared
+                .model
+                .lock()
+                .expect("host model")
+                .holds_calls(&session, &block)
+            {
+                match command {
+                    Command::Resize(cols, rows, w, h) => {
+                        worker.size = Some((cols, rows, w, h));
+                        return Ok(CommandEffect::None);
+                    }
+                    Command::Selection(_)
+                    | Command::CopyMode(_)
+                    | Command::Scroll(_)
+                    | Command::Search(_)
+                    | Command::SearchStep(_)
+                    | Command::PromptStep(_)
+                    | Command::CursorStyle(_) => {}
+                    _ => return Ok(CommandEffect::None),
+                }
+            }
             match command {
                 Command::Selection(input) => {
                     let _ = worker.commands.send(DataCommand::Selection(input));
@@ -6390,7 +6747,14 @@ async fn handle_command(
                 }
                 Command::Resize(cols, rows, w, h) => {
                     worker.size = Some((cols, rows, w, h));
-                    resize(control, &session, &block, cols, rows, w, h).await?;
+                    resize(
+                        control,
+                        &session,
+                        &block,
+                        (cols, rows, w, h),
+                        worker.terminal_creator,
+                    )
+                    .await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
@@ -6423,21 +6787,103 @@ async fn handle_command(
                 // Neither is input: the block is not claimed. A refusal becomes the host's
                 // notice and a transport failure reconnects; either way it is not sent again.
                 verb @ (Command::Reset | Command::Clear) => {
-                    let method = match verb {
-                        Command::Reset => "com.superlogical.terminal.reset",
-                        _ => "com.superlogical.terminal.clear",
+                    let short = match verb {
+                        Command::Reset => "reset",
+                        _ => "clear",
                     };
-                    request(
-                        control,
-                        method,
-                        json!({"session_id":session,"block_id":block,"args":{}}),
-                    )
-                    .await?;
+                    let (method, payload) = terminal_request(
+                        &session,
+                        &block,
+                        short,
+                        json!({}),
+                        worker.terminal_creator,
+                    );
+                    request(control, &method, payload).await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
                     // The history the view may have been scrolled into is gone.
                     let _ = worker.commands.send(DataCommand::Bottom);
+                }
+                Command::ClipboardReply { auth, payload } => {
+                    // Clipboard text goes only to Rex's own terminals, never to a plugin.
+                    let terminal_creator = worker.terminal_creator;
+                    let still_authorized = || {
+                        if !terminal_creator || !auth.authorized.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let m = shared.model.lock().expect("host model");
+                        if !m.window_focus.matches(auth.focus_generation) {
+                            return false;
+                        }
+                        m.connected
+                            && m.connection_epoch == auth.control_epoch
+                            && m.visible
+                            && !m.clipboard_background
+                            && m.selected.as_deref() == Some(session.as_str())
+                            && m.focused() == Some(block.as_str())
+                            && m.block_on_screen(&session, &block)
+                            && m.terminals.get(&block).is_some_and(|connection| {
+                                let Some(expected) = auth.terminal.upgrade() else {
+                                    return false;
+                                };
+                                if !Arc::ptr_eq(&expected, &connection.model) {
+                                    return false;
+                                }
+                                let pane = connection.model.lock().expect("terminal model");
+                                pane.terminal_creator
+                                    && pane.connected
+                                    && pane.control_connected
+                                    && !pane.unavailable
+                                    && pane.control_epoch == auth.control_epoch
+                                    && pane.stream_epoch == auth.stream_epoch
+                                    && pane.restore_generation == auth.restore_generation
+                                    && pane.owner
+                                    && !pane.closed_on_server
+                            })
+                    };
+                    if payload.as_str().is_empty() || !still_authorized() {
+                        return Ok(CommandEffect::None);
+                    }
+                    let chunk_limit = control
+                        .welcome()
+                        .limits
+                        .max_message_bytes
+                        .saturating_sub(512);
+                    if chunk_limit < MIN_CLIPBOARD_REPLY_CHUNK_BYTES {
+                        shared.update(|m| {
+                            m.notice = Some(
+                                "Clipboard reply refused: server message limit is too small."
+                                    .into(),
+                            );
+                        });
+                        return Ok(CommandEffect::None);
+                    }
+                    let chunks = utf8_chunks(payload.as_str(), chunk_limit);
+                    if chunks.len() > MAX_CLIPBOARD_REPLY_CHUNKS {
+                        shared.update(|m| {
+                            m.notice = Some(
+                                "Clipboard reply refused: reply exceeds server chunk limit.".into(),
+                            );
+                        });
+                        return Ok(CommandEffect::None);
+                    }
+                    for chunk in chunks {
+                        if !still_authorized() {
+                            return Ok(CommandEffect::None);
+                        }
+                        request(
+                            control,
+                            "com.superlogical.terminal.write",
+                            json!({
+                                "session_id": session,
+                                "block_id": block,
+                                "args": { "data": chunk }
+                            }),
+                        )
+                        .await?;
+                    }
+                    return Ok(CommandEffect::None);
                 }
                 input => {
                     let (connected, owner) = {
@@ -6526,6 +6972,7 @@ async fn handle_command(
         | HostCommand::PromptReply { .. }
         | HostCommand::Reconnect
         | HostCommand::SshAgent { .. }
+        | HostCommand::PauseRetries(_)
         | HostCommand::Shutdown
         | HostCommand::StopServer { .. }
         | HostCommand::ReloadConfig { .. }
@@ -6574,25 +7021,36 @@ fn new_block_theme<'a>(shared: &Shared, theme: Option<&'a SetTheme>) -> Option<&
 /// Send each pane's last size again after reconnecting, only where this client still owns the
 /// block, as a pane only resizes while it is the owner. A block that closed or changed owner
 /// while disconnected is refused by the server: its size is forgotten and the rest go on. Only
-/// a transport failure ends the connection.
+/// a transport failure ends the connection. A block that is down keeps its size for when it is
+/// back; `only` names blocks that just came back.
 async fn replay_sizes(
     control: &mut Client,
     shared: &Shared,
     workers: &mut HashMap<String, PaneWorker>,
+    only: Option<&HashSet<String>>,
 ) -> Result<()> {
     for (block, worker) in workers.iter_mut() {
         let Some((cols, rows, w, h)) = worker.size else {
             continue;
         };
-        if !shared
-            .model
-            .lock()
-            .expect("host model")
-            .owns(&worker.session, block)
-        {
+        if only.is_some_and(|only| !only.contains(block)) {
             continue;
         }
-        match resize(control, &worker.session, block, cols, rows, w, h).await {
+        {
+            let m = shared.model.lock().expect("host model");
+            if !m.owns(&worker.session, block) || m.holds_calls(&worker.session, block) {
+                continue;
+            }
+        }
+        match resize(
+            control,
+            &worker.session,
+            block,
+            (cols, rows, w, h),
+            worker.terminal_creator,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(error)
                 if matches!(
@@ -6612,12 +7070,12 @@ async fn resize(
     control: &mut Client,
     session: &str,
     block: &str,
-    cols: u16,
-    rows: u16,
-    w: u16,
-    h: u16,
+    (cols, rows, w, h): (u16, u16, u16, u16),
+    terminal_creator: bool,
 ) -> Result<()> {
-    request(control, "com.superlogical.terminal.resize", json!({"session_id":session,"block_id":block,"args":{"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h}})).await?;
+    let args = json!({"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h});
+    let (method, payload) = terminal_request(session, block, "resize", args, terminal_creator);
+    request(control, &method, payload).await?;
     Ok(())
 }
 
@@ -6650,7 +7108,10 @@ async fn run_data(
     commands: flume::Receiver<DataCommand>,
     shared: PaneShared,
 ) {
-    let rtt = shared.model.lock().expect("terminal model").rtt.clone();
+    let (rtt, terminal_creator, available_again) = {
+        let m = shared.model.lock().expect("terminal model");
+        (m.rtt.clone(), m.terminal_creator, m.available_again.clone())
+    };
     let mut welcome: Option<wire::Welcome> = None;
     let mut stream: Option<TerminalStream> = None;
     let mut selection = None;
@@ -6693,6 +7154,7 @@ async fn run_data(
                 shared.update(|m| {
                     m.restore_generation += 1;
                     m.copy_yank = None;
+                    m.clipboard_read = None;
                     if let Some(epoch) = ended {
                         m.copy_ended_epoch = m.copy_ended_epoch.max(epoch);
                     }
@@ -6704,6 +7166,7 @@ async fn run_data(
             let stream = stream.as_mut().context("terminal stream")?;
             let selection = selection.as_mut().context("selection controller")?;
             let mut pending_copy_search: Option<PendingCopySearch> = None;
+            let mut pending_osc52: Option<crate::terminal::osc52::Osc52Query> = None;
             let mut ack_slot: Option<Arc<AtomicU64>> = None;
             let mut output_ack = 0;
             let mut dirty = true;
@@ -6754,6 +7217,17 @@ async fn run_data(
                             if advance_sync_hold(&mut held, stream.sync_output()?) {
                                 sync_just_ended = true;
                                 break;
+                            }
+                        }
+                        // A plugin's query is taken and dropped here, whatever the setting says.
+                        if let Some(query) = stream.take_osc52_query().filter(|_| terminal_creator)
+                            && visible
+                        {
+                            let live = shared.model.lock().expect("terminal model").connected;
+                            if live {
+                                shared.update(|m| m.clipboard_read = Some(query));
+                            } else {
+                                pending_osc52 = Some(query);
                             }
                         }
                         if visible
@@ -6817,8 +7291,13 @@ async fn run_data(
                             if value && !visible {
                                 dirty = true;
                                 due = true;
-                            } else if !value && let Some(terminal) = &stream.terminal {
-                                selection.stop(terminal)?;
+                            } else if !value {
+                                pending_osc52 = None;
+                                // Clear without bumping revision or waking the UI thread.
+                                shared.model.lock().expect("terminal model").clipboard_read = None;
+                                if let Some(terminal) = &stream.terminal {
+                                    selection.stop(terminal)?;
+                                }
                             }
                             visible = value;
                         }
@@ -6978,6 +7457,7 @@ async fn run_data(
                                 Err(error) => { search = Default::default(); shared.update(|m| m.notice = Some(format!("Search failed: {error:#}"))); None }
                             };
                             let yank = pending_yank.take();
+                            let osc52 = pending_osc52.take();
                             let ended = copy_mode.ended_epoch();
                             let mut transitioned = false;
                             shared.update(|m| {
@@ -6985,6 +7465,9 @@ async fn run_data(
                                 m.frame = Some(Arc::new(frame));
                                 if let Some(yank) = yank {
                                     m.copy_yank = Some(yank);
+                                }
+                                if let Some(query) = osc52 {
+                                    m.clipboard_read = Some(query);
                                 }
                                 if ended > m.copy_ended_epoch {
                                     m.copy_ended_epoch = ended;
@@ -7013,7 +7496,20 @@ async fn run_data(
                     return;
                 }
                 shared.failed(format!("Reconnecting · {error:#}"));
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // A block that is down gets no attempts, and one that is back gets the next
+                // at once. The view that says so clears the flag before it wakes this pane,
+                // so the wake is never missed.
+                let down = || shared.model.lock().expect("terminal model").unavailable;
+                if down() {
+                    while down() {
+                        available_again.notified().await;
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = available_again.notified() => {}
+                    }
+                }
             }
         }
     }
@@ -7093,6 +7589,33 @@ async fn open_data(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Splits `text` into non-empty UTF-8 slices each at most `max_bytes` long.
+fn utf8_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    while !text.is_empty() {
+        let split = if text.len() <= max_bytes {
+            text.len()
+        } else {
+            let mut end = max_bytes;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                text.chars().next().map_or(text.len(), char::len_utf8)
+            } else {
+                end
+            }
+        };
+        let (head, tail) = text.split_at(split);
+        chunks.push(head);
+        text = tail;
+    }
+    chunks
 }
 
 #[cfg(test)]

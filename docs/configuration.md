@@ -67,10 +67,10 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
 - sessions collapsed in the sidebar while it lists tabs (`collapsed_sessions`: host
   endpoint and session ID; omitted when none, merged between windows like muted
   tabs, and forgotten when the session ends or its host is removed);
-- saved hosts (label, endpoint, collapsed state, optional default shell), the last
-  host and session per host, whether the sidebar is open and its width, and the
-  last non-maximized window size in points (`window_size`, saved after resizing
-  settles for one second);
+- saved hosts (label, endpoint, optional default shell and their other choices).
+  `pause_retries` is `true` on an `ssh://` host that connects only when you press
+  Retry, for hardware keys that need a touch, and is omitted otherwise; see
+  [Pause automatic retries](hosts.md#pause-automatic-retries);
 - tab position (`vertical_tabs` and `tabs_by_state`), session list (`sidebar_sessions`:
   `"flat"`, `"auto"`, or absent for By host), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
@@ -90,10 +90,15 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   (`terminal_theme`: `"follow_server"`,
   `"builtin_default"` for Rex's own colours, `"follow_chrome"`, or
   `"named:rex/<id>"` for a paired terminal theme, or `"named:<name>"` for a
-  Ghostty theme's file name), whether you have picked a
+  Ghostty theme's file name), the optional light and dark pair that follows the
+  system (`match_system_terminal_theme`, written as `true` only when on, with
+  `light_terminal_theme` and `dark_terminal_theme`, each one of the same values
+  and written only once chosen; see [Themes](#themes)), whether you have picked a
   terminal theme yourself (`terminal_theme_chosen`) and whether this client has
   ever declared one (`terminal_theme_declared`);
-- interface zoom (`ui_scale`), the animation style (`interface.animation`:
+- interface zoom (`ui_scale`), font smoothing (`interface.font_smoothing`:
+  `"hinted"`, omitted at the default; see below), the
+  animation style (`interface.animation`:
   `"snappy"`, `"natural"` or `"off"`, omitted at the default `"snappy"`), the
   background opacity (`interface.background_opacity`, 0.0 to 1.0, omitted at the
   default 1.0, and `interface.background_opacity_cells`, written as `true` only
@@ -114,6 +119,36 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   optional SSH agent socket (`ssh.agent`, omitted when System default), and
   whether agents may name sessions (`agent_session_naming`).
 
+### Window state
+
+What a launch puts back on screen is kept apart from the preferences, in
+`$XDG_STATE_HOME/rex-rune/state.json` (default
+`~/.local/state/rex-rune/state.json`; on macOS
+`~/Library/Application Support/rex-rune/state.json`; on Windows
+`%LOCALAPPDATA%\rex-rune\state.json`):
+
+- the last host (`last_host`) and the last session on each host (`sessions`);
+- the hosts folded in the sidebar (`collapsed_hosts`), whether the sidebar is
+  open (`sidebar_open`) and its width (`sidebar_width`);
+- the last non-maximized window size in points (`window_size`, saved after
+  resizing settles for one second);
+- the open multi-server workspace (`last_workspace`).
+
+So `workspace.json` can be kept under version control: switching sessions or
+hosts, folding a host, moving the sidebar and resizing the window leave it alone,
+and it changes only when a preference or a saved list (hosts, pinned or muted
+tabs, workspaces, recent paths) does. Deleting `state.json` only forgets where
+you were.
+
+With `--config <path>` the window state goes beside that file: `state.json` for a
+file named `workspace.json`, otherwise `<name>.state.json` (`work.state.json` for
+`work.json`). Leave it and the `.lock` files out of version control.
+
+Versions before this one kept these values in `workspace.json`. They are read from
+there until `state.json` exists, and the next time a preference is saved they are
+written to `state.json` and then removed from `workspace.json`, once. An older
+version started after that opens as on a first launch, with every preference kept.
+
 Update check state and dismissed versions are stored in
 `$XDG_STATE_HOME/rex-rune/update.json` (on macOS,
 `~/Library/Application Support/rex-rune/update.json`). Use `--config <path>` to
@@ -129,12 +164,13 @@ these pages:
   connected, confirmed **Stop server…**, credential-free address copy and **Pair**
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
-- **Interface**: chrome theme, zoom, rounded window corners, background
+- **Interface**: chrome theme, zoom, font smoothing, rounded window corners, background
   opacity, background blur, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, session list, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
-  default shell, new tab working directory and generated titles.
+  default shell, new tab working directory, generated titles and clipboard read
+  permissions.
 - **Shortcuts**, **Integrations** (Rex's skill and hooks for coding agents on this
   machine), **Notifications** (activity in tabs, desktop notifications, optional
   sounds and which program changes notify), **Remote Hosts** (saved hosts,
@@ -336,6 +372,35 @@ toolbar is visible, including on hover and in the macOS title row. The switch
 is off by default and is saved locally as `interface.hide_toolbar_buttons: true`
 only when on.
 
+**Settings → Interface → Appearance → Font smoothing** chooses how the window's
+text is drawn, in the chrome and in every terminal:
+
+- **Default** is Rune's own rendering for the platform.
+- **Hinted** fits the heights of each letter to whole pixels and places letters
+  on whole pixels, as Chromium draws text on Linux. Fonts drawn with hinting in
+  mind (Input, for one) keep sharp stems this way, at fractional display scales
+  such as 150% above all.
+
+A change is drawn at once in the open window, with no restart. Only how glyphs
+are drawn changes: the terminal grid, its sizes and what a server is told stay
+as they were. Another open window keeps its rendering until it is reopened. Rex
+saves `interface.font_smoothing: "hinted"` locally only for Hinted; a missing
+value, or one this version does not know, is Default.
+
+Rune's own `--font-smoothing <mode>` flag (after `--`, for example
+`rex-rune -- --font-smoothing hinted`) still takes precedence at launch without
+replacing the saved choice, until Font smoothing is chosen in Settings, which
+is then what the window draws; the row says so while the flag applies. A launch
+with any of Rune's flags takes no `rex://` session links from later launches,
+so prefer the setting to the flag.
+
+On macOS, Default follows the system's font smoothing preference
+(`AppleFontSmoothing`), also after a switch to Hinted and back. A launch with
+`--font-smoothing` is the exception: Rune stops reading that preference for the
+whole run, so Default chosen in Settings during it draws smoothed text even
+where the preference turns smoothing off. Launch again without the flag to have
+the preference followed.
+
 On Linux, **Settings → Interface → Appearance → Rounded window corners**
 uses a continuous 12 pt curve on all four corners of a floating window, so
 the window agrees with the rounded panes inside it. The corners stay square
@@ -385,8 +450,49 @@ request.
 | --- | --- |
 | KDE Plasma (Wayland) | Blurs on request. Strength and noise are KDE's: System Settings → Desktop Effects → Blur. If that effect is off, the switch is dimmed. Checked on KWin 6.8.4. |
 | Hyprland 0.56 and later | Blurs on request with `decoration.blur` from your Hyprland config. Hyprland also blurs translucent windows that ask for nothing, so with the setting off Rex is still blurred unless a rule says otherwise: `hl.window_rule({ match = { class = "^dev\\.shuv\\.rex-rune$" }, no_blur = true })`. That rule also stops the blur Rex asks for. With `decoration.blur.enabled` off nothing is blurred, though the switch stays available. Hyprland marks every window tiled, so Rex's window is square there. Checked on Hyprland 0.57.2. |
+| niri 26.04 and later | Blurs on request, with the strength from the `blur` section of your niri config. A window rule with `blur true` blurs Rex even with the setting off, and by default only the wallpaper is blurred. See the three niri notes below for that and for a solid colour behind the focused window. Checked on niri 26.04. |
 | labwc, sway, X11 | No blur protocol: the switch is dimmed. Checked on labwc 0.20.3. |
-| GNOME 51 and later, niri 26.04 and later, COSMIC 1.11 and later | Offer the protocol, so the switch should work. Not checked yet. |
+| GNOME 51 and later, COSMIC 1.11 and later | Offer the protocol, so the switch should work. Not checked yet. |
+
+**On niri, a solid colour shows through the focused window.** Niri draws its
+focus ring and border as a filled rectangle behind any window that draws its own
+frame, as Rex does, even with `prefer-no-csd` on. A translucent Rex window then
+shows that rectangle. This rule draws them only around the window:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    draw-border-with-background false
+}
+```
+
+**On niri, the window stays blurred with Background blur off.** A window rule
+with `background-effect { blur true; }` that matches Rex blurs it whether or not
+Rex asks. Exclude Rex from that rule so the switch decides. `blur false` is not
+the same: it also stops the blur Rex asks for.
+
+For example, if an existing rule blurs every window:
+
+```kdl
+window-rule {
+    exclude app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        blur true
+    }
+}
+```
+
+**On niri, the blur shows only the wallpaper, not the windows underneath.**
+That is niri's default, called xray. Turn it off for Rex with a rule of its own:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        xray false
+    }
+}
+```
 
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
@@ -608,7 +714,7 @@ limits](parity-2026-11/M2.8-tab-fill.md).
 Settings → Interface → Appearance offers **35 dark and 15 light** built-in chrome palettes:
 **S2Code Dark** (`s2-dark`), the four classics (Midnight, Rosé Pine, Rosé Pine Moon
 and Gruvbox Dark), all four Catppuccin flavours and 41 Rex macOS palettes. Search
-by name, ID, appearance (`dark` or `light`), or source (`custom` or `ghostty`).
+by name, ID, appearance (`dark` or `light`), or source (`desktop`, `custom` or `ghostty`).
 The swatches show the canvas and accent. The
 [built-in catalogue](../src/chrome_theme/catalog.rs) lists each chrome ID,
 terminal ID and display name in that order. Midnight is the default.
@@ -628,9 +734,11 @@ Turning the switch off returns to your manual **Theme** without forgetting eithe
 **Custom themes.** Put files in `themes/` beside your `workspace.json`, usually
 `~/.config/rex-rune/themes/` on Linux. `REX_CONFIG_DIR` changes the default
 configuration folder; `--config <path>` uses the `themes/` folder beside that
-specific settings file. Reopen the picker after adding or editing files. It
-shows custom files first and installed Ghostty themes last. Ghostty files
-listed in the **Ghostty** group do not need to be copied to the custom folder.
+specific settings file. Reopen the picker after adding files; an edit to the
+theme in use shows by itself (see **Live reload** below). The picker shows a
+desktop theme first where there is one, then custom files, and installed Ghostty
+themes last. Ghostty files listed in the **Ghostty** group do not need to be
+copied to the custom folder.
 
 For example, save `after-hours.toml`:
 
@@ -675,6 +783,36 @@ files and files over 256 KiB are skipped; symlinks to readable regular files
 are allowed. A direct Ghostty choice is saved as `ghostty:<filename>`.
 Missing imports fall back to Midnight without erasing the saved ID.
 
+**Live reload.** While a custom, Ghostty or desktop theme is the one being drawn, its
+file is read again once a second, so an edit shows in the window without a restart
+or reopening the picker. With **Follow chrome**, the new terminal colours are declared
+to every connected server in the same step. If the file is missing, unreadable, too
+large or holds no colours, as it can be for a moment while it is being replaced, the
+window keeps the colours it had and takes the new ones when a readable file is back.
+Nothing is read while a built-in theme is drawn or while the window is not on screen
+(hidden, minimised, or fully covered where the system reports it; the file is read
+as soon as it shows again), and the themes of the other appearance slots are not read. A file that is new still needs the picker reopened
+to be listed. A Ghostty file named directly as the terminal theme (`named:<filename>`)
+is read when it is chosen and at launch, not live.
+
+**Desktop theme.** On Linux, where the desktop keeps its current colours in a Ghostty
+file, the picker lists it first under **Desktop**. It is saved as `desktop:<name>`
+(`desktop:Omarchy`), and Rex Rune follows the desktop's theme changes through the
+live reload above. Omarchy is the only desktop known so far, at
+`~/.local/state/omarchy/current/theme/ghostty.conf`. The chrome is derived from the
+file's terminal colours like any Ghostty theme, so its accent comes from the theme's
+blue and can differ from the desktop's own accent.
+
+A new install (no settings file yet) on such a desktop starts with the desktop theme
+in the manual, light and dark slots and with **Follow chrome** for terminals, so its
+colours are declared to servers as they are after choosing a palette in the picker.
+None of that is a choice, so it creates no settings file, and neither does a server
+taking the colours: the first thing you change in Settings saves it all, with the note
+that a theme was declared, which is what lets **Follow server** reset terminals later.
+Settings that already exist are never changed; choose the theme under **Desktop** to
+follow it. On another computer, or once the file is gone, a saved `desktop:<name>`
+draws Midnight and stays saved.
+
 Terminal themes (Settings → Terminal → Theme). **Follow server**, the default,
 declares nothing and shows whatever colours the server has, as long as this client
 has never declared a theme. **Rex default colours**, **Follow chrome** (the chrome
@@ -698,7 +836,59 @@ so once this client has declared any theme (remembered as
 empty `set_theme`, Rex's own colours, to each pane this client owns or nobody owns:
 once per pane per connection, when its stream starts, when this client takes it,
 and again after a reconnect. A server without `set_theme` is reported once and the
-choice is kept for other hosts. Under the same **Colours** card, **Keep program
+choice is kept for other hosts.
+
+**Light and dark terminal themes.** To switch terminal themes with the system
+apart from the interface, choose **Match system appearance** in the Theme list
+(under **System**). The card then shows a **Light theme** and a **Dark theme**,
+each chosen from the same list: **Follow server**, **Rex default colours**,
+**Follow chrome**, a built-in or a Ghostty theme file. When the operating system
+changes appearance, the theme of the new appearance is declared to every
+connected server, once, whether or not the interface matches the system and
+whatever palette it draws. A theme chosen for the appearance in effect is
+declared at once; one chosen for the other appearance is saved and declared when
+the system switches to it. Until you choose a slot it uses the theme you had, so
+turning the pair on changes no colours. Choosing any other Theme goes back to one
+theme and keeps both slots for the next time.
+
+A slot set to **Follow chrome** declares the pair of the palette drawn in that
+appearance, and follows a palette you choose and the [live reload](#themes) of a
+custom, Ghostty or desktop theme file while it is the slot in effect; a slot
+that names a theme is not changed by either. A slot set to **Follow server**
+resets panes to Rex's colours under the rule above. A named Ghostty file is read
+when it is chosen, at launch and each time the system switches to its slot. If
+the file cannot be read then, a notice says so, terminals show the server's
+colours, and the slot keeps its choice. At launch nothing is declared until the
+system has reported its appearance, so terminals never flash the other
+appearance's theme; a desktop that states no preference uses the light slot, as
+the interface does. On Linux that report is the desktop's own answer (the
+Settings portal's, or what stands in for a desktop without one): the window may
+draw before a slow portal has answered, and terminals then keep the server's
+colours for that moment instead of being declared a dark theme first. The same
+holds for **Follow chrome** while Interface → **Match system appearance** is on.
+
+In `workspace.json` the pair is `match_system_terminal_theme` (`true` when on,
+omitted otherwise) with `light_terminal_theme` and `dark_terminal_theme`, which
+take the values of `terminal_theme` and are written only once chosen:
+
+```json
+{
+  "terminal_theme": "named:rex/midnight",
+  "match_system_terminal_theme": true,
+  "light_terminal_theme": "named:rex/merino-light",
+  "dark_terminal_theme": "named:Catppuccin Mocha"
+}
+```
+
+`terminal_theme` stays the one theme used while the pair is off, and what a slot
+without a key declares, so a file from before the pair existed behaves as it did
+and an older Rex Rune reading a newer file uses `terminal_theme`. A slot holding
+a value this version does not know, or anything that is not text, reads as not
+chosen, and `match_system_terminal_theme` holding anything but `true` reads as
+off; neither stops the file from loading, and a save that does not change that
+key leaves it as it was.
+
+Under the same **Colours** card, **Keep program
 backgrounds** (`terminal.keep_program_background`, off by default) keeps a
 pane's own OSC 11 default background instead of substituting the chrome or
 declared theme's background.
@@ -716,7 +906,13 @@ moves and when its row changes. A program that asks for a steady cursor
 mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
 or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
 (`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
-`terminal.cursor_blink_ms` only when it is not 1200. **Scroll speed** (Settings → Terminal → Scrolling,
+`terminal.cursor_blink_ms` only when it is not 1200. **Smooth movement**
+(`terminal.cursor_glide`, off by default and saved only when on) makes the cursor of
+the pane with the keyboard glide to its new cell. Text appears in place at once, and
+typing goes to the new cell from the first frame. The cursor lands without a glide when
+another pane takes the keyboard, a program switches between the main and alternate
+screen, or the pane or font changes size, and always while the system asks for reduced
+motion. It does not depend on **Animation style**. **Scroll speed** (Settings → Terminal → Scrolling,
 `terminal.scroll_multiplier`, default 1 and omitted at the default) scales terminal
 mouse-wheel and touchpad scrolling from 0.25× to 5×. On every platform a notched
 mouse wheel moves 3 lines per notch at 1×, independent of font size and OS wheel-line
@@ -729,7 +925,17 @@ receives it. Fractional remainders stay within one destination, and whole notche
 fractional high-resolution ticks are recovered. Sidebar, Settings and popup scrolling
 keep Rune's own wheel step. **Copy on
 selection** and **Primary selection** work as described in [Terminal, search,
-selection and clipboard](terminal.md#selection-and-local-history); both default off. Selection
+selection and clipboard](terminal.md#selection-and-local-history); both default off.
+**Shift+middle-click paste** (`terminal.shift_middle_click_paste`, off by default and
+saved only when on) appears under Primary selection while that is on, and lets
+Shift+middle-click paste the primary selection into a program that tracks the
+mouse. Turning Primary selection off disables it but keeps the choice.
+**Clipboard read access** (Settings → Terminal → Permissions,
+`terminal.clipboard_read`, default `"ask"` and omitted from `workspace.json` at
+the default; other values `"allow"` and `"deny"`, with unknown values falling
+back to `"ask"`) controls whether live programs in the focused, owned terminal
+pane may read the clipboard over OSC 52 ([Clipboard
+(OSC 52)](terminal.md#clipboard-osc-52)). Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
 cell-derived colours use the cell's other colour for legibility. Rounded corners
 are opt-in, preserving existing square selections. **Show key sequence hints**

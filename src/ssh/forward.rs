@@ -24,6 +24,7 @@ const POLL: Duration = Duration::from_millis(100);
 const READY: Duration = Duration::from_secs(20);
 const STABLE: Duration = Duration::from_secs(60);
 const BACKOFF: [u64; 6] = [1, 2, 4, 8, 16, 30];
+const PAUSED: &str = "Automatic retries paused";
 const TAKEN: &str = "Local port in use";
 
 fn reconnect(attempt: usize, uptime: Option<Duration>) -> Option<(usize, Duration)> {
@@ -39,6 +40,8 @@ pub(crate) struct Forward {
     pub target: Target,
     pub program: PathBuf,
     pub agent: watch::Receiver<Option<PathBuf>>,
+    /// The host's automatic retries are paused: a dropped forward waits for Retry too.
+    pub paused: watch::Receiver<bool>,
     pub remote: u16,
 }
 
@@ -145,7 +148,7 @@ impl Forward {
 
     /// `None` means stopped by the person. A failure stays visible until Retry or Dismiss.
     pub async fn run(
-        self,
+        mut self,
         mut stop: oneshot::Receiver<()>,
         report: impl Fn(State),
     ) -> Option<&'static str> {
@@ -206,6 +209,7 @@ impl Forward {
                 }
                 Failure::Bind => return Some(TAKEN),
                 Failure::Permanent(reason) => return Some(reason),
+                Failure::Transient if *self.paused.borrow() => return Some(PAUSED),
                 Failure::Transient => {}
             }
             let Some((next, delay)) = reconnect(attempt, active.map(|since| since.elapsed()))
@@ -216,6 +220,7 @@ impl Forward {
             report(State::Reconnecting { local, attempt });
             tokio::select! {
                 _ = &mut stop => return None,
+                Ok(_) = self.paused.wait_for(|paused| *paused) => return Some(PAUSED),
                 _ = sleep(delay) => {}
             }
         }
@@ -242,12 +247,9 @@ async fn monitor(
             if Instant::now() >= deadline {
                 return Err(Failure::Transient);
             }
-            if matches!(
-                timeout(POLL, TcpStream::connect((LOOPBACK, local))).await,
-                Ok(Ok(_))
-            ) {
-                // ExitOnForwardFailure may still be settling a bind conflict.
-                sleep(POLL).await;
+            if listener_ready(child, local).await {
+                // Re-verify the child is still alive after confirming ownership so an exit
+                // or late ExitOnForwardFailure cannot mark the forward Active.
                 if exited()? {
                     return Ok(());
                 }
@@ -261,6 +263,24 @@ async fn monitor(
             POLL
         })
         .await;
+    }
+}
+
+async fn listener_ready(child: &Group, local: u16) -> bool {
+    match crate::platform::listener::owns_loopback_listener(child.0.id(), local) {
+        Some(owned) => owned,
+        None => {
+            if matches!(
+                timeout(POLL, TcpStream::connect((LOOPBACK, local))).await,
+                Ok(Ok(_))
+            ) {
+                // ExitOnForwardFailure may still be settling a bind conflict.
+                sleep(POLL).await;
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -293,5 +313,264 @@ mod tests {
             Failure::Transient
         );
         assert_eq!(failure("", true), Failure::Transient);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_ownership_rejects_foreign_listener_without_probing() {
+        if !crate::platform::listener::SUPPORTS_OWNERSHIP_CHECK {
+            return;
+        }
+        let imposter = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        imposter.set_nonblocking(true).unwrap();
+        let port = imposter.local_addr().unwrap().port();
+
+        // Sanity check: our own process does own the listener, without connecting to it.
+        assert_eq!(
+            crate::platform::listener::owns_loopback_listener(std::process::id(), port),
+            Some(true)
+        );
+        assert_eq!(
+            imposter.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            crate::platform::listener::owns_loopback_listener(0, port),
+            Some(false)
+        );
+
+        // A separate child process that never bound `port` must NOT be seen as owner.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = Group::spawn(&mut cmd).unwrap();
+        let child_pid = child.0.id();
+        assert_eq!(
+            crate::platform::listener::owns_loopback_listener(child_pid, port),
+            Some(false)
+        );
+
+        let mut active = None;
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let reported_sink = reported.clone();
+        let poll = timeout(
+            Duration::from_millis(300),
+            monitor(&child, port, &mut active, move |state| {
+                reported_sink.lock().unwrap().push(state);
+            }),
+        )
+        .await;
+        assert!(
+            poll.is_err(),
+            "monitor must stay pending when another process holds the port"
+        );
+        assert!(active.is_none());
+        assert!(reported.lock().unwrap().is_empty());
+        assert_eq!(
+            imposter.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "ownership check must never open a TCP connection to the listener"
+        );
+
+        drop(child);
+        assert_eq!(
+            crate::platform::listener::owns_loopback_listener(child_pid, port),
+            Some(false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_ownership_confirms_child_listener_without_probing() {
+        if !crate::platform::listener::SUPPORTS_OWNERSHIP_CHECK {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let probe = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        let script = crate::ssh::fake_tool::write(
+            &root.join("child-listener"),
+            r#"
+exec python3 - "$@" <<'PY'
+import pathlib, select, socket, sys
+port = int(sys.argv[1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', port))
+s.listen()
+pathlib.Path('bound').write_text('ok')
+while not pathlib.Path('stop').exists():
+    readable, _, _ = select.select([s], [], [], 0.01)
+    if readable:
+        conn, _ = s.accept()
+        conn.close()
+        pathlib.Path('probed').write_text('unexpected')
+s.close()
+PY
+"#,
+        );
+        drop(probe);
+        let mut cmd = Command::new(&script);
+        cmd.arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = Group::spawn(&mut cmd).unwrap();
+        let child_pid = child.0.id();
+
+        let mut active = None;
+        let (tx, rx) = oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        let wait_active = tokio::select! {
+            res = monitor(&child, port, &mut active, |state| {
+                if let State::Active { local } = state
+                    && let Some(sender) = tx.lock().unwrap().take()
+                {
+                    let _ = sender.send(local);
+                }
+            }) => panic!("monitor exited early: {res:?}"),
+            res = timeout(Duration::from_secs(5), rx) => res.expect("timed out waiting for Active").unwrap(),
+        };
+        assert_eq!(wait_active, port);
+        assert!(active.is_some());
+        assert!(!child.exited().unwrap());
+        assert!(
+            !root.join("probed").exists(),
+            "readiness check must not open a TCP probe connection"
+        );
+
+        std::fs::write(root.join("stop"), "").unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !child.exited().unwrap_or(true) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child should exit");
+        assert_eq!(
+            crate::platform::listener::owns_loopback_listener(child_pid, port),
+            Some(false)
+        );
+        assert!(!root.join("probed").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_forward_ignores_stolen_port_and_retries_without_probing() {
+        if !crate::platform::listener::SUPPORTS_OWNERSHIP_CHECK {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fake_ssh = crate::ssh::fake_tool::write(
+            &root.join("ssh"),
+            r#"
+exec python3 - "$@" <<'PY'
+import pathlib, select, socket, sys, time
+args = sys.argv[1:]
+spec = args[args.index('-L') + 1].split(':')
+local_port = int(spec[1])
+p1 = pathlib.Path('port1')
+if not p1.exists():
+    tmp = pathlib.Path('port1.tmp')
+    tmp.write_text(str(local_port))
+    tmp.rename(p1)
+    while not pathlib.Path('proceed').exists():
+        time.sleep(0.01)
+    print('bind: Address already in use', file=sys.stderr)
+    sys.exit(255)
+s = socket.socket()
+s.bind(('127.0.0.1', local_port))
+s.listen()
+while True:
+    readable, _, _ = select.select([s], [], [], 0.01)
+    if readable:
+        conn, _ = s.accept()
+        conn.close()
+        pathlib.Path('probed').write_text('unexpected')
+PY
+"#,
+        );
+        let (_agent_tx, agent_rx) = watch::channel(None);
+        let (_paused_tx, paused_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (active_tx, active_rx) = oneshot::channel();
+        let active_tx = Arc::new(Mutex::new(Some(active_tx)));
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let states_sink = states.clone();
+        let active_sink = active_tx.clone();
+
+        let forward = Forward {
+            target: Target::parse("ssh://fixture").unwrap().unwrap(),
+            program: fake_ssh,
+            agent: agent_rx,
+            paused: paused_rx,
+            remote: 9425,
+        };
+        let task = tokio::spawn(async move {
+            forward
+                .run(stop_rx, move |state| {
+                    states_sink.lock().unwrap().push(state);
+                    if let State::Active { local } = state
+                        && let Some(tx) = active_sink.lock().unwrap().take()
+                    {
+                        let _ = tx.send(local);
+                    }
+                })
+                .await
+        });
+
+        // Wait for attempt 1 to announce its candidate port, then steal that port in our process.
+        timeout(Duration::from_secs(5), async {
+            while !root.join("port1").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for attempt 1");
+        let stolen_port: u16 = std::fs::read_to_string(root.join("port1"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let imposter = TcpListener::bind((LOOPBACK, stolen_port)).unwrap();
+        imposter.set_nonblocking(true).unwrap();
+
+        // Let multiple monitor polls run while attempt 1 is still authenticating and imposter holds the port.
+        sleep(Duration::from_millis(300)).await;
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "stolen port must never be reported Active: {:?}",
+            states.lock().unwrap()
+        );
+        assert_eq!(
+            imposter.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "monitor must never open a TCP probe connection to the imposter"
+        );
+
+        // Release attempt 1 so it exits with EADDRINUSE; Forward::run must retry on a new port.
+        std::fs::write(root.join("proceed"), "").unwrap();
+        let active_port = timeout(Duration::from_secs(6), active_rx)
+            .await
+            .expect("timed out waiting for retry Active")
+            .unwrap();
+        assert_ne!(active_port, stolen_port);
+        assert_eq!(
+            imposter.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!root.join("probed").exists());
+
+        stop_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(3), task)
+            .await
+            .expect("forward task should stop")
+            .unwrap();
+        assert_eq!(result, None);
+        assert!(!root.join("probed").exists());
     }
 }

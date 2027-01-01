@@ -5,6 +5,7 @@ pub mod recent_paths;
 pub mod recorded;
 pub mod shortcuts;
 pub mod ssh;
+pub mod state;
 pub mod terminal;
 pub mod typography;
 pub mod workspaces;
@@ -36,7 +37,12 @@ pub struct Host {
     /// Whether a prompt-capable app may show this host's Lua questions.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub prompts: bool,
-    #[serde(default)]
+    /// Connect to this `ssh://` host only when asked, so a hardware key is never prompted by
+    /// a background retry (#506). Local to this client; [`Host::pauses_retries`] reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_retries: bool,
+    /// Folded in the sidebar. Kept in `state.json`; read here from an older file only.
+    #[serde(default, skip_serializing)]
     pub collapsed: bool,
     /// The shell new terminals on this host start (`zsh`, `/bin/zsh`); none uses the server
     /// user's login shell.
@@ -45,6 +51,14 @@ pub struct Host {
     /// Present when this host is linked to a record in a Rex server's shared host list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<SharedLink>,
+}
+
+impl Host {
+    /// Whether this host waits for Retry instead of reconnecting on its own. Only `ssh://`
+    /// hosts can: the choice is kept, and does nothing, while the endpoint is another kind.
+    pub fn pauses_retries(&self) -> bool {
+        self.pause_retries && crate::ssh::is_endpoint(&self.endpoint)
+    }
 }
 
 /// A tab this client keeps quiet: no activity word or progress bar on it and no desktop
@@ -208,16 +222,23 @@ pub enum TerminalThemeChoice {
     FollowChrome,
     Named(String),
 }
-impl From<String> for TerminalThemeChoice {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "builtin_default" => Self::RexDefault,
-            "follow_chrome" => Self::FollowChrome,
+impl TerminalThemeChoice {
+    /// The choice `value` saves, or none for a value this version doesn't know.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "follow_server" => Some(Self::FollowServer),
+            "builtin_default" => Some(Self::RexDefault),
+            "follow_chrome" => Some(Self::FollowChrome),
             _ => match value.strip_prefix("named:") {
-                Some(id) if !id.is_empty() => Self::Named(id.to_owned()),
-                _ => Self::FollowServer,
+                Some(id) if !id.is_empty() => Some(Self::Named(id.to_owned())),
+                _ => None,
             },
         }
+    }
+}
+impl From<String> for TerminalThemeChoice {
+    fn from(value: String) -> Self {
+        Self::parse(&value).unwrap_or_default()
     }
 }
 impl From<TerminalThemeChoice> for String {
@@ -247,6 +268,16 @@ impl SessionList {
     pub fn is_default(&self) -> bool {
         *self == Self::ByHost
     }
+}
+
+/// A light or dark terminal theme slot: a saved [`TerminalThemeChoice`], or none where the
+/// key is missing or holds anything this version doesn't know, which uses `terminal_theme`.
+fn terminal_theme_slot<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<TerminalThemeChoice>, D::Error> {
+    Ok(Value::deserialize(d)?
+        .as_str()
+        .and_then(TerminalThemeChoice::parse))
 }
 
 /// Which saved hosts the sidebar lists. The active host is always listed, whatever this says,
@@ -405,13 +436,19 @@ pub struct Settings {
     pub local_rex_config: bool,
     /// None follows the current hostname rather than persisting a snapshot of it.
     pub client_label: Option<String>,
+    /// This and the other `skip_serializing` fields are window state: [`state`] keeps them in
+    /// `state.json`, and they are read here only from a file an older version wrote.
+    #[serde(skip_serializing)]
     pub last_host: Option<String>,
+    #[serde(skip_serializing)]
     pub sessions: HashMap<String, String>,
+    #[serde(skip_serializing)]
     pub sidebar_width: f32,
     /// The sidebar was open when the app last saved, so it opens again at launch.
+    #[serde(skip_serializing)]
     pub sidebar_open: bool,
     /// The last non-maximized window size in window points, independent of interface zoom.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub window_size: Option<[f32; 2]>,
     pub interface: interface::InterfaceConfig,
     pub vertical_tabs: bool,
@@ -452,6 +489,28 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub appearance_slots_seeded: bool,
     pub terminal_theme: TerminalThemeChoice,
+    /// Declare `light_terminal_theme` or `dark_terminal_theme` with the system's appearance
+    /// instead of `terminal_theme`, whatever the chrome follows (#514). Omitted when off;
+    /// anything but `true` reads as off.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "interface::lenient_bool"
+    )]
+    pub match_system_terminal_theme: bool,
+    /// The terminal theme while the system is light and `match_system_terminal_theme` is on.
+    /// None, the default and omitted, is `terminal_theme`: read it through
+    /// [`Self::terminal_theme_for`].
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "terminal_theme_slot"
+    )]
+    pub light_terminal_theme: Option<TerminalThemeChoice>,
+    /// The same while the system is dark.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "terminal_theme_slot"
+    )]
+    pub dark_terminal_theme: Option<TerminalThemeChoice>,
     /// Which saved hosts the sidebar lists; the active host is always listed.
     #[serde(default, skip_serializing_if = "HostFilter::is_default")]
     pub sidebar_host_filter: HostFilter,
@@ -488,11 +547,7 @@ pub struct Settings {
     )]
     pub workspaces: Vec<workspaces::SavedWorkspace>,
     /// The workspace open when this window last saved, opened again at launch.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "workspaces::lenient_id"
-    )]
+    #[serde(default, skip_serializing, deserialize_with = "workspaces::lenient_id")]
     pub last_workspace: Option<String>,
     /// Recently pasted paths on this computer, newest first per saved host endpoint.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -507,6 +562,13 @@ pub struct Settings {
     /// so [`Self::save_merged`] writes only the fields that changed here since then.
     #[serde(skip)]
     pub saved_base: SettingsBaseline,
+    /// What this process last read from or wrote to `state.json`.
+    #[serde(skip)]
+    pub state_base: SettingsBaseline,
+    /// The settings file held window state that `state.json` did not have at launch, so it
+    /// has to be written there before the settings file loses it.
+    #[serde(skip)]
+    pub migrated_legacy_state: bool,
     /// This launch found no settings file: nothing has been chosen on this computer yet.
     /// Only a fresh install follows the system's appearance by default; a file that leaves
     /// `match_system_appearance` out keeps its manual theme.
@@ -582,6 +644,7 @@ impl Default for Settings {
                 endpoint: crate::transport::local_endpoint(),
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
@@ -619,6 +682,9 @@ impl Default for Settings {
             light_chrome_theme: ChromeTheme::light_default(),
             appearance_slots_seeded: false,
             terminal_theme: TerminalThemeChoice::default(),
+            match_system_terminal_theme: false,
+            light_terminal_theme: None,
+            dark_terminal_theme: None,
             sidebar_host_filter: HostFilter::default(),
             sidebar_sessions: SessionList::default(),
             terminal_theme_chosen: false,
@@ -635,6 +701,8 @@ impl Default for Settings {
             recorded_shortcuts: recorded::Recorded::default(),
             shortcut_file: shortcuts::Shortcuts::default(),
             saved_base: SettingsBaseline::default(),
+            state_base: SettingsBaseline::default(),
+            migrated_legacy_state: false,
             fresh_install: false,
             hosts_read: false,
         }
@@ -652,6 +720,20 @@ impl Settings {
     pub fn set_tab_position(&mut self, position: TabPosition) {
         self.vertical_tabs = position != TabPosition::Top;
         self.tabs_by_state = position == TabPosition::ByState;
+    }
+
+    /// The terminal theme in effect under a system that is dark or light: that appearance's
+    /// slot while `match_system_terminal_theme` is on and the slot was chosen, and
+    /// `terminal_theme` otherwise.
+    pub fn terminal_theme_for(&self, system_dark: bool) -> &TerminalThemeChoice {
+        let slot = if system_dark {
+            &self.dark_terminal_theme
+        } else {
+            &self.light_terminal_theme
+        };
+        slot.as_ref()
+            .filter(|_| self.match_system_terminal_theme)
+            .unwrap_or(&self.terminal_theme)
     }
 
     /// Nothing but the host a new install starts with: this computer's own socket under its
@@ -711,12 +793,21 @@ impl Settings {
         self.pinned_tabs = kept;
     }
 
+    /// The settings file at `path`, with its window state from [`Self::state_path_for`].
     pub fn load(path: &Path) -> Result<Self> {
-        Self::load_for(path, crate::platform::PIXELS_ARE_NOT_POINTS)
+        Self::load_with_state(path, &Self::state_path_for(path))
     }
-    /// [`Self::load`] where a logical pixel is a point (`pixels_differ` false) or is not.
-    fn load_for(path: &Path, pixels_differ: bool) -> Result<Self> {
+    pub fn load_with_state(path: &Path, state_path: &Path) -> Result<Self> {
+        Self::load_for(path, state_path, crate::platform::PIXELS_ARE_NOT_POINTS)
+    }
+    /// [`Self::load_with_state`] where a logical pixel is a point (`pixels_differ` false) or
+    /// is not.
+    fn load_for(path: &Path, state_path: &Path, pixels_differ: bool) -> Result<Self> {
         let (mut settings, unmigrated) = Self::load_unbased(path, pixels_differ)?;
+        let legacy = unmigrated
+            .as_ref()
+            .is_some_and(|file| state::holds_moved(&file.object));
+        settings.read_state(state_path, legacy)?;
         let mut base = settings.to_object()?;
         let Some(Unmigrated {
             object,
@@ -757,7 +848,7 @@ impl Settings {
         settings.saved_base = SettingsBaseline(Some(base));
         // A converted size is written now, so it holds if nothing else is saved; when this
         // fails (a read-only file still loads), the next save writes it.
-        if converted && let Err(error) = settings.save_merged(path) {
+        if converted && let Err(error) = settings.save_merged_with_state(path, state_path) {
             eprintln!("Could not save the terminal font size in points: {error:#}");
         }
         // Likewise what the fork saved, written as it was read.
@@ -845,7 +936,6 @@ impl Settings {
             &mut settings.last_workspace,
             &endpoints,
         );
-        settings.sidebar_width = settings.sidebar_width.clamp(200., 360.);
         settings.ui_scale = normalize_ui_scale(settings.ui_scale);
         // Import before the first save loses nivox's unknown keybindings field.
         let imported = shortcuts::import_nivox(&value, &shortcuts::Shortcuts::path(path));
@@ -858,10 +948,12 @@ impl Settings {
         }
         Ok((settings, unmigrated))
     }
-    /// A full, untracked write of every field, replacing whatever the file holds, for
-    /// fixtures and standalone files. It does not advance the baseline [`Self::save_merged`]
-    /// diffs against.
+    /// A full, untracked write of every field, replacing whatever the file and its window
+    /// state hold, for fixtures and standalone files. It does not advance the baselines
+    /// [`Self::save_merged`] diffs against.
     pub fn save(&self, path: &Path) -> Result<()> {
+        let state = serde_json::to_vec_pretty(&self.restore_state())?;
+        write_locked(&Self::state_path_for(path), || Ok(state))?;
         let bytes = serde_json::to_vec_pretty(self)?;
         write_locked(path, || Ok(bytes))
     }
@@ -870,7 +962,14 @@ impl Settings {
     /// holds now, so another window's changes to other fields (or keys this version doesn't
     /// know) survive, then advances the baseline. With no baseline, or a file that is missing
     /// or not a JSON object, it writes every field; a file that can't be read is an error.
+    /// Changed window state is written first, to [`Self::state_path_for`].
     pub fn save_merged(&mut self, path: &Path) -> Result<()> {
+        self.save_merged_with_state(path, &Self::state_path_for(path))
+    }
+
+    /// The settings file's half of [`Self::save_merged_with_state`], the one caller: it drops
+    /// the window state an older version left in the file.
+    fn save_preferences_merged(&mut self, path: &Path) -> Result<()> {
         let next = self.to_object()?;
         write_locked(path, || {
             let disk = read_object(path)?;
@@ -901,6 +1000,14 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    /// Whether the saved workspaces differ from what this process last read or wrote.
+    pub fn workspaces_changed(&self) -> bool {
+        match (&self.saved_base.0, self.to_object()) {
+            (Some(base), Ok(now)) => base.get("workspaces") != now.get("workspaces"),
+            _ => true,
+        }
     }
 
     /// Through text, as the file has it: `to_value` widens an `f32` 1.2 to 1.2000000476837158.
@@ -980,7 +1087,7 @@ fn disk_endpoints(disk: &Map<String, Value>) -> HashSet<String> {
 }
 
 fn normalize_disk_workspaces(disk: &mut Map<String, Value>) {
-    if !disk.contains_key("workspaces") && !disk.contains_key("last_workspace") {
+    if !disk.contains_key("workspaces") {
         return;
     }
     let endpoints = disk_endpoints(disk);
@@ -1080,10 +1187,7 @@ fn merge_settings(
     // the file's copy byte-identical.
     let next_endpoints = disk_endpoints(next);
     let endpoints_changed = disk_endpoints(base) != next_endpoints;
-    let workspaces_touched = endpoints_changed
-        || ["workspaces", "last_workspace"]
-            .iter()
-            .any(|key| base.get(*key) != next.get(*key));
+    let workspaces_touched = endpoints_changed || base.get("workspaces") != next.get("workspaces");
     let pins_touched = endpoints_changed || base.get("pinned_tabs") != next.get("pinned_tabs");
     let (mut base, mut next) = (base.clone(), next.clone());
     for (key, identity) in KEYED_LISTS {
@@ -1154,6 +1258,7 @@ fn merge_settings(
     {
         disk.remove("recent_paths");
     }
+    state::strip_moved(disk);
     Ok(())
 }
 
@@ -1766,6 +1871,269 @@ mod tests {
     }
 
     #[test]
+    fn terminal_theme_slots_are_omitted_until_chosen_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.match_system_terminal_theme);
+        assert_eq!(
+            (&old.light_terminal_theme, &old.dark_terminal_theme),
+            (&None, &None)
+        );
+        let json = serde_json::to_value(&old).unwrap();
+        for key in [
+            "match_system_terminal_theme",
+            "light_terminal_theme",
+            "dark_terminal_theme",
+        ] {
+            assert!(json.get(key).is_none(), "{key} is written only when set");
+        }
+
+        for (choice, saved) in [
+            (TerminalThemeChoice::FollowServer, "follow_server"),
+            (TerminalThemeChoice::RexDefault, "builtin_default"),
+            (TerminalThemeChoice::FollowChrome, "follow_chrome"),
+            (
+                TerminalThemeChoice::Named("rex/merino-light".into()),
+                "named:rex/merino-light",
+            ),
+            (
+                TerminalThemeChoice::Named("Paper Moth".into()),
+                "named:Paper Moth",
+            ),
+        ] {
+            let s = Settings {
+                match_system_terminal_theme: true,
+                light_terminal_theme: Some(choice.clone()),
+                dark_terminal_theme: Some(choice.clone()),
+                ..Settings::default()
+            };
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["match_system_terminal_theme"], true);
+            assert_eq!(json["light_terminal_theme"], saved);
+            assert_eq!(json["dark_terminal_theme"], saved);
+            assert_eq!(
+                json["terminal_theme"], "follow_server",
+                "the manual theme is its own key"
+            );
+            let back: Settings = serde_json::from_value(json).unwrap();
+            assert!(back.match_system_terminal_theme);
+            assert_eq!(back.light_terminal_theme, Some(choice.clone()));
+            assert_eq!(back.dark_terminal_theme, Some(choice));
+        }
+    }
+
+    #[test]
+    fn the_terminal_theme_in_effect_is_the_systems_slot_only_while_matching() {
+        let named = |id: &str| TerminalThemeChoice::Named(id.into());
+        let mut s = Settings {
+            terminal_theme: named("Manual"),
+            light_terminal_theme: Some(named("Day")),
+            dark_terminal_theme: Some(named("Night")),
+            ..Settings::default()
+        };
+        for dark in [false, true] {
+            assert_eq!(
+                s.terminal_theme_for(dark),
+                &named("Manual"),
+                "saved slots wait for the switch"
+            );
+        }
+        s.match_system_terminal_theme = true;
+        assert_eq!(s.terminal_theme_for(false), &named("Day"));
+        assert_eq!(s.terminal_theme_for(true), &named("Night"));
+        // A slot nobody chose declares the manual theme, whatever that is.
+        s.light_terminal_theme = None;
+        assert_eq!(s.terminal_theme_for(false), &named("Manual"));
+        assert_eq!(s.terminal_theme_for(true), &named("Night"));
+        s.terminal_theme = TerminalThemeChoice::FollowChrome;
+        assert_eq!(
+            s.terminal_theme_for(false),
+            &TerminalThemeChoice::FollowChrome
+        );
+        // The slots are full choices: one can follow the server and the other the chrome.
+        s.light_terminal_theme = Some(TerminalThemeChoice::FollowServer);
+        assert_eq!(
+            s.terminal_theme_for(false),
+            &TerminalThemeChoice::FollowServer
+        );
+    }
+
+    #[test]
+    fn a_file_from_before_terminal_slots_reads_and_saves_as_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let before = json!({
+            "chrome_theme": "s2-dark",
+            "match_system_appearance": true,
+            "light_chrome_theme": "catppuccin_latte",
+            "terminal_theme": "named:Catppuccin Mocha",
+            "terminal_theme_chosen": true,
+            "terminal_theme_declared": true,
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        let mocha = TerminalThemeChoice::Named("Catppuccin Mocha".into());
+        assert_eq!(settings.terminal_theme, mocha);
+        assert!(settings.terminal_theme_chosen && settings.terminal_theme_declared);
+        assert!(!settings.match_system_terminal_theme);
+        for dark in [false, true] {
+            assert_eq!(
+                settings.terminal_theme_for(dark),
+                &mocha,
+                "the chrome matching the system does not switch the terminal theme"
+            );
+        }
+        // An unrelated save adds none of the new keys and leaves the old ones as they were.
+        settings.font_size = 14.;
+        settings.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        for (key, value) in before.as_object().unwrap() {
+            assert_eq!(&saved[key], value, "{key}");
+        }
+        for key in [
+            "match_system_terminal_theme",
+            "light_terminal_theme",
+            "dark_terminal_theme",
+        ] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn corrupt_terminal_slot_values_read_as_unset_and_keep_the_file_loading() {
+        for corrupt in [
+            json!("follow_wallpaper"),
+            json!("named:"),
+            json!("Catppuccin Mocha"),
+            json!(""),
+            json!(7),
+            json!(true),
+            json!(null),
+            json!(["named:Paper"]),
+            json!({"theme": "named:Paper"}),
+        ] {
+            let s: Settings = serde_json::from_value(json!({
+                "terminal_theme": "named:Kept",
+                "match_system_terminal_theme": true,
+                "light_terminal_theme": corrupt,
+                "dark_terminal_theme": "named:Night",
+            }))
+            .unwrap_or_else(|error| panic!("{corrupt}: {error}"));
+            assert_eq!(s.light_terminal_theme, None, "{corrupt}");
+            assert_eq!(
+                s.terminal_theme_for(false),
+                &TerminalThemeChoice::Named("Kept".into()),
+                "{corrupt}: an unreadable slot declares the manual theme"
+            );
+            assert_eq!(
+                s.terminal_theme_for(true),
+                &TerminalThemeChoice::Named("Night".into()),
+                "{corrupt}: the other slot is unharmed"
+            );
+        }
+        for corrupt in [
+            json!("true"),
+            json!("yes"),
+            json!(1),
+            json!(null),
+            json!([]),
+            json!({}),
+        ] {
+            let s: Settings = serde_json::from_value(json!({
+                "terminal_theme": "named:Kept",
+                "match_system_terminal_theme": corrupt,
+                "light_terminal_theme": "named:Day",
+            }))
+            .unwrap_or_else(|error| panic!("{corrupt}: {error}"));
+            assert!(!s.match_system_terminal_theme, "{corrupt} reads as off");
+            assert_eq!(
+                s.light_terminal_theme,
+                Some(TerminalThemeChoice::Named("Day".into())),
+                "{corrupt}: the slot is kept for when the switch is on"
+            );
+            assert_eq!(
+                s.terminal_theme_for(false),
+                &TerminalThemeChoice::Named("Kept".into()),
+                "{corrupt}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_slots_chosen_in_two_windows_both_survive_and_a_reset_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings {
+            terminal_theme: TerminalThemeChoice::Named("Manual".into()),
+            ..Settings::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+
+        a.match_system_terminal_theme = true;
+        a.light_terminal_theme = Some(TerminalThemeChoice::Named("Day".into()));
+        a.save_merged(&path).unwrap();
+        b.dark_terminal_theme = Some(TerminalThemeChoice::FollowChrome);
+        b.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert_eq!(saved["match_system_terminal_theme"], true);
+        assert_eq!(saved["light_terminal_theme"], "named:Day");
+        assert_eq!(saved["dark_terminal_theme"], "follow_chrome");
+        assert_eq!(saved["terminal_theme"], "named:Manual");
+
+        // A stale window that saves something else undoes neither.
+        b.font_size = 15.;
+        b.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["light_terminal_theme"], "named:Day");
+        assert_eq!(on_disk(&path)["match_system_terminal_theme"], true);
+
+        // Off again is the omitted default, and the slots stay for the next time.
+        a.match_system_terminal_theme = false;
+        a.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert!(saved.get("match_system_terminal_theme").is_none());
+        assert_eq!(saved["light_terminal_theme"], "named:Day");
+        assert_eq!(saved["dark_terminal_theme"], "follow_chrome");
+        let back = Settings::load(&path).unwrap();
+        assert!(!back.match_system_terminal_theme);
+        assert_eq!(
+            back.terminal_theme_for(false),
+            &TerminalThemeChoice::Named("Manual".into())
+        );
+        assert_eq!(
+            back.dark_terminal_theme,
+            Some(TerminalThemeChoice::FollowChrome)
+        );
+    }
+
+    #[test]
+    fn a_newer_versions_terminal_slot_survives_a_merged_save_it_was_not_part_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(
+            &path,
+            br#"{"match_system_terminal_theme": true,
+                 "light_terminal_theme": "follow_wallpaper",
+                 "dark_terminal_theme": "named:Night"}"#,
+        )
+        .unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.light_terminal_theme, None);
+        settings.font_size = 13.;
+        settings.save_merged(&path).unwrap();
+        let saved = on_disk(&path);
+        assert_eq!(saved["light_terminal_theme"], "follow_wallpaper");
+        assert_eq!(saved["dark_terminal_theme"], "named:Night");
+        assert_eq!(saved["match_system_terminal_theme"], true);
+
+        // Choosing the slot here is this window's change, and replaces it.
+        settings.light_terminal_theme = Some(TerminalThemeChoice::RexDefault);
+        settings.save_merged(&path).unwrap();
+        assert_eq!(on_disk(&path)["light_terminal_theme"], "builtin_default");
+    }
+
+    #[test]
     fn pane_density_defaults_to_comfortable_and_round_trips() {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.pane_density, PaneDensity::Comfortable);
@@ -1850,7 +2218,7 @@ mod tests {
     #[test]
     fn host_prompts_default_to_true_and_only_opt_out_is_saved() {
         let original = serde_json::json!({
-            "label": "test", "endpoint": "https://rex.example", "collapsed": false
+            "label": "test", "endpoint": "https://rex.example"
         });
         let mut host: Host = serde_json::from_value(original.clone()).unwrap();
         assert!(host.prompts);
@@ -1867,6 +2235,63 @@ mod tests {
         let host: Host = serde_json::from_value(explicit_true).unwrap();
         assert!(host.prompts);
         assert_eq!(serde_json::to_value(host).unwrap(), original);
+    }
+
+    #[test]
+    fn paused_retries_default_to_off_and_only_apply_to_ssh_hosts() {
+        let original = serde_json::json!({
+            "label": "touch", "endpoint": "ssh://me@touch.example"
+        });
+        let mut host: Host = serde_json::from_value(original.clone()).unwrap();
+        assert!(!host.pause_retries && !host.pauses_retries());
+        assert_eq!(serde_json::to_value(&host).unwrap(), original);
+
+        host.pause_retries = true;
+        let saved = serde_json::to_value(&host).unwrap();
+        assert_eq!(saved["pause_retries"], true);
+        let mut host: Host = serde_json::from_value(saved).unwrap();
+        assert!(host.pauses_retries());
+        for endpoint in ["https://touch.example", "unix:///run/rex.sock"] {
+            host.endpoint = endpoint.into();
+            assert!(!host.pauses_retries(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn a_merged_save_keeps_paused_retries_beside_fields_from_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "hosts": [
+                    {"label": "one", "endpoint": E1, "from_a_newer_version": {"kept": 1}},
+                    {"label": "touch", "endpoint": "ssh://me@touch.example", "newer": [2]},
+                ],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut this = Settings::load(&path).unwrap();
+        let mut other = Settings::load(&path).unwrap();
+        this.hosts[1].pause_retries = true;
+        this.save_merged(&path).unwrap();
+        // Another window that never saw the choice renames the host.
+        other.hosts[1].label = "renamed".into();
+        other.save_merged(&path).unwrap();
+
+        let hosts = on_disk(&path)["hosts"].clone();
+        assert_eq!(hosts[0]["from_a_newer_version"], json!({"kept": 1}));
+        assert!(hosts[0].get("pause_retries").is_none());
+        assert_eq!(hosts[1]["newer"], json!([2]));
+        assert_eq!(hosts[1]["label"], "renamed");
+        assert_eq!(hosts[1]["pause_retries"], true);
+
+        let mut resumed = Settings::load(&path).unwrap();
+        assert!(resumed.hosts[1].pauses_retries());
+        resumed.hosts[1].pause_retries = false;
+        resumed.save_merged(&path).unwrap();
+        assert!(on_disk(&path)["hosts"][1].get("pause_retries").is_none());
     }
 
     #[test]
@@ -2009,6 +2434,15 @@ mod tests {
 
     fn on_disk(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The window state saved for the settings file at `path`.
+    fn state_on_disk(path: &Path) -> Value {
+        on_disk(&Settings::state_path_for(path))
+    }
+
+    fn load_for(path: &Path, pixels_differ: bool) -> Result<Settings> {
+        Settings::load_for(path, &Settings::state_path_for(path), pixels_differ)
     }
 
     #[test]
@@ -2162,8 +2596,10 @@ mod tests {
 
         let saved = on_disk(&path);
         assert_eq!(saved["chrome_theme"], "s2-dark");
-        assert_eq!(saved["sessions"]["unix:///run/rex.sock"], "work");
-        assert_eq!(saved["window_size"], json!([1200., 800.]));
+        assert!(saved.get("sessions").is_none() && saved.get("window_size").is_none());
+        let state = state_on_disk(&path);
+        assert_eq!(state["sessions"]["unix:///run/rex.sock"], "work");
+        assert_eq!(state["window_size"], json!([1200., 800.]));
         assert_eq!(Settings::load(&path).unwrap().chrome_theme.id(), "s2-dark");
 
         a.chrome_theme = ChromeTheme::Midnight;
@@ -2239,12 +2675,12 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let mut fresh = Settings::load(&path).unwrap();
         // Another window, launched before this one first saved, wrote the file without it.
-        std::fs::write(&path, br#"{"window_size": [800.0, 600.0]}"#).unwrap();
+        std::fs::write(&path, br#"{"notice_position": "bottom_right"}"#).unwrap();
         fresh.sidebar_open = true;
         fresh.save_merged(&path).unwrap();
         let saved = on_disk(&path);
         assert_eq!(saved["match_system_appearance"], true);
-        assert_eq!(saved["window_size"], json!([800., 600.]));
+        assert_eq!(saved["notice_position"], "bottom_right");
         assert!(Settings::load(&path).unwrap().match_system_appearance);
     }
 
@@ -2416,7 +2852,7 @@ mod tests {
         fresh.save(&path).unwrap();
         assert_eq!(on_disk(&path)[FONT_SIZE_UNIT], "pt");
         for pixels_differ in [true, false] {
-            let back = Settings::load_for(&path, pixels_differ).unwrap();
+            let back = load_for(&path, pixels_differ).unwrap();
             assert_eq!(back.font_size, crate::platform::DEFAULT_FONT_SIZE);
         }
     }
@@ -2438,7 +2874,7 @@ mod tests {
             (64., 48.),
         ] {
             std::fs::write(&path, json!({"font_size": px, "kept": 1}).to_string()).unwrap();
-            let loaded = Settings::load_for(&path, true).unwrap();
+            let loaded = load_for(&path, true).unwrap();
             assert_eq!(loaded.font_size, pt, "{px} px");
             // Launching and quitting at once still leaves the file in points.
             let saved = on_disk(&path);
@@ -2447,7 +2883,7 @@ mod tests {
             assert_eq!(saved["kept"], 1);
             let written = std::fs::read(&path).unwrap();
             for _ in 0..2 {
-                assert_eq!(Settings::load_for(&path, true).unwrap().font_size, pt);
+                assert_eq!(load_for(&path, true).unwrap().font_size, pt);
             }
             assert_eq!(std::fs::read(&path).unwrap(), written, "converted once");
         }
@@ -2461,7 +2897,7 @@ mod tests {
             let raw = json!({"font_size": pt, FONT_SIZE_UNIT: "pt"}).to_string();
             std::fs::write(&path, &raw).unwrap();
             for pixels_differ in [true, false] {
-                let loaded = Settings::load_for(&path, pixels_differ).unwrap();
+                let loaded = load_for(&path, pixels_differ).unwrap();
                 assert_eq!(loaded.font_size, expected);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
             }
@@ -2474,7 +2910,7 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let raw = r#"{"sidebar_open":true}"#;
         std::fs::write(&path, raw).unwrap();
-        let mut loaded = Settings::load_for(&path, true).unwrap();
+        let mut loaded = load_for(&path, true).unwrap();
         assert_eq!(loaded.font_size, crate::platform::DEFAULT_FONT_SIZE);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -2492,7 +2928,7 @@ mod tests {
         );
         assert_eq!(saved["ui_scale"], 1.2);
         assert_eq!(
-            Settings::load_for(&path, true).unwrap().font_size,
+            load_for(&path, true).unwrap().font_size,
             crate::platform::DEFAULT_FONT_SIZE
         );
     }
@@ -2503,7 +2939,7 @@ mod tests {
         let path = dir.path().join("workspace.json");
         let raw = r#"{"font_size":15}"#;
         std::fs::write(&path, raw).unwrap();
-        let mut loaded = Settings::load_for(&path, false).unwrap();
+        let mut loaded = load_for(&path, false).unwrap();
         assert_eq!(loaded.font_size, 15.);
         assert_eq!(loaded.font_size_unit, FontSizeUnit::Pt);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -2514,10 +2950,7 @@ mod tests {
         // So the same file read where points are not pixels is not shrunk.
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
         for pixels_differ in [false, true] {
-            assert_eq!(
-                Settings::load_for(&path, pixels_differ).unwrap().font_size,
-                15.
-            );
+            assert_eq!(load_for(&path, pixels_differ).unwrap().font_size, 15.);
         }
     }
 
@@ -2526,11 +2959,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         std::fs::write(&path, br#"{"font_size":15,"font_size_unit":"px"}"#).unwrap();
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
         let saved = on_disk(&path);
         assert_eq!(saved["font_size"], 11.5);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
     }
 
     #[test]
@@ -2541,7 +2974,7 @@ mod tests {
             let raw = json!({"font_size": 15, FONT_SIZE_UNIT: unit}).to_string();
             for pixels_differ in [true, false] {
                 std::fs::write(&path, &raw).unwrap();
-                let mut loaded = Settings::load_for(&path, pixels_differ).unwrap();
+                let mut loaded = load_for(&path, pixels_differ).unwrap();
                 assert_eq!(loaded.font_size, 15., "{unit}");
                 assert_eq!(loaded.font_size_unit, FontSizeUnit::Pt);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
@@ -2559,8 +2992,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         std::fs::write(&path, br#"{"font_size":16}"#).unwrap();
-        let mut a = Settings::load_for(&path, true).unwrap();
-        let mut b = Settings::load_for(&path, true).unwrap();
+        let mut a = load_for(&path, true).unwrap();
+        let mut b = load_for(&path, true).unwrap();
         assert_eq!((a.font_size, b.font_size), (12., 12.));
 
         a.ui_scale = 1.2;
@@ -2578,7 +3011,7 @@ mod tests {
         assert_eq!(saved["font_size"], 14.);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
         assert_eq!(saved["ui_scale"], 1.2);
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 14.);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 14.);
     }
 
     #[test]
@@ -2590,7 +3023,7 @@ mod tests {
         // A directory where the lock file goes fails every write, even as root.
         let lock = dir.path().join("workspace.json.lock");
         std::fs::create_dir(&lock).unwrap();
-        let mut loaded = Settings::load_for(&path, true).unwrap();
+        let mut loaded = load_for(&path, true).unwrap();
         assert_eq!(loaded.font_size, 11.5);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 
@@ -2600,8 +3033,8 @@ mod tests {
         let saved = on_disk(&path);
         assert_eq!(saved["font_size"], 11.5);
         assert_eq!(saved[FONT_SIZE_UNIT], "pt");
-        assert_eq!(saved["sidebar_open"], true);
-        assert_eq!(Settings::load_for(&path, true).unwrap().font_size, 11.5);
+        assert_eq!(state_on_disk(&path)["sidebar_open"], true);
+        assert_eq!(load_for(&path, true).unwrap().font_size, 11.5);
     }
 
     fn host(endpoint: &str, remote_control: bool) -> Host {
@@ -2610,6 +3043,7 @@ mod tests {
             endpoint: endpoint.into(),
             remote_control,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,
@@ -2782,7 +3216,7 @@ mod tests {
         let revoked = std::fs::read(&path).unwrap();
 
         let before = stale.saved_base.0.clone();
-        stale.hosts[2].collapsed = true;
+        stale.hosts[2].label = "renamed".into();
         let error = stale.save_merged(&path).unwrap_err();
         assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
         assert_eq!(
@@ -3049,7 +3483,8 @@ mod tests {
         let mut settings = two_hosts();
         settings.save(&path).unwrap();
         let raw = on_disk(&path);
-        assert!(raw.get("workspaces").is_none() && raw.get("last_workspace").is_none());
+        assert!(raw.get("workspaces").is_none());
+        assert_eq!(state_on_disk(&path)["last_workspace"], Value::Null);
         settings.workspaces = vec![named(
             "a",
             "Build",
@@ -3077,8 +3512,11 @@ mod tests {
         ] {
             let mut raw = on_disk(&path);
             raw["workspaces"] = workspaces;
-            raw["last_workspace"] = last;
             std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+            let state_path = Settings::state_path_for(&path);
+            let mut state = on_disk(&state_path);
+            state["last_workspace"] = last;
+            std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
             let loaded = Settings::load(&path).unwrap();
             assert!(
                 loaded
@@ -3134,11 +3572,11 @@ mod tests {
         a.save_merged(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap().workspaces.len(), 2);
 
-        // A deletes Gamma; its stale last_workspace goes with it.
+        // A deletes Gamma: the state that still names it opens no workspace.
         a.workspaces.retain(|ws| ws.id != "c");
         a.save_merged(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().last_workspace, None);
         let raw = on_disk(&path);
-        assert!(raw.get("last_workspace").is_none());
         assert_eq!(raw["workspaces"][0]["layout"], two);
 
         // Removing a host drops its slots from every saved workspace.
@@ -3196,8 +3634,8 @@ mod tests {
         let path = dir.path().join("workspace.json");
         two_hosts().save(&path).unwrap();
         let mut raw = on_disk(&path);
-        // A future version's nested fields, an unreadable future layout, a last workspace
-        // this version would drop, and pins with an endpoint this window does not list.
+        // A future version's nested fields, an unreadable future layout, and pins with an
+        // endpoint this window does not list.
         raw["workspaces"] = json!([
             {"id":"w","name":"W","future":{"x":1},
              "layout":{"split":"right","ratio":0.5,"tilt":3,
@@ -3205,7 +3643,6 @@ mod tests {
                  "second":{"endpoint":"ssh://gone","session":"t"}}},
             {"id":"v2","name":"V2","layout":{"kind":"grid_v2","cols":3}}
         ]);
-        raw["last_workspace"] = json!("w");
         raw["pinned_tabs"] = json!([
             {"endpoint":E1,"session":"s","window":"w1","future_pin":7},
             {"endpoint":"ssh://gone","session":"s","window":"w2"}
@@ -3222,10 +3659,10 @@ mod tests {
         settings.save_merged(&path).unwrap();
         let after = on_disk(&path);
         assert_eq!(after["workspaces"], raw["workspaces"]);
-        assert_eq!(after["last_workspace"], raw["last_workspace"]);
         assert_eq!(after["pinned_tabs"], raw["pinned_tabs"]);
-        assert_eq!(after["sidebar_width"], json!(300.0));
-        assert_eq!(after["hosts"][0]["collapsed"], json!(true));
+        let state = state_on_disk(&path);
+        assert_eq!(state["sidebar_width"], json!(300.0));
+        assert_eq!(state["collapsed_hosts"], json!({E1: true}));
         assert_eq!(after["hosts"][0]["label"], json!("Renamed"));
     }
 
@@ -3242,6 +3679,7 @@ mod tests {
             shell: None,
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             shared: None,
         });
         initial.save(&path).unwrap();
@@ -3463,7 +3901,7 @@ mod tests {
                 });
             }
         });
-        let saved = on_disk(&path);
+        let saved = state_on_disk(&path);
         for index in 0..8 {
             assert_eq!(
                 saved["sessions"][format!("unix:///host-{index}")],

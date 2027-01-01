@@ -16,10 +16,14 @@ mod activity_subtasks_tests;
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
+#[path = "block_ui_tests.rs"]
+mod block_ui_tests;
 #[path = "blur_tests.rs"]
 mod blur_tests;
 #[path = "claim_tests.rs"]
 mod claim_tests;
+#[path = "clipboard_read_tests.rs"]
+mod clipboard_read_tests;
 #[path = "close_if_program_tests.rs"]
 mod close_if_program_tests;
 #[path = "command_tests.rs"]
@@ -30,6 +34,8 @@ mod compatibility_tests;
 mod copy_mode_tests;
 #[path = "cursor_blink_tests.rs"]
 mod cursor_blink_tests;
+#[path = "cursor_glide_tests.rs"]
+mod cursor_glide_tests;
 #[path = "directory_tests.rs"]
 mod directory_tests;
 #[path = "hot_path_bench_tests.rs"]
@@ -58,6 +64,8 @@ mod floating_tests;
 mod focus_history_tests;
 #[path = "font_settings_tests.rs"]
 mod font_settings_tests;
+#[path = "font_smoothing_tests.rs"]
+mod font_smoothing_tests;
 #[path = "font_weight_tests.rs"]
 mod font_weight_tests;
 #[path = "header_fading_tests.rs"]
@@ -100,6 +108,8 @@ mod pane_header_icon_tests;
 mod pane_header_tests;
 #[path = "pane_verb_tests.rs"]
 mod pane_verb_tests;
+#[path = "pause_retries_tests.rs"]
+mod pause_retries_tests;
 #[path = "polish_tests.rs"]
 mod polish_tests;
 #[path = "program_icon_tests.rs"]
@@ -170,6 +180,8 @@ mod updates_tests;
 mod wheel_commit_tests;
 #[path = "window_controls_tests.rs"]
 mod window_controls_tests;
+#[path = "window_state_tests.rs"]
+mod window_state_tests;
 #[path = "wiring_tests.rs"]
 mod wiring_tests;
 #[path = "working_dots_tests.rs"]
@@ -197,6 +209,8 @@ use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
 mod appearance_tests;
 #[path = "drag_tests.rs"]
 mod drag_tests;
+#[path = "terminal_appearance_tests.rs"]
+mod terminal_appearance_tests;
 
 fn workspace() -> Workspace {
     workspace_hosts(1)
@@ -222,6 +236,7 @@ fn workspace_before_focus(count: usize) -> Workspace {
                 },
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
@@ -360,7 +375,6 @@ fn launch_after_removing_local_host_uses_the_saved_ssh_host_unless_overridden() 
                 preferred: None,
                 create: Some(NewSession {
                     label: Some("foo".into()),
-                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
                     shell: Some("fish".into()),
                     ..Default::default()
                 }),
@@ -422,7 +436,6 @@ fn rex_server_overrides_the_saved_host_and_endpoint_flag_overrides_rex_server() 
                 preferred: None,
                 create: Some(NewSession {
                     label: Some("foo".into()),
-                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
                     ..Default::default()
                 }),
             },
@@ -470,7 +483,7 @@ fn the_window_size_is_saved_once_a_resize_settles_but_not_when_maximized_or_full
         ws.save_window_size().is_some(),
         "waits for a drag to settle"
     );
-    assert!(!ws.settings_path.exists());
+    assert!(!ws.state_path.exists());
     ws.resized = Some(Instant::now() - Duration::from_secs(2));
     // A new resize starts the settle delay again.
     ws.window_resized([1100.4, 749.6], false, false);
@@ -495,7 +508,7 @@ fn the_window_size_is_saved_once_a_resize_settles_but_not_when_maximized_or_full
     assert!(ws.in_full_screen());
     ws.window_resized([1000., 700.], false, false);
     assert!(!ws.in_full_screen() && ws.resized.is_some());
-    std::fs::remove_file(&ws.settings_path).unwrap();
+    assert!(!ws.settings_path.exists(), "a size is not a preference");
 }
 
 #[test]
@@ -504,6 +517,7 @@ fn a_failed_window_size_save_rebuilds_to_show_the_notice() {
     let parent = ws.settings_path.clone();
     std::fs::write(&parent, "not a directory").unwrap();
     ws.settings_path = parent.join("workspace.json");
+    ws.state_path = Settings::state_path_for(&ws.settings_path);
     let mut tx = rune::Tx::default();
     super::poll(&mut ws, 0., &mut tx);
     assert!(!super::poll(&mut ws, 0., &mut tx));
@@ -540,7 +554,6 @@ fn window_layout_remembers_window_points_not_interface_zoom() {
         relaunch(&rt.state).settings.window_size,
         Some([1200., 800.])
     );
-    std::fs::remove_file(&rt.state.settings_path).unwrap();
 }
 
 #[test]
@@ -1020,11 +1033,12 @@ fn with_tabs(mut ws: Workspace, active: &str) -> (Workspace, flume::Receiver<Hos
             "windows": [
                 {"window_id": "single", "label": "server", "focused_block_id": "block:a",
                  "layers": [{"kind": "tiled", "layout": {"block_id": "block:a"},
-                    "blocks": [{"block_id": "block:a"}]}]},
+                    "blocks": [{"block_id": "block:a", "creator_name": "com.superlogical.terminal"}]}]},
                 {"window_id": "split", "label": "dev", "focused_block_id": "block:b",
                  "layers": [{"kind": "tiled", "layout": {"split": {"direction": "horizontal", "ratio": 0.5,
                     "before": {"block_id": "block:b"}, "after": {"block_id": "block:c"}}},
-                    "blocks": [{"block_id": "block:b"}, {"block_id": "block:c"}]}]}
+                    "blocks": [{"block_id": "block:b", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:c", "creator_name": "com.superlogical.terminal"}]}]}
             ]
         }))
         .expect("a view"),
@@ -1882,7 +1896,7 @@ fn scaled_pointer_hits_and_sidebar_drag_use_window_deltas_once() {
         (rt.state.sidebar.width() - before - 20.).abs() < 1.,
         "30 window points = 20 layout points at 150%"
     );
-    std::fs::remove_file(&rt.state.settings_path).unwrap();
+    assert!(!rt.state.settings_path.exists() && rt.state.state_path.exists());
 }
 
 #[test]
@@ -2633,6 +2647,7 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     ws.theme_dirs = ThemeDirs {
         user: Some(root.to_path_buf()),
         system: vec![],
+        desktop: vec![],
     };
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
@@ -2645,7 +2660,7 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     click(&mut rt, "terminal-theme");
     assert!(matches!(
         rt.state.panel.as_ref().map(|p| &p.kind),
-        Some(PanelKind::Themes)
+        Some(PanelKind::Themes(_))
     ));
     assert_eq!(rt.state.theme_swatches["Rex Test Mocha"][0], 0x1e1e2e);
     assert_eq!(rt.state.theme_swatches["Paper"][0], 0xf2eede);
@@ -2657,18 +2672,19 @@ fn the_theme_picker_filters_declares_to_every_host_and_returns_to_settings() {
     };
     let row = |label: &str, group: &str, current| (label.to_owned(), group.to_owned(), current);
     let all = rows(&rt.state);
-    assert_eq!(all.len(), 55);
+    assert_eq!(all.len(), 56);
     assert_eq!(
-        all[..4],
+        all[..5],
         [
             row("Follow server", "Server", true),
             row("Rex default colours", "Server", false),
+            row("Match system appearance", "System", false),
             row("Follow chrome", "Built in", false),
             row("S2Code Dark", "Built in", false)
         ]
     );
     assert_eq!(
-        all[53..],
+        all[54..],
         [
             row("Rex Test Mocha", "Dark", false),
             row("Paper", "Light", false)
@@ -4706,6 +4722,7 @@ fn a_chrome_palette_applies_at_once_and_brings_its_terminal_theme_until_one_is_c
     let mut ws = workspace_hosts(2);
     ws.theme_dirs.user = None;
     ws.theme_dirs.system.clear();
+    ws.theme_dirs.desktop.clear();
     let hosts = [capture_host(&mut ws, 0), capture_host(&mut ws, 1)];
     ws.perform(Intent::Settings, &mut rune::Tx::default());
     let mut rt = runtime(ws);
@@ -6007,9 +6024,11 @@ fn another_machine_takes_a_user_and_connects_over_ssh() {
     );
 
     rt.state.panel.as_mut().unwrap().inputs[2] = rune::TextEdit::new("");
+    click(&mut rt, "pause-retries");
     click(&mut rt, "save-form");
     assert!(rt.state.panel.is_none());
     let host = &rt.state.settings.hosts[1];
+    assert!(host.pauses_retries());
     assert_eq!(host.label, "box");
     assert_eq!(host.endpoint, "ssh://admin@box.tail1234.ts.net");
     assert_eq!(rt.state.active, 1);
