@@ -1314,6 +1314,8 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             Some(("Install Rex on this host…", Intent::InstallSsh(host)))
         } else if s.can_check_key(host).is_some() {
             Some(("Check host key…", Intent::HostKey(host)))
+        } else if s.can_set_up_local(host) {
+            Some((super::local_install::ACTION, Intent::SetUpLocal))
         } else {
             None
         };
@@ -1427,6 +1429,14 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             Pill::Neutral,
             32.,
             move |s, tx| s.perform(Intent::HostKey(host), tx),
+        )
+    } else if s.can_set_up_local(s.active) {
+        pill(
+            "offer-local-setup",
+            super::local_install::ACTION,
+            Pill::Neutral,
+            32.,
+            |s, tx| s.perform(Intent::SetUpLocal, tx),
         )
     } else {
         el()

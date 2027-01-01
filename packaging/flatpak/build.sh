@@ -59,8 +59,9 @@ permissions=(
     --share=network --share=ipc --device=dri
     --socket=wayland --socket=fallback-x11 --socket=pulseaudio --socket=ssh-auth
     --filesystem=home
-    # A personal server's socket, and a machine-wide one's.
-    --filesystem=xdg-run/rex --filesystem=/run/rex
+    # A personal server's socket, and a machine-wide one's. The first is made if it is missing,
+    # so a server set up while the app runs is found.
+    --filesystem=xdg-run/rex:create --filesystem=/run/rex
     # SSH agents Settings can pick.
     --filesystem=xdg-run/gcr --filesystem=xdg-run/keyring --filesystem=xdg-run/gnupg
     --filesystem=xdg-run/ssh-agent.socket --filesystem=xdg-run/openssh_agent

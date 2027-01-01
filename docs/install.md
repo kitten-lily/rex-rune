@@ -210,8 +210,8 @@ flatpak run io.github.kitten_lily.rex-rune
 - **Rex is not included.** `rex`, `tailscale`, `axel` and `systemctl` run on the host, looked up
   in `~/.local/bin`, `/usr/local/bin`, then `PATH`. SSH connections use the runtime's `ssh` with
   your own `~/.ssh` and agent, so a `ProxyCommand` must name a program the runtime has.
-- **Start Rex once before the app.** Flatpak can only share a socket folder that exists when the
-  app starts (`$XDG_RUNTIME_DIR/rex`, or `/run/rex` for a machine-wide server).
+- **No Rex yet?** Choose [**Set up Rex on this computer…**](hosts.md#set-up-rex-on-this-computer).
+  A machine-wide server's `/run/rex` is only seen if it exists when the app starts.
 - **Settings** are the native install's (`~/.config/rex-rune`). Window state is copied from it on
   the first start and then kept in `~/.var/app/io.github.kitten_lily.rex-rune`.
 - **Not available:** changing the launcher's icon, and seeing a Rex unit installed in `/usr`

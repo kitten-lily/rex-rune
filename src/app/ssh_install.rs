@@ -281,6 +281,7 @@ impl Workspace {
         if let Some(run) = &self.ssh_install {
             self.stop_install(run.run);
         }
+        self.stop_local_setup();
     }
 
     pub(super) fn stop_install_for_host(&mut self, index: usize) {

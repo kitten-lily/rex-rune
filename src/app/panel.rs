@@ -62,6 +62,8 @@ pub enum Intent {
     /// Review an opt-in, one-time personal server start.
     StartSsh(usize),
     InstallSsh(usize),
+    /// Review setting up Rex on this computer.
+    SetUpLocal,
     HostKey(usize),
     /// The default shell form for a host.
     HostShell(usize),
@@ -254,6 +256,7 @@ impl Intent {
                 | Intent::DownloadFolder
                 | Intent::StartSsh(_)
                 | Intent::InstallSsh(_)
+                | Intent::SetUpLocal
                 | Intent::HostKey(_)
                 | Intent::OpenPrompt(_)
                 | Intent::RenameSession
@@ -583,6 +586,7 @@ pub enum PanelKind {
     InstallSsh {
         endpoint: String,
     },
+    SetUpLocal,
     HostKey {
         endpoint: String,
     },
@@ -762,6 +766,7 @@ impl Panel {
             | PanelKind::Confirm { .. }
             | PanelKind::StartSsh { .. }
             | PanelKind::InstallSsh { .. }
+            | PanelKind::SetUpLocal
             | PanelKind::HostKey { .. }
             | PanelKind::ShortcutMenu
             | PanelKind::ResetShortcuts

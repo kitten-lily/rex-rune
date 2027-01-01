@@ -53,6 +53,7 @@ mod activity_settings;
 mod axel_colors;
 mod collapsed_sessions;
 mod host_key;
+mod local_install;
 mod pair_device;
 mod pane_focus;
 mod pane_header;

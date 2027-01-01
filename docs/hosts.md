@@ -192,6 +192,25 @@ if a quoted known-hosts path includes a space followed by `/`, which can look
 like the start of a second path. Setup also refuses an SSH configuration with
 `StrictHostKeyChecking no`; Rex makes its own SSH calls during setup.
 
+## Set up Rex on this computer
+
+On Linux, while this computer's own server isn't connected, the first-launch view, the
+disconnected pane and the command palette offer **Set up Rex on this computer…**. It looks at
+what is installed, then shows the one command it would run. **Not now** is the default.
+
+| Found | Runs |
+| --- | --- |
+| No Rex | Rex's own installer with `--user`: `rex` goes in `~/.local/bin`, without root |
+| Rex, with systemd | `rex server install` |
+| Rex, without systemd | `rex server start` |
+
+With systemd, both of the first two enable your `rex.socket` and lingering, so the server starts
+when something connects and keeps running after you log out. Rex's output stays in the dialog.
+**Stop** or closing it ends the command; running it again is safe. Afterwards the client
+reconnects. For an install for every account, the dialog has a command to copy, because that
+needs root. Nothing is offered when you are signed in as root. In this fork's
+[Flatpak](install.md#flatpak-this-fork) all of it runs on the host.
+
 ## SSH setup
 
 If SSH works but finds no default socket, the same three surfaces offer:

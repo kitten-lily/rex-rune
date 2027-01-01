@@ -321,3 +321,134 @@ fn an_unchanged_file_from_an_earlier_launch_still_shows_the_setup_view() {
         "a second launch before any server or host still has nothing to show"
     );
 }
+
+#[cfg(target_os = "linux")]
+mod set_up_local {
+    use super::*;
+    use crate::app::local_install::Phase;
+    use rex_rune::{local_install::Plan, ssh::install::Event};
+
+    fn phase(rt: &Runtime<Workspace>) -> &Phase {
+        &rt.state.local_setup.as_ref().expect("a setup").phase
+    }
+
+    fn settle(rt: &mut Runtime<Workspace>) {
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+    }
+
+    #[test]
+    fn it_runs_only_after_the_confirmation_and_then_connects() {
+        let mut ws = first_launch(&["rex-rune"], None);
+        let rx = capture_host(&mut ws, 0);
+        let mut rt = runtime_at(ws, (1440., 900.));
+        click(&mut rt, "first-run-set-up");
+        let old = rt.state.local_setup.as_ref().unwrap().run;
+        assert_eq!(phase(&rt), &Phase::Checking);
+        rt.update(|s, _| s.local_setup_checked(old, Ok(Plan::Install)));
+        settle(&mut rt);
+        assert!(has(&rt, "copy-system-setup"));
+        // Enter is the safe way out, and the setup view is as it was.
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.panel.is_none() && rt.state.local_setup.is_none());
+        assert!(rt.state.first_run());
+
+        click(&mut rt, "first-run-set-up");
+        let run = rt.state.local_setup.as_ref().unwrap().run;
+        rt.update(|s, _| s.local_setup_checked(old, Ok(Plan::Start)));
+        assert_eq!(phase(&rt), &Phase::Checking, "a late answer is ignored");
+        rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install)));
+        settle(&mut rt);
+        click(&mut rt, "begin-local-setup");
+        assert_eq!(phase(&rt), &Phase::Running(Plan::Install));
+        press(&mut rt, Key::Enter);
+        assert!(
+            rt.state.panel.is_some(),
+            "Enter does not stop a running install"
+        );
+        assert!(rx.try_iter().next().is_none(), "nothing connects early");
+        rt.update(|s, _| s.local_setup_event(run, Event::Exited { code: Some(0) }));
+        assert!(rx.try_iter().any(|c| matches!(c, HostCommand::Reconnect)));
+    }
+
+    #[test]
+    fn a_failure_or_a_closed_dialog_never_connects() {
+        for close in [false, true] {
+            let mut ws = first_launch(&["rex-rune"], None);
+            let rx = capture_host(&mut ws, 0);
+            let mut rt = runtime_at(ws, (1440., 900.));
+            click(&mut rt, "first-run-set-up");
+            let run = rt.state.local_setup.as_ref().unwrap().run;
+            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Service)));
+            settle(&mut rt);
+            assert!(!has(&rt, "copy-system-setup"), "Rex is already here");
+            click(&mut rt, "begin-local-setup");
+            if close {
+                press(&mut rt, Key::Escape);
+                assert!(rt.state.panel.is_none());
+                assert_eq!(phase(&rt), &Phase::Stopping);
+            }
+            let code = (!close).then_some(1);
+            rt.update(|s, _| s.local_setup_event(run, Event::Exited { code }));
+            assert_eq!(
+                phase(&rt),
+                &Phase::Finished {
+                    code,
+                    stopped: close
+                }
+            );
+            assert!(rx.try_iter().next().is_none());
+            assert!(rt.state.first_run());
+        }
+    }
+
+    #[test]
+    fn it_is_offered_for_this_computers_own_server_while_it_is_not_connected() {
+        let mut ws = first_launch(&["rex-rune"], None);
+        assert!(ws.can_set_up_local(0));
+        ws.hosts[0].model.connected = true;
+        assert!(!ws.can_set_up_local(0), "connected");
+        ws.hosts[0].model.connected = false;
+        ws.settings.hosts[0].endpoint = "ssh://box".into();
+        assert!(!ws.can_set_up_local(0), "another computer");
+        ws.perform(Intent::SetUpLocal, &mut rune::Tx::default());
+        assert!(ws.panel.is_none() && ws.local_setup.is_none());
+    }
+
+    /// Run alone with `REX_TEST_SNAP_DIR`.
+    #[test]
+    #[ignore = "run individually with REX_TEST_SNAP_DIR"]
+    fn set_up_local_draws() {
+        for (size, name) in [((1024., 700.), "wide"), ((640., 480.), "small")] {
+            // A fresh painter: each runtime has its own atlas.
+            let mut camera =
+                crate::app::tests::pane_verb_tests::Camera::new().expect("REX_TEST_SNAP_DIR");
+            let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+            let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+            let mut ws = first_launch(&["rex-rune"], None);
+            ws.viewport = [size.0, size.1];
+            let mut rt = Runtime::with_text(
+                ws,
+                view,
+                size,
+                Env::new(true, 1.),
+                rune::text::TextSystem::new(fonts.files, fonts.families),
+            );
+            settle(&mut rt);
+            camera.snap(&mut rt, &format!("{name}-first-run"));
+            click(&mut rt, "first-run-set-up");
+            let run = rt.state.local_setup.as_ref().unwrap().run;
+            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install)));
+            settle(&mut rt);
+            camera.snap(&mut rt, &format!("{name}-review"));
+            click(&mut rt, "begin-local-setup");
+            rt.update(|s, _| {
+                s.local_setup_event(run, Event::Output("Downloading https://pkgs.superlogical.com/rex/install.sh\n+ verify sha256 47df3bb322d16f61\n+ ~/.local/bin/rex server install\n".into()));
+                s.local_setup_event(run, Event::Exited { code: Some(0) });
+            });
+            settle(&mut rt);
+            camera.snap(&mut rt, &format!("{name}-finished"));
+        }
+    }
+}

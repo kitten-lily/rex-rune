@@ -486,7 +486,11 @@ impl Run {
         Self::spawn(target, setup::local_rex().as_os_str(), agent, events)
     }
 
-    fn spawn_command(cmd: &mut Command, events: impl Fn(Event) + Send + 'static) -> Result<Self> {
+    /// Runs any command in the same kind of terminal.
+    pub(crate) fn spawn_command(
+        cmd: &mut Command,
+        events: impl Fn(Event) + Send + 'static,
+    ) -> Result<Self> {
         let pty = Pty::spawn(cmd).context("Couldn't start Rex in an install terminal")?;
         let shared = Arc::new(Mutex::new(Shared {
             pty,

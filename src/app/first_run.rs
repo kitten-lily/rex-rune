@@ -6,8 +6,9 @@
 //! `REX_SERVER`, a session option or a `rex://session` link. It ends for this window, never to
 //! come back, once the person asks to connect (Use this computer, or any Retry), the host
 //! connects for the first time, or the host list changes. After that a failure shows as it
-//! always did. Nothing here starts, probes or configures a server: the host's worker keeps
-//! trying as it always does, so a Rex started later is found on its own.
+//! always did. Showing it starts, probes and configures nothing: the host's worker keeps trying
+//! as it always does, so a Rex started later is found on its own. On Linux it also offers to
+//! set Rex up here ([`super::local_install`]), which asks first.
 use super::{
     panel::Intent,
     theme::*,
@@ -17,7 +18,7 @@ use super::{
 use rune::{El, Tx, col, row, text};
 
 pub const TITLE: &str = "Connect to a Rex server";
-pub const BODY: &str = "Rex Rune shows terminals from a Rex server. Add a server you already use, or start Rex on this computer and Rex Rune will connect to it.";
+pub const BODY: &str = "Rex Rune shows terminals from a Rex server. Add a server you already use, or use Rex on this computer.";
 pub const ADD_HOST: &str = "Add host…";
 pub const USE_THIS_COMPUTER: &str = "Use this computer";
 pub const FOOTER: &str = "Rex Rune connects on its own when Rex starts on this computer.";
@@ -115,6 +116,16 @@ impl Workspace {
                             .preserve_focus_on_press(true),
                         ),
                 )
+                .children(self.can_set_up_local(self.active).then(|| {
+                    pill(
+                        "first-run-set-up",
+                        super::local_install::ACTION,
+                        Pill::Neutral,
+                        32.,
+                        |s: &mut Workspace, tx: &mut Tx| s.perform(Intent::SetUpLocal, tx),
+                    )
+                    .preserve_focus_on_press(true)
+                }))
                 .child(
                     text(FOOTER)
                         .key("first-run-footer")

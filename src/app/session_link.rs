@@ -185,6 +185,7 @@ impl Workspace {
                         | PanelKind::AgentChange { .. }
                         | PanelKind::StartSsh { .. }
                         | PanelKind::InstallSsh { .. }
+                        | PanelKind::SetUpLocal
                         | PanelKind::HostKey { .. }
                         | PanelKind::Form(_)
                         | PanelKind::PairDevice(_)

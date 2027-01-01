@@ -363,6 +363,7 @@ pub struct Workspace {
     pub ssh_agent: super::ssh_agent::SshAgentState,
     pub ssh_setup: super::ssh_setup::Setup,
     pub(super) ssh_install: Option<super::ssh_install::Install>,
+    pub(super) local_setup: Option<super::local_install::Setup>,
     pub(super) install_serial: u64,
     pub(super) host_key: super::host_key::Check,
     /// The tailnet's machines, for Add host.
@@ -699,6 +700,7 @@ impl Workspace {
             ssh_agent: Default::default(),
             ssh_setup: Default::default(),
             ssh_install: None,
+            local_setup: None,
             install_serial: 0,
             host_key: Default::default(),
             discovery: Default::default(),
@@ -3351,6 +3353,7 @@ impl Workspace {
             Intent::AddHost => self.open_add_host(),
             Intent::StartSsh(host) => self.preview_ssh_start(host),
             Intent::InstallSsh(host) => self.preview_ssh_install(host),
+            Intent::SetUpLocal => self.open_local_setup(),
             Intent::HostKey(host) => self.preview_host_key(host),
             Intent::AddMachine(index) => self.add_machine(index, tx),
             Intent::MachineForm(index) => self.machine_form(index),
@@ -4290,6 +4293,7 @@ impl Workspace {
                     | PanelKind::AgentChange { .. }
                     | PanelKind::StartSsh { .. }
                     | PanelKind::InstallSsh { .. }
+                    | PanelKind::SetUpLocal
                     | PanelKind::PairDevice(_)
                     | PanelKind::PairingSheet(_)
                     | PanelKind::Prompt(_)

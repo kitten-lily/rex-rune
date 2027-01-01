@@ -1204,6 +1204,18 @@ impl Workspace {
                 .detail(name.clone()),
             );
         }
+        if self.can_set_up_local(host) {
+            rows.push(
+                Command::new(
+                    "host.set_up_local",
+                    G,
+                    super::local_install::ACTION,
+                    Intent::SetUpLocal,
+                )
+                .keywords("install rex server start local")
+                .detail(name.clone()),
+            );
+        }
         for waiting in self.waiting_prompts() {
             let label = self
                 .host_index(waiting.host)
