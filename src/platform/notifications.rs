@@ -21,8 +21,13 @@ pub fn process_start_time() -> u64 {
     0
 }
 
+/// `None` where another window's process can't be looked up: in Flatpak each has its own
+/// process ids. [`socket_answers`] tells there instead.
 #[cfg(unix)]
 pub fn process_alive(pid: u32, started: u64) -> Option<bool> {
+    if super::flatpak::instance().is_some() {
+        return None;
+    }
     Some(
         super::process::exists(pid)
             && (started == 0 || super::process::start_time(pid) == Some(started)),
@@ -50,6 +55,17 @@ pub fn monotonic_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Whether a window still has this doorbell open. A socket whose window ended refuses.
+#[cfg(unix)]
+pub fn socket_answers(path: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound().is_ok_and(|socket| socket.connect(path).is_ok())
+}
+
+#[cfg(windows)]
+pub fn socket_answers(_: &Path) -> bool {
+    false
 }
 
 pub struct Socket {

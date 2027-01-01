@@ -374,7 +374,14 @@ pub struct Record {
     /// [`Records::clean_up_leftovers`]).
     #[serde(default)]
     pub created: u64,
+    /// The Flatpak sandbox `pid` belongs to. Absent outside Flatpak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<u32>,
 }
+
+/// How long a partial file from another sandbox is left alone: nothing in here can tell
+/// whether its window still runs.
+const KEEP_OTHER_SANDBOX: u64 = 24 * 60 * 60;
 
 /// How long a leftover that can't be dealt with (its folder isn't there, say) is remembered.
 const KEEP_UNREACHABLE: u64 = 30 * 24 * 60 * 60;
@@ -423,7 +430,10 @@ impl Record {
     /// record made where the start time could not be read is running for as long as any
     /// process has its id.
     fn running(&self) -> bool {
-        use crate::platform::process;
+        use crate::platform::{flatpak, process};
+        if self.sandbox != flatpak::instance() {
+            return unix_now().saturating_sub(self.created) < KEEP_OTHER_SANDBOX;
+        }
         if self.started == 0 {
             return process::exists(self.pid);
         }
@@ -454,7 +464,7 @@ impl Records {
         // A name of its own per save, so no two writers ever share a temporary file.
         let temporary = self.path.with_extension(format!(
             "json.tmp.{}.{}",
-            std::process::id(),
+            crate::platform::flatpak::window_process(),
             TEMPORARIES.fetch_add(1, Ordering::Relaxed)
         ));
         let written = std::fs::write(&temporary, serde_json::to_vec_pretty(file)?)
@@ -475,6 +485,7 @@ impl Records {
             pid,
             started: crate::platform::process::start_time(pid).unwrap_or(0),
             created: unix_now(),
+            sandbox: crate::platform::flatpak::instance(),
         });
         self.save(&file)
     }

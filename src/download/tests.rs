@@ -987,6 +987,7 @@ fn leftover(dir: &Path, name: &str, pid: u32, started: u64) -> Record {
         pid,
         started,
         created: 0,
+        sandbox: None,
     }
 }
 
@@ -1018,6 +1019,30 @@ fn leftover_partials_of_dead_processes_are_deleted_and_forgotten() {
     assert!(records.list().is_empty());
     // Nothing left to do.
     assert!(records.clean_up_leftovers().is_empty());
+}
+
+#[test]
+fn another_sandboxs_partials_are_left_alone_for_a_day() {
+    let temp = Temp::new("sandbox");
+    let dir = temp.dir("out");
+    let records = temp.records();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = |uuid: &str, age: u64| {
+        let name = format!(".x.{uuid}.rex-part");
+        std::fs::write(dir.join(&name), "half").unwrap();
+        Record {
+            created: now - age,
+            sandbox: Some(7),
+            ..leftover(&dir, &name, DEAD, 5)
+        }
+    };
+    let (fresh, old) = (record(UUID_A, 60), record(UUID_B, 2 * 24 * 60 * 60));
+    write_records(&records, &[fresh.clone(), old.clone()]);
+    assert_eq!(records.clean_up_leftovers(), [dir.join(&old.name)]);
+    assert_eq!(records.list(), [fresh]);
 }
 
 #[test]

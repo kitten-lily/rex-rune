@@ -194,6 +194,33 @@ your home folder (`~/.local/bin`, `~/.local/share`), so it needs no
 its requirements below). Use one method or the other, not both: an install.sh
 binary earlier on `PATH` is the one your terminal starts.
 
+## Flatpak (this fork)
+
+`kitten-lily/rex-rune` publishes its own builds as a signed Flatpak repository, x86_64 only.
+Upstream does not. Flathub supplies the runtime.
+
+```sh
+flatpak install --user https://kitten-lily.github.io/rex-rune/rex-rune.flatpakref
+flatpak update                                        # later
+flatpak run io.github.kitten_lily.rex-rune
+```
+
+- **It is a way to install, not a sandbox.** It can read your home folder, reach your Rex
+  socket and run programs on the host.
+- **Rex is not included.** `rex`, `tailscale`, `axel` and `systemctl` run on the host, looked up
+  in `~/.local/bin`, `/usr/local/bin`, then `PATH`. SSH connections use the runtime's `ssh` with
+  your own `~/.ssh` and agent, so a `ProxyCommand` must name a program the runtime has.
+- **Start Rex once before the app.** Flatpak can only share a socket folder that exists when the
+  app starts (`$XDG_RUNTIME_DIR/rex`, or `/run/rex` for a machine-wide server).
+- **Settings** are the native install's (`~/.config/rex-rune`). Window state is copied from it on
+  the first start and then kept in `~/.var/app/io.github.kitten_lily.rex-rune`.
+- **Not available:** changing the launcher's icon, and seeing a Rex unit installed in `/usr`
+  (Settings → Server → **Keep on after restarts**).
+- Only the newest build is kept. Older binaries are on the fork's releases page.
+
+`packaging/flatpak/build.sh` makes the repository from a built binary; `fork-release.yml` runs it
+on every push to `master` and signs with the key in the `github-pages` environment.
+
 ## One-command user install or upgrade
 
 ```sh
@@ -407,4 +434,5 @@ supply-chain review and the findings applied to the installer.
 
 Packaging includes the Nix flake, Linux tarballs, Debian/Ubuntu packages, the
 pacman package and AppImages. RPM packages are provided for Fedora, Enterprise
-Linux 10 and openSUSE. Flatpak and AUR packages are not provided.
+Linux 10 and openSUSE. AUR packages are not
+provided; only this fork has a [Flatpak](#flatpak-this-fork).

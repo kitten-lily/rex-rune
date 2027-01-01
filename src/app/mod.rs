@@ -113,11 +113,16 @@ use workspace::Workspace;
 /// `StartupWMClass`.
 const APP_ID: &str = "dev.shuv.rex-rune";
 
+/// [`APP_ID`], or the Flatpak's own id, which names its launcher instead.
+pub(crate) fn own_app_id() -> &'static str {
+    rex_rune::platform::flatpak::app_id().unwrap_or(APP_ID)
+}
+
 /// The app id for this launch: `requested` when a desktop can use it (not empty, no control
 /// characters, at most 255 bytes), else [`APP_ID`], saying why on `log`.
 fn app_id(requested: Option<&str>, log: &mut impl std::io::Write) -> String {
     match requested {
-        None => APP_ID.into(),
+        None => own_app_id().into(),
         Some(id) if !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control) => {
             id.into()
         }
@@ -580,7 +585,8 @@ pub fn forward_link(options: &Options) -> bool {
         return false;
     };
     let settings = options.config.clone().unwrap_or_else(Settings::path);
-    let folder = platform::session_link::folder(&rex_rune::platform::dirs::runtime(), &settings);
+    let folder =
+        platform::session_link::folder(&rex_rune::platform::flatpak::shared_runtime(), &settings);
     platform::session_link::forward(
         &folder,
         link,
@@ -672,7 +678,8 @@ pub fn run(
     let links = if cfg!(test) || !rune_args.is_empty() {
         platform::session_link::Registration::default()
     } else {
-        let folder = platform::session_link::folder(&rex_rune::platform::dirs::runtime(), &path);
+        let folder =
+            platform::session_link::folder(&rex_rune::platform::flatpak::shared_runtime(), &path);
         let link_handle = handle.clone();
         platform::session_link::listen(
             &folder,

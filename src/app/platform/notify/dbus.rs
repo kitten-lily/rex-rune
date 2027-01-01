@@ -30,7 +30,7 @@ fn urgency(kind: Kind) -> u8 {
 /// is never heard twice, or at all with sounds off.
 fn hints(urgency: u8) -> HashMap<&'static str, Variant<'static>> {
     HashMap::from([
-        ("desktop-entry", Variant::from("dev.shuv.rex-rune")),
+        ("desktop-entry", Variant::from(crate::app::own_app_id())),
         ("urgency", Variant::from(urgency)),
         ("suppress-sound", Variant::from(true)),
     ])
@@ -253,7 +253,7 @@ impl Backend for Desktop {
                     &(
                         "Rex",
                         replaces,
-                        "dev.shuv.rex-rune",
+                        crate::app::own_app_id(),
                         summary,
                         body,
                         actions,
@@ -340,7 +340,7 @@ pub fn restart_failure(message: &str) -> anyhow::Result<()> {
                     &(
                         "Rex",
                         0u32,
-                        "dev.shuv.rex-rune",
+                        crate::app::own_app_id(),
                         "Rex restart failed",
                         notification_body(message, markup),
                         Vec::<String>::new(),

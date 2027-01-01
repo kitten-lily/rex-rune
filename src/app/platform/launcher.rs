@@ -59,7 +59,9 @@ pub fn sync_launcher(s: &Workspace) -> Result<()> {
 }
 
 fn editable(s: &Workspace) -> bool {
+    // Flatpak exports the launcher, and a copy made in here could not start the app.
     !(cfg!(test)
+        || rex_rune::platform::flatpak::app_id().is_some()
         || s.options.app_id.is_some()
         || s.options.config.is_some()
         || std::env::var_os("REX_CONFIG_DIR").is_some()

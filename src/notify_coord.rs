@@ -7,7 +7,7 @@ use crate::{
         activity::{DesktopNotice, ProgramState},
     },
     hosts::canonical_endpoint,
-    platform::{dirs, notifications::*},
+    platform::{flatpak, notifications::*},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,10 +227,16 @@ struct State {
 impl State {
     fn sweep(&mut self, now: u64, dir: &Path) {
         self.windows.retain(|p| {
-            let alive = process_alive(p.owner.pid, p.owner.started).unwrap_or_else(|| {
-                now.checked_sub(p.updated_ms)
-                    .is_some_and(|age| age < 60_000)
-            });
+            let alive = if flatpak::instance().is_some()
+                && let Some(socket) = &p.wake_socket
+            {
+                socket_answers(&dir.join(socket))
+            } else {
+                process_alive(p.owner.pid, p.owner.started).unwrap_or_else(|| {
+                    now.checked_sub(p.updated_ms)
+                        .is_some_and(|age| age < 60_000)
+                })
+            };
             if !alive && p.wake_socket.is_some() {
                 let _ = fs::remove_file(dir.join(p.owner.socket()));
             }
@@ -295,7 +301,7 @@ impl Coordinator {
     }
 
     pub fn runtime() -> Self {
-        Self::in_dir(&dirs::runtime())
+        Self::in_dir(&flatpak::shared_runtime())
     }
 
     pub fn in_dir(runtime: &Path) -> Self {
@@ -303,7 +309,7 @@ impl Coordinator {
         let this = Self(Some(Arc::new(Shared {
             dir: runtime.join("notifications-v1"),
             owner: Identity {
-                pid: std::process::id(),
+                pid: flatpak::window_process(),
                 started: process_start_time(),
                 instance: NEXT.fetch_add(1, Ordering::Relaxed),
             },

@@ -187,7 +187,7 @@ mod imp {
         // A socket left by an earlier process with this pid is stale: it is replaced.
         let name = format!(
             "w{}-{}",
-            std::process::id(),
+            rex_rune::platform::flatpak::window_process(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let socket = folder.join(format!("{name}.sock"));
