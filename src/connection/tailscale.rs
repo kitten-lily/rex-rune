@@ -12,7 +12,10 @@ use super::server_info::{self, ServerInfo};
 use crate::transport::Client;
 use rexrs::api::{
     Method,
-    server::{Tailscale, TailscaleDisable, TailscaleEnable, TailscaleLogin, TailscaleLogout},
+    server::{
+        Tailscale, TailscaleDisable, TailscaleEnable, TailscaleLogin, TailscaleLogout,
+        TailscaleRename,
+    },
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -34,7 +37,12 @@ const MAX_AUTH_URL: usize = 2048;
 pub enum TailscaleAction {
     /// Turn it on with this member access. `outbound` is left out, so Rex uses its own
     /// default: the API does not report `outbound` while Tailscale is off.
-    Enable { allow_tailnet_members: bool },
+    /// `hostname` is the device name to start with; without one Rex uses its configured name,
+    /// or `rex`.
+    Enable {
+        allow_tailnet_members: bool,
+        hostname: Option<String>,
+    },
     /// While it is on and untagged, change only who may connect, without restarting it. The
     /// worker sends it only if its latest report still says so, echoing that report's
     /// `outbound`.
@@ -43,6 +51,8 @@ pub enum TailscaleAction {
     /// connect out through it, keeping the reported member access. Tagged devices may change
     /// it too.
     SetOutbound { outbound: bool },
+    /// While it is on, change its device name, keeping its sign-in. Its address changes too.
+    Rename { hostname: String },
     /// Turn it off, keeping its sign-in.
     Disable,
     /// Ask Tailscale for a sign-in link.
@@ -57,6 +67,7 @@ impl TailscaleAction {
             Self::Enable { .. } | Self::SetMemberAccess { .. } | Self::SetOutbound { .. } => {
                 TailscaleEnable::NAME
             }
+            Self::Rename { .. } => TailscaleRename::NAME,
             Self::Disable => TailscaleDisable::NAME,
             Self::Login => TailscaleLogin::NAME,
             Self::Logout => TailscaleLogout::NAME,
@@ -69,7 +80,14 @@ impl TailscaleAction {
         match self {
             Self::Enable {
                 allow_tailnet_members,
-            } => json!(TailscaleEnable::new(*allow_tailnet_members)),
+                hostname,
+            } => {
+                let mut enable = TailscaleEnable::new(*allow_tailnet_members);
+                if let Some(hostname) = hostname {
+                    enable = enable.hostname(hostname);
+                }
+                json!(enable)
+            }
             Self::SetMemberAccess {
                 allow_tailnet_members,
             } => {
@@ -82,6 +100,7 @@ impl TailscaleAction {
             Self::SetOutbound { outbound } => {
                 json!(TailscaleEnable::new(latest.allow_tailnet_members).outbound(*outbound))
             }
+            Self::Rename { hostname } => json!(TailscaleRename::new(hostname)),
             Self::Disable => json!(TailscaleDisable::new()),
             Self::Login => json!(TailscaleLogin::new()),
             Self::Logout => json!(TailscaleLogout::new()),
@@ -121,6 +140,9 @@ impl TailscaleAction {
             Self::SetMemberAccess { .. } if !latest.tags.is_empty() => Some(Skip::Refused(
                 "Not sent: this device is tagged now, so it keeps tailnet member access.",
             )),
+            Self::Rename { .. } if !Phase::of(latest).is_on() => Some(Skip::Refused(
+                "Not sent: built-in Tailscale is off now. It uses the new name when the server restarts.",
+            )),
             Self::Enable { .. } if Phase::of(latest).is_on() => Some(Skip::Satisfied(
                 "Built-in Tailscale is already on. Nothing was sent.",
             )),
@@ -136,6 +158,7 @@ impl TailscaleAction {
             Self::SetOutbound { .. } => {
                 "Could not change connecting through this server's Tailscale"
             }
+            Self::Rename { .. } => "Could not rename this server's Tailscale device",
             Self::Disable => "Could not turn off built-in Tailscale",
             Self::Login => "Could not get a Tailscale sign-in link",
             Self::Logout => "Could not sign out of Tailscale",
@@ -528,8 +551,17 @@ mod tests {
     fn turning_on_leaves_outbound_to_rex_and_a_member_change_echoes_the_report() {
         let mut running = tailscale("running");
         running.outbound = Some(true);
+        let named = TailscaleAction::Enable {
+            allow_tailnet_members: false,
+            hostname: Some("rex-melog".into()),
+        };
+        assert_eq!(
+            named.payload(&tailscale("disabled")),
+            json!({"allow_tailnet_members": false, "hostname": "rex-melog"})
+        );
         let enable = TailscaleAction::Enable {
             allow_tailnet_members: true,
+            hostname: None,
         };
         assert_eq!(enable.method(), "server.tailscale.enable");
         assert_eq!(
@@ -541,6 +573,16 @@ mod tests {
         assert!(matches!(
             enable.skipped_by(&running, false, 41),
             Some(Skip::Satisfied(_))
+        ));
+        let rename = TailscaleAction::Rename {
+            hostname: "rex-melog".into(),
+        };
+        assert_eq!(rename.method(), "server.tailscale.rename");
+        assert_eq!(rename.payload(&running), json!({"hostname": "rex-melog"}));
+        assert_eq!(rename.skipped_by(&running, true, 41), None);
+        assert!(matches!(
+            rename.skipped_by(&tailscale("disabled"), false, 41),
+            Some(Skip::Refused(_))
         ));
         let members = TailscaleAction::SetMemberAccess {
             allow_tailnet_members: false,

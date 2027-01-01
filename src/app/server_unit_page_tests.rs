@@ -40,18 +40,20 @@ fn opened(ws: Workspace) -> Runtime<Workspace> {
     rt
 }
 
-fn enables(rx: &flume::Receiver<HostCommand>) -> usize {
+/// The built-in Tailscale changes sent.
+fn changes(rx: &flume::Receiver<HostCommand>) -> Vec<TailscaleAction> {
     rx.try_iter()
-        .filter(|c| {
-            matches!(
-                c,
-                HostCommand::Tailscale {
-                    action: TailscaleAction::Enable { .. },
-                    ..
-                }
-            )
+        .filter_map(|c| match c {
+            HostCommand::Tailscale { action, .. } => Some(action),
+            _ => None,
         })
-        .count()
+        .collect()
+}
+
+fn rename(name: &str) -> TailscaleAction {
+    TailscaleAction::Rename {
+        hostname: name.into(),
+    }
 }
 
 #[test]
@@ -59,6 +61,10 @@ fn keep_on_writes_the_drop_in_turns_tailscale_on_and_off_removes_it() {
     let _families = rune::text::with_families("Inter", "Inter");
     let (mut ws, root) = local("toggle");
     let sent = capture_host(&mut ws, 0);
+    let Answer::Reported(p) = &ws.hosts[0].model.server_info.process else {
+        panic!("process");
+    };
+    let allowed = p.tailscale.as_ref().unwrap().allow_tailnet_members;
     let mut rt = opened(ws);
     assert!(has(&rt, "server-tailscale-kept-on"));
     assert!(
@@ -76,13 +82,22 @@ fn keep_on_writes_the_drop_in_turns_tailscale_on_and_off_removes_it() {
             stale: false
         }
     );
-    assert_eq!(enables(&sent), 1, "turned on now as well");
+    assert_eq!(
+        changes(&sent),
+        [TailscaleAction::Enable {
+            allow_tailnet_members: allowed,
+            hostname: Some(name.clone()),
+        }],
+        "turned on now as well, under the name it keeps"
+    );
     // As the server reports once it is on.
     rt.update(|s, _| {
         let Answer::Reported(p) = &mut s.hosts[0].model.server_info.process else {
             panic!("process");
         };
-        p.tailscale.as_mut().unwrap().state = "running".into();
+        let t = p.tailscale.as_mut().unwrap();
+        t.state = "running".into();
+        t.dns_name = Some(format!("{name}.tail1234.ts.net"));
     });
     settle(&mut rt);
     assert!(has(&rt, "server-tailscale-device-name"));
@@ -114,14 +129,25 @@ fn keep_on_writes_the_drop_in_turns_tailscale_on_and_off_removes_it() {
         }
     );
 
+    assert_eq!(changes(&sent), [rename("rex-desk")], "renamed at once");
+
     settle(&mut rt);
     tap(&mut rt, "server-tailscale-kept-on");
     assert_eq!(place.read(), UnitState::Off);
-    assert_eq!(
-        enables(&sent),
-        0,
-        "a new name and turning it off change nothing running"
-    );
+    assert_eq!(changes(&sent), [], "turning it off changes nothing running");
+
+    // Kept on while it runs under Rex's own default name, then again under the kept one.
+    for (running, expected) in [("rex", vec![rename(&name)]), (name.as_str(), vec![])] {
+        place.stop_keeping().unwrap();
+        rt.update(|s, _| {
+            let Answer::Reported(p) = &mut s.hosts[0].model.server_info.process else {
+                panic!("process");
+            };
+            p.tailscale.as_mut().unwrap().dns_name = Some(format!("{running}.tail1234.ts.net"));
+            s.keep_tailscale_on_as(&name);
+        });
+        assert_eq!(changes(&sent), expected, "{running}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

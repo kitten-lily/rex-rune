@@ -326,7 +326,10 @@ fn an_unchanged_file_from_an_earlier_launch_still_shows_the_setup_view() {
 mod set_up_local {
     use super::*;
     use crate::app::local_install::Phase;
-    use rex_rune::{local_install::Plan, ssh::install::Event};
+    use rex_rune::{
+        local_install::{Account, Plan},
+        ssh::install::Event,
+    };
 
     fn phase(rt: &Runtime<Workspace>) -> &Phase {
         &rt.state.local_setup.as_ref().expect("a setup").phase
@@ -346,7 +349,7 @@ mod set_up_local {
         click(&mut rt, "first-run-set-up");
         let old = rt.state.local_setup.as_ref().unwrap().run;
         assert_eq!(phase(&rt), &Phase::Checking);
-        rt.update(|s, _| s.local_setup_checked(old, Ok(Plan::Install)));
+        rt.update(|s, _| s.local_setup_checked(old, Ok(Plan::Install(Account::Ordinary))));
         settle(&mut rt);
         assert!(has(&rt, "copy-system-setup"));
         // Enter is the safe way out, and the setup view is as it was.
@@ -358,10 +361,13 @@ mod set_up_local {
         let run = rt.state.local_setup.as_ref().unwrap().run;
         rt.update(|s, _| s.local_setup_checked(old, Ok(Plan::Start)));
         assert_eq!(phase(&rt), &Phase::Checking, "a late answer is ignored");
-        rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install)));
+        rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install(Account::Ordinary))));
         settle(&mut rt);
         click(&mut rt, "begin-local-setup");
-        assert_eq!(phase(&rt), &Phase::Running(Plan::Install));
+        assert_eq!(
+            phase(&rt),
+            &Phase::Running(Plan::Install(Account::Ordinary))
+        );
         press(&mut rt, Key::Enter);
         assert!(
             rt.state.panel.is_some(),
@@ -380,7 +386,7 @@ mod set_up_local {
             let mut rt = runtime_at(ws, (1440., 900.));
             click(&mut rt, "first-run-set-up");
             let run = rt.state.local_setup.as_ref().unwrap().run;
-            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Service)));
+            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Service(Account::Ordinary))));
             settle(&mut rt);
             assert!(!has(&rt, "copy-system-setup"), "Rex is already here");
             click(&mut rt, "begin-local-setup");
@@ -439,7 +445,7 @@ mod set_up_local {
             camera.snap(&mut rt, &format!("{name}-first-run"));
             click(&mut rt, "first-run-set-up");
             let run = rt.state.local_setup.as_ref().unwrap().run;
-            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install)));
+            rt.update(|s, _| s.local_setup_checked(run, Ok(Plan::Install(Account::Ordinary))));
             settle(&mut rt);
             camera.snap(&mut rt, &format!("{name}-review"));
             click(&mut rt, "begin-local-setup");

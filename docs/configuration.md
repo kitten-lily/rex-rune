@@ -238,9 +238,12 @@ daemon-reload`. The drop-in sets `ExecStart` to the command the unit and its oth
 drop-ins give, read in systemd's order, so a drop-in that moves the `rex` binary is
 kept, plus `--tailscale --tailscale-hostname NAME`. NAME starts as `rex-` and this
 machine's host name; **Change…** sets another (one DNS label). If built-in Tailscale
-is off it is turned on at once as well. Turning the switch off removes the drop-in.
-Rex Rune never restarts the server, so a change to the drop-in applies at its next
-restart, which ends every session. An existing `zz-tailscale.conf` that starts the
+is off it is turned on at once under that name, and if it is already on under
+another name it is renamed at once, which changes its tailnet address. Turning
+the switch off removes the drop-in. Rex Rune never restarts the server, so
+turning this off or a changed start command applies at its next restart, which
+ends every session.
+An existing `zz-tailscale.conf` that starts the
 server with `--tailscale` is taken over; any other file by that name is left alone.
 When the unit or another drop-in later starts a different command, such as a moved
 binary, the card says so and **Update** writes the drop-in again. Commands with

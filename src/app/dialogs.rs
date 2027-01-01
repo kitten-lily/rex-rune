@@ -341,7 +341,7 @@ fn form(s: &Workspace, form: &Form) -> El {
     }
     if let Form::TailscaleDeviceName = form {
         body = body.child(
-            text("The name this machine's Rex server takes on the tailnet when it starts with built-in Tailscale. Rex Rune saves it in zz-tailscale.conf; it applies the next time the server restarts.")
+            text("The name this machine's Rex server takes on the tailnet when it starts with built-in Tailscale. Rex Rune saves it in zz-tailscale.conf and renames a running one at once, without a new sign-in. Its tailnet address changes too, so devices that saved the old one need the new one.")
                 .font(ui(12.))
                 .color(rgb(muted_on_popover()))
                 .wrap(),

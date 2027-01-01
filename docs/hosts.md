@@ -201,13 +201,22 @@ what is installed, then shows the one command it would run. **Not now** is the d
 | Found | Runs |
 | --- | --- |
 | No Rex | Rex's own installer with `--user`: `rex` goes in `~/.local/bin`, without root |
-| Rex, with systemd | `rex server install` |
+| Rex, with systemd | `rex server install` (with `--user` on a systemd-homed account) |
 | Rex, without systemd | `rex server start` |
 
 With systemd, both of the first two enable your `rex.socket` and lingering, so the server starts
 when something connects and keeps running after you log out. Rex's output stays in the dialog.
 **Stop** or closing it ends the command; running it again is safe. Afterwards the client
-reconnects. For an install for every account, the dialog has a command to copy, because that
+reconnects.
+
+It reports success only once the server answers. If it doesn't, the dialog shows why, with the
+state and last log lines of `rex.socket` and `rex.service`. Nothing is offered to run when your
+systemd doesn't look for services in your home folder, because Rex's would not be found
+(`Unit rex.socket does not exist`). On a systemd-homed account lingering causes that: it starts
+your services before your home folder is unlocked. So there, lingering is turned back off after
+Rex's installer if it was off before, and the server runs while you are signed in.
+
+For an install for every account, the dialog has a command to copy, because that
 needs root. Nothing is offered when you are signed in as root. In this fork's
 [Flatpak](install.md#flatpak-this-fork) all of it runs on the host.
 

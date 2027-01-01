@@ -122,6 +122,7 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
         epoch,
         TailscaleAction::Enable {
             allow_tailnet_members: true,
+            hostname: None,
         },
     );
     until(&host, |m| m.tailscale_in_flight).await;
@@ -163,6 +164,7 @@ async fn each_change_sends_one_request_applies_its_reply_and_refuses_overlap() {
         (
             TailscaleAction::Enable {
                 allow_tailnet_members: false,
+                hostname: None,
             },
             "needs_login",
         ),
@@ -395,6 +397,7 @@ async fn a_finished_change_reads_the_status_again_for_an_identified_front_end() 
         epoch,
         TailscaleAction::Enable {
             allow_tailnet_members: false,
+            hostname: None,
         },
     );
     until(&host, |m| {
@@ -743,6 +746,7 @@ async fn turning_on_when_the_latest_report_is_on_sends_nothing() {
         epoch,
         TailscaleAction::Enable {
             allow_tailnet_members: false,
+            hostname: None,
         },
     );
     until(&host, |m| m.tailscale_result.is_some()).await;

@@ -9,7 +9,7 @@ use super::{
 };
 use rex_rune::{
     connection::HostCommand,
-    local_install::{self, Plan},
+    local_install::{self, Account, Plan},
     platform::local::default_socket_endpoint,
     ssh::install::{Event, Run, append_bounded},
 };
@@ -172,13 +172,25 @@ impl Workspace {
 
 fn explain(plan: Plan) -> &'static str {
     match plan {
-        Plan::Install => {
+        Plan::Install(Account::Ordinary) => {
             "Rex isn't installed for your account yet. This downloads and runs Rex's own installer, which checks what it downloads and needs no root:\n\
             • Puts rex in ~/.local/bin.\n\
             • With systemd, starts your server when something connects, including this app, and keeps it running after you log out. Without systemd, starts it once, now.\n\n\
             Rex Rune then connects to it."
         }
-        Plan::Service => {
+        Plan::Install(Account::Homed) => {
+            "Rex isn't installed for your account yet. This downloads and runs Rex's own installer, which checks what it downloads and needs no root:\n\
+            • Puts rex in ~/.local/bin.\n\
+            • Starts your server when something connects, including this app, while you are signed in.\n\n\
+            Your account uses systemd-homed, so your home folder is locked until you sign in. Rex's installer turns on lingering, which would start your services before that and keep them from being found. If lingering is off now, this turns it back off.\n\n\
+            Rex Rune then connects to it."
+        }
+        Plan::Service(Account::Homed) => {
+            "Rex is installed, but its server isn't running. This sets up your own server without root. It starts when something connects, including this app, while you are signed in.\n\n\
+            Your account uses systemd-homed, so your home folder is locked until you sign in. Keep lingering off: it would start your services before that and keep them from being found.\n\n\
+            Rex Rune then connects to it."
+        }
+        Plan::Service(Account::Ordinary) => {
             "Rex is installed, but its server isn't running. This sets up your own server without root. It starts when something connects, including this app, and keeps running after you log out.\n\n\
             Rex Rune then connects to it."
         }
@@ -229,7 +241,7 @@ pub(super) fn dialog(s: &Workspace) -> El {
                     copy("copy-local-setup", plan.command(), 3),
                 ),
             );
-            if *plan == Plan::Install {
+            if matches!(plan, Plan::Install(_)) {
                 details = details.child(super::ssh_setup::command_well(
                     "Or for every account: run this in a terminal instead. It asks for root.",
                     local_install::SYSTEM_COMMAND,
@@ -247,8 +259,8 @@ pub(super) fn dialog(s: &Workspace) -> El {
                     .child(details),
             );
             let label = match plan {
-                Plan::Install => "Install Rex",
-                Plan::Service => "Set up server",
+                Plan::Install(_) => "Install Rex",
+                Plan::Service(_) => "Set up server",
                 Plan::Start => "Start server",
             };
             actions = actions.child(close("Not now")).child(
@@ -279,7 +291,7 @@ pub(super) fn dialog(s: &Workspace) -> El {
                     ),
             );
             let message = match phase {
-                Phase::Running(Plan::Install) => {
+                Phase::Running(Plan::Install(_)) => {
                     "Installing Rex… Closing this dialog stops it.".into()
                 }
                 Phase::Running(_) => "Setting up… Closing this dialog stops it.".into(),
@@ -287,7 +299,10 @@ pub(super) fn dialog(s: &Workspace) -> El {
                 Phase::Finished { stopped: true, .. } => {
                     "Stopped. Some of it may already be done. Running this again is safe.".into()
                 }
-                Phase::Finished { code: Some(0), .. } => "Done. Connecting to Rex.".into(),
+                Phase::Finished { code: Some(0), .. } => "Done. Your server answers, and Rex Rune is connecting to it.".into(),
+                Phase::Finished { code: Some(local_install::NO_ANSWER), .. } => {
+                    "Rex is set up, but its server doesn't answer. What it says is above. Running this again is safe.".into()
+                }
                 Phase::Finished { code, .. } => format!(
                     "That didn't finish ({}). Its last lines are above. Running this again is safe.",
                     code.map_or_else(|| "no exit status".into(), |n| format!("status {n}"))

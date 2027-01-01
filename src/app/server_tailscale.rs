@@ -84,6 +84,11 @@ pub fn state_label(tailscale: &Tailscale) -> &'static str {
     }
 }
 
+/// The device name in the reported MagicDNS name.
+fn device_name(tailscale: &Tailscale) -> Option<&str> {
+    tailscale.dns_name.as_deref()?.split('.').next()
+}
+
 impl Workspace {
     fn tailscale_here(&self) -> Result<&Tailscale, Unmanaged> {
         match (
@@ -111,8 +116,8 @@ impl Workspace {
     }
 
     /// The Built-in Tailscale switch: on at once, keeping the reported member access and
-    /// leaving outbound to Rex's default (the API does not report it while off); off only
-    /// after a confirmation.
+    /// leaving outbound to Rex's default (the API does not report it while off), and under
+    /// the device name it is kept on as, if it is; off only after a confirmation.
     pub fn toggle_tailscale(&mut self) {
         let Ok(reported) = self.tailscale_here() else {
             return;
@@ -126,6 +131,10 @@ impl Workspace {
         } else {
             let action = TailscaleAction::Enable {
                 allow_tailnet_members: reported.allow_tailnet_members,
+                hostname: self.kept_on_here().and_then(|state| match state {
+                    UnitState::On { name, .. } => Some(name.clone()),
+                    _ => None,
+                }),
             };
             self.send_tailscale(action);
         }
@@ -277,7 +286,7 @@ impl Workspace {
     }
 
     /// Keep on after restarts: on writes the drop-in under this machine's default device
-    /// name and turns built-in Tailscale on now if it is off; off removes the drop-in and
+    /// name and turns built-in Tailscale on now, or renames it if it is on; off removes the drop-in and
     /// leaves the running server as it is. Nothing restarts the server.
     pub fn toggle_tailscale_kept_on(&mut self) {
         match self.kept_on_here() {
@@ -301,27 +310,32 @@ impl Workspace {
         }
     }
 
-    /// Write the drop-in with this device name, and turn built-in Tailscale on now if it is
-    /// off and can be changed from here.
+    /// Write the drop-in with this device name. If built-in Tailscale can be changed from
+    /// here, also turn it on now, or rename the running device when its name is another.
     pub(super) fn keep_tailscale_on_as(&mut self, name: &str) {
         let Some(place) = self.server_unit_place.clone() else {
             return;
         };
-        match place.keep_on(name) {
+        let kept = place.keep_on(name);
+        // Read first: turning it on below uses the name the drop-in now has.
+        self.server_unit = Some(place.read());
+        match kept {
             Ok(()) => {
                 self.inform(format!(
                     "Saved in zz-tailscale.conf: the server starts with built-in Tailscale as {name} from its next restart."
                 ));
-                if self
-                    .tailscale_here()
-                    .is_ok_and(|reported| !Phase::of(reported).is_on())
-                {
-                    self.toggle_tailscale();
+                match self.tailscale_here() {
+                    Ok(reported) if !Phase::of(reported).is_on() => self.toggle_tailscale(),
+                    Ok(reported) if device_name(reported) != Some(name) => {
+                        self.send_tailscale(TailscaleAction::Rename {
+                            hostname: name.to_owned(),
+                        });
+                    }
+                    _ => {}
                 }
             }
             Err(error) => self.notify(error),
         }
-        self.server_unit = Some(place.read());
     }
 
     /// Write the drop-in again under its name, with the command `rex.service` starts now.
@@ -365,11 +379,11 @@ fn kept_on_rows(state: &UnitState, host: &str) -> Vec<El> {
     let (on, detail) = match state {
         UnitState::On { .. } => (
             true,
-            "This machine's Rex server starts with built-in Tailscale, from zz-tailscale.conf in rex.service.d. Changes apply when the server restarts; Rex Rune never restarts it.".to_owned(),
+            "This machine's Rex server starts with built-in Tailscale, from zz-tailscale.conf in rex.service.d. Turning this off applies when the server restarts; Rex Rune never restarts it.".to_owned(),
         ),
         UnitState::Off => (
             false,
-            "Writes zz-tailscale.conf in rex.service.d so this machine's Rex server starts with built-in Tailscale, and turns it on now. Rex Rune never restarts the server.".to_owned(),
+            "Writes zz-tailscale.conf in rex.service.d so this machine's Rex server starts with built-in Tailscale under this machine's name, and turns it on or renames it now. Rex Rune never restarts the server.".to_owned(),
         ),
         _ => (
             false,
@@ -405,7 +419,9 @@ fn kept_on_rows(state: &UnitState, host: &str) -> Vec<El> {
     if let UnitState::On { name, .. } = state {
         rows.push(kit::setting(
             "Tailnet device name",
-            &format!("{name}. Applies when the server restarts."),
+            &format!(
+                "{name}. A new name applies at once and changes the server's tailnet address."
+            ),
             button(
                 "server-tailscale-device-name",
                 "Change…",

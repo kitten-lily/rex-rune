@@ -138,6 +138,7 @@ fn turning_on_sends_at_once_keeps_member_access_and_leaves_outbound_to_rex() {
                 4,
                 TailscaleAction::Enable {
                     allow_tailnet_members: allow,
+                    hostname: None,
                 }
             )]
         );
