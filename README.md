@@ -87,7 +87,7 @@ client, launcher and icons, never the `rex` server.
   host and optional port. These choices leave web, mail, FTP and file links unchanged,
   and a printed `rex://` link is never handed to the desktop.
 - **Local file links (Linux prototype).** On your personal default Rex socket,
-  Ctrl+click an absolute path or a local `file:` link to review the destination.
+  Ctrl+click an absolute path, a `~/` path or a local `file:` link to review the destination.
   Quote paths containing spaces or use `%20` in a URI. Cancel has focus.
   Review the filename and full path. Non-ASCII paths also have an escaped
   spelling. **Open with…** asks the desktop for an app. Rex Rune blocks

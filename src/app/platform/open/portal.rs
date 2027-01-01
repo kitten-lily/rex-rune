@@ -24,6 +24,11 @@ pub fn prepare(path: &Path, reveal: bool) -> Result<(File, bool)> {
 fn prepare_until(path: &Path, reveal: bool, deadline: Instant) -> Result<(File, bool)> {
     check_deadline(deadline)?;
     ensure!(path.is_absolute(), "Expected an absolute local path.");
+    ensure!(
+        rex_rune::platform::flatpak::app_id().is_none()
+            || seen_in_flatpak(path, &rex_rune::platform::dirs::home()),
+        "The Flatpak can't open system files. Open it from a terminal."
+    );
     let file = open_beneath_no_symlinks(path).map_err(|e| match e.raw_os_error() {
         Some(libc::ELOOP) => anyhow::anyhow!("Symbolic links are blocked."),
         Some(libc::ENOSYS) => anyhow::anyhow!("This system does not support secure file links."),
@@ -41,6 +46,20 @@ fn prepare_until(path: &Path, reveal: bool, deadline: Instant) -> Result<(File, 
     let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
     let reader = File::open(&pinned)?;
     Ok((reader, reveal || reveal_only(path, &meta)))
+}
+
+/// Whether `path` is the same file inside a Flatpak as outside. The system folders there
+/// belong to the runtime: a link to `/etc/fstab` would name another file, or none.
+fn seen_in_flatpak(path: &Path, home: &Path) -> bool {
+    const OWN: [&str; 16] = [
+        "app", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "proc", "root", "run", "sbin",
+        "sys", "usr", "var", "efi",
+    ];
+    path.starts_with(home)
+        || path.starts_with("/run/media")
+        || !OWN
+            .iter()
+            .any(|own| path.starts_with(Path::new("/").join(own)))
 }
 
 /// `openat2(O_PATH, RESOLVE_NO_SYMLINKS)`: a descriptor that names the inode without
@@ -322,6 +341,23 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn local_file_in_flatpak_must_be_the_hosts_own() {
+        let home = Path::new("/var/home/me");
+        for (path, seen) in [
+            ("/var/home/me/a", true),
+            ("/tmp/a", true),
+            ("/mnt/a", true),
+            ("/run/media/me/usb/a", true),
+            ("/var/log/a", false),
+            ("/etc/fstab", false),
+            ("/usr/bin/env", false),
+            ("/run/user/1000/a", false),
+        ] {
+            assert_eq!(seen_in_flatpak(Path::new(path), home), seen, "{path}");
+        }
     }
 
     #[test]

@@ -58,7 +58,9 @@ install -Dm644 "$files/share/icons/hicolor/128x128/apps/$id.png" \
 permissions=(
     --share=network --share=ipc --device=dri
     --socket=wayland --socket=fallback-x11 --socket=pulseaudio --socket=ssh-auth
-    --filesystem=home
+    # Files a terminal names, for links, uploads and downloads. Flatpak keeps the system
+    # folders (/usr, /etc and so on) its own.
+    --filesystem=host --filesystem=/tmp
     # A personal server's socket, and a machine-wide one's. The first is made if it is missing,
     # so a server set up while the app runs is found.
     --filesystem=xdg-run/rex:create --filesystem=/run/rex

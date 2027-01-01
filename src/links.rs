@@ -132,6 +132,9 @@ impl Frame {
                 let raw = &text[range.clone()];
                 let target = if raw.starts_with('/') {
                     (options.files && valid_path(raw)).then(|| Target::LocalPath(raw.to_owned()))?
+                } else if raw.starts_with("~/") {
+                    let home = crate::platform::dirs::home();
+                    Target::LocalPath(options.files.then(|| in_home(raw, home.to_str()?))??)
                 } else {
                     options.destination(raw)?
                 };
@@ -157,9 +160,9 @@ impl Frame {
 
 /// Match a whole token. In particular, never extract /path from another URI.
 fn token_range(text: &str, byte: usize) -> Option<Range<usize>> {
-    // Paired quotes delimit a literal absolute path, including any spaces.
+    // Paired quotes delimit a literal path, including any spaces.
     if let Some((i, quote)) = text[..byte].rmatch_indices(['\'', '"', '`']).next()
-        && text[i + 1..].starts_with('/')
+        && starts_path(&text[i + 1..])
     {
         let start = i + 1;
         let end = start + text[start..].find(quote)?;
@@ -175,7 +178,7 @@ fn token_range(text: &str, byte: usize) -> Option<Range<usize>> {
         return None;
     }
     let token = &text[start..end];
-    if token.starts_with('/') {
+    if starts_path(token) {
         if token.len() > recent_paths::PATH_MAX {
             return None;
         }
@@ -195,6 +198,18 @@ fn token_range(text: &str, byte: usize) -> Option<Range<usize>> {
     }
     let end = trimmed;
     (byte < end).then_some(start..end)
+}
+
+/// An absolute path, or one in this user's home as programs usually print it.
+fn starts_path(text: &str) -> bool {
+    text.starts_with('/') || text.starts_with("~/")
+}
+
+/// The absolute path a `~/` one names. File links are offered only for this user's own
+/// server, so its home is this one; the tooltip and the question show the whole path.
+fn in_home(raw: &str, home: &str) -> Option<String> {
+    let path = format!("{}{}", home.trim_end_matches('/'), raw.strip_prefix('~')?);
+    (home.starts_with('/') && valid_path(&path)).then_some(path)
 }
 
 fn valid_path(path: &str) -> bool {
@@ -626,13 +641,37 @@ mod tests {
     }
 
     #[test]
+    fn local_file_home_paths_name_the_whole_path() {
+        let home = crate::platform::dirs::home();
+        let home = home.to_str().unwrap();
+        let bin = Target::LocalPath(format!("{home}/.local/bin/rex-rune"));
+        let f = frame(60, 1, "The old ~/.local/bin/rex-rune, `~/a b` too");
+        for i in 8..29 {
+            let link = f.link_at_with(i, FILES).unwrap();
+            assert_eq!((link.start, link.end), (8, 28));
+            assert_eq!(link.target, bin);
+        }
+        assert_eq!(f.link_at_with(29, FILES), None, "the comma");
+        assert_eq!(
+            f.link_at_with(33, FILES).unwrap().target,
+            Target::LocalPath(format!("{home}/a b"))
+        );
+        assert_eq!(f.link_at(10), None, "only where file links are offered");
+        assert_eq!(in_home("~/x", ""), None);
+        assert_eq!(in_home("~/x", "/").as_deref(), Some("/x"));
+    }
+
+    #[test]
     fn local_file_does_not_reinterpret_other_links_or_relative_paths() {
         for token in [
             "ssh://host/tmp/report",
             "file://host.invalid/tmp/report",
             "//server/share",
             "../tmp/report",
-            "~/tmp/report",
+            "~root/tmp/report",
+            "a~/tmp/report",
+            "~/../tmp/report",
+            "~//tmp/report",
             "/tmp/..",
             "/a/../tmp/report",
             "custom:/tmp/report",

@@ -205,7 +205,7 @@ flatpak update                                        # later
 flatpak run io.github.kitten_lily.rex-rune
 ```
 
-- **It is a way to install, not a sandbox.** It can read your home folder, reach your Rex
+- **It is a way to install, not a sandbox.** It can use your files, reach your Rex
   socket and run programs on the host.
 - **Rex is not included.** `rex`, `tailscale`, `axel` and `systemctl` run on the host, looked up
   in `~/.local/bin`, `/usr/local/bin`, then `PATH`. SSH connections use the runtime's `ssh` with
@@ -214,7 +214,8 @@ flatpak run io.github.kitten_lily.rex-rune
   A machine-wide server's `/run/rex` is only seen if it exists when the app starts.
 - **Settings** are the native install's (`~/.config/rex-rune`). Window state is copied from it on
   the first start and then kept in `~/.var/app/io.github.kitten_lily.rex-rune`.
-- **Not available:** changing the launcher's icon, and seeing a Rex unit installed in `/usr`
+- **Not available:** opening links to system files (`/etc`, `/usr`, `/var`), changing the
+  launcher's icon, and seeing a Rex unit installed in `/usr`
   (Settings → Server → **Keep on after restarts**).
 - Only the newest build is kept. Older binaries are on the fork's releases page.
 
