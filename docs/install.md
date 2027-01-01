@@ -217,6 +217,8 @@ flatpak run io.github.kitten_lily.rex-rune
 - **Not available:** opening links to system files (`/etc`, `/usr`, `/var`), changing the
   launcher's icon, and seeing a Rex unit installed in `/usr`
   (Settings → Server → **Keep on after restarts**).
+- **Default terminal:** use [the switch in Settings](configuration.md#default-terminal), not the
+  exported launcher's name, so that folders and titles are passed on.
 - Only the newest build is kept. Older binaries are on the fork's releases page.
 
 `packaging/flatpak/build.sh` makes the repository from a built binary; `fork-release.yml` runs it

@@ -1459,3 +1459,35 @@ fn wrap_tab_navigation_search_lands_on_the_switch_and_saves_both_choices() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_terminal_is_searchable_and_switches_the_list() {
+    use crate::app::platform::default_terminal;
+    let root = tempfile::tempdir().unwrap();
+    let mut rt = settings_at(SettingsSection::Interface, 1., (640., 480.));
+    let key = "default-terminal";
+    assert!(!has(&rt, key), "no launcher to name");
+    let place = default_terminal::place_in(root.path(), "");
+    let status = place.status();
+    rt.update(|s, _| {
+        s.default_terminal = Some((place.clone(), status));
+        s.settings_nav.search.text = "default terminal".into();
+        s.settings_search_changed();
+    });
+    let hit = &rt.state.settings_nav.hits()[0];
+    assert_eq!(hit.label, "Set as default terminal");
+    assert_eq!(hit.page, SettingsSection::Interface);
+    rt.update(|s, tx| {
+        s.settings_nav.search.text.clear();
+        s.settings_search_changed();
+        tx.scroll_center(key);
+    });
+    settle(&mut rt);
+    for on in [true, false] {
+        click(&mut rt, key);
+        settle(&mut rt);
+        assert_eq!(place.status().on, on);
+        assert_eq!(rt.state.default_terminal.as_ref().unwrap().1.on, on);
+    }
+}

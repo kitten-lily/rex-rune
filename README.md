@@ -272,8 +272,10 @@ mock-server and headless UI tests.
 The desktop entry declares the [xdg-terminal-exec](https://gitlab.freedesktop.org/terminal-wg/specifications/-/merge_requests/3)
 arguments (`X-TerminalArgExec=-e`, `--app-id=`, `--title=`, `--dir=` and
 `--hold`), so launchers that use `xdg-terminal-exec` can open terminal apps in
-Rex Rune. Make it the default by putting `dev.shuv.rex-rune.desktop` on the
-first line of `~/.config/xdg-terminals.list` (create the file if needed).
+Rex Rune. Turn on **Settings → Interface → Set as default terminal**, or put
+`dev.shuv.rex-rune.desktop` on the first line of `~/.config/xdg-terminals.list`
+yourself (create the file if needed). See
+[Default terminal](docs/configuration.md#default-terminal).
 
 A launch that runs a program opens a new Rex Rune window with its own new
 session on the active host; it does not reuse an open window. When the program

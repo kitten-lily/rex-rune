@@ -712,6 +712,23 @@ drag space. Sidebar rows keep their layout; the saved choice applies whenever ta
 return to the toolbar. See [partial M2.8 checks and
 limits](parity-2026-11/M2.8-tab-fill.md).
 
+### Default terminal
+
+**Set as default terminal** in Interface → Default terminal is offered on Linux when
+Rex Rune has a launcher. It makes `xdg-terminal-exec` open Rex Rune by putting its
+launcher first in `$XDG_CONFIG_HOME/xdg-terminals.list`, or in the list for the
+current desktop (`NAME-xdg-terminals.list`) if that one names a terminal, because it is
+read first. Other lines are kept. Turning it off takes the line out again, so the
+next terminal listed is used, and removes a list that is then empty. The switch shows
+what the lists say when Settings opens; nothing is saved in Rex Rune's own settings.
+
+In this fork's Flatpak it names a second launcher that is hidden from menus,
+`~/.local/share/applications/io.github.kitten_lily.rex-rune.terminal.desktop`, because
+Flatpak removes the lines that say how to pass a folder, title and app id from the one
+it exports. It is skipped once the Flatpak is uninstalled.
+
+Programs that start a terminal by name, without `xdg-terminal-exec`, are not affected.
+
 ## Themes
 
 Settings → Interface → Appearance offers **35 dark and 15 light** built-in chrome palettes:

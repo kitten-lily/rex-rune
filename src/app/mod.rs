@@ -435,6 +435,8 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(delay);
     }
     let (server_changed, next_server) = s.refresh_server_at(now);
+    #[cfg(target_os = "linux")]
+    let server_changed = server_changed | s.refresh_default_terminal();
     if let Some(delay) = next_server {
         tx.wake_after(delay);
     }

@@ -170,6 +170,13 @@ pub struct Workspace {
     pub(super) server_unit_place: Option<super::platform::server_unit::Place>,
     /// What `zz-tailscale.conf` said when Settings > Server last looked.
     pub(super) server_unit: Option<super::platform::server_unit::UnitState>,
+    /// The `xdg-terminals.list` files and what they said, while Settings is open.
+    /// None in tests unless one sets a temporary place.
+    #[cfg(target_os = "linux")]
+    pub(super) default_terminal: Option<(
+        super::platform::default_terminal::Place,
+        super::platform::default_terminal::Status,
+    )>,
     pub notices: Vec<Notice>,
     next_notice: u64,
     zoom_notice: Option<u64>,
@@ -586,6 +593,8 @@ impl Workspace {
             #[cfg(test)]
             server_unit_place: None,
             server_unit: None,
+            #[cfg(target_os = "linux")]
+            default_terminal: None,
             notices: Vec::new(),
             next_notice: 0,
             zoom_notice: None,

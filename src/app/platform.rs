@@ -16,6 +16,8 @@ pub mod server_unit;
 pub mod session_link;
 
 #[cfg(target_os = "linux")]
+pub mod default_terminal;
+#[cfg(target_os = "linux")]
 mod launcher;
 #[cfg(target_os = "linux")]
 pub use launcher::{sync_launcher, update_launcher};

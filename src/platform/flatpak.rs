@@ -10,6 +10,8 @@ use std::{path::PathBuf, sync::OnceLock};
 struct Sandbox {
     app: String,
     instance: u32,
+    /// Where the app is installed on the host.
+    path: Option<PathBuf>,
 }
 
 fn sandbox() -> Option<&'static Sandbox> {
@@ -26,7 +28,7 @@ fn sandbox() -> Option<&'static Sandbox> {
 
 /// Flatpak writes this file itself, and the app can't change it.
 fn parse(info: &str) -> Option<Sandbox> {
-    let (mut group, mut app, mut instance) = ("", None, None);
+    let (mut group, mut app, mut instance, mut path) = ("", None, None, None);
     for line in info.lines() {
         if line.starts_with('[') {
             group = line;
@@ -34,6 +36,7 @@ fn parse(info: &str) -> Option<Sandbox> {
             match (group, key) {
                 ("[Application]", "name") => app = Some(value.to_owned()),
                 ("[Instance]", "instance-id") => instance = value.parse().ok(),
+                ("[Instance]", "app-path") => path = Some(PathBuf::from(value)),
                 _ => {}
             }
         }
@@ -41,12 +44,30 @@ fn parse(info: &str) -> Option<Sandbox> {
     Some(Sandbox {
         app: app?,
         instance: instance?,
+        path,
     })
 }
 
 /// The Flatpak app id this runs under, which is also its launcher's name.
 pub fn app_id() -> Option<&'static str> {
     sandbox().map(|s| s.app.as_str())
+}
+
+/// The command on the host that starts this app. Flatpak makes it, and it goes when the app is
+/// uninstalled.
+pub fn exported_program() -> Option<PathBuf> {
+    let sandbox = sandbox()?;
+    exported(sandbox.path.as_ref()?, &sandbox.app)
+}
+
+/// `app-path` is `<installation>/app/<id>/<arch>/<branch>/<commit>/files`.
+fn exported(path: &std::path::Path, app: &str) -> Option<PathBuf> {
+    let root = path
+        .ancestors()
+        .find(|folder| folder.ends_with(std::path::Path::new("app").join(app)))?
+        .parent()?
+        .parent()?;
+    Some(root.join("exports/bin").join(app))
 }
 
 /// The sandbox this process runs in. Process ids mean something only within one.
@@ -75,13 +96,18 @@ mod tests {
 
     #[test]
     fn flatpak_info_names_the_app_and_its_sandbox() {
-        let info = "[Application]\nname=org.example.App\nruntime=runtime/x\n\n[Instance]\ninstance-id=3912345678\nname=no\n";
+        let info = "[Application]\nname=org.example.App\nruntime=runtime/x\n\n[Instance]\ninstance-id=3912345678\nname=no\napp-path=/home/a/flatpak/app/org.example.App/x86_64/stable/c0/files\n";
         assert_eq!(
             parse(info),
             Some(Sandbox {
                 app: "org.example.App".into(),
                 instance: 3912345678,
+                path: Some("/home/a/flatpak/app/org.example.App/x86_64/stable/c0/files".into()),
             })
+        );
+        assert_eq!(
+            exported(&parse(info).unwrap().path.unwrap(), "org.example.App"),
+            Some("/home/a/flatpak/exports/bin/org.example.App".into())
         );
         // A runtime run on its own has no application, and keeps the ordinary ids.
         assert_eq!(

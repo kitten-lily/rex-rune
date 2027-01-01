@@ -288,7 +288,7 @@ fn interface(s: &Workspace) -> El {
         NoticePosition::TopRight => 0,
         NoticePosition::BottomRight => 1,
     };
-    page([
+    let sections = [
         appearance(s, percent),
         super::app_icon::picker(s, row_room(s)),
         section(
@@ -750,7 +750,71 @@ fn interface(s: &Workspace) -> El {
                 },
             )])],
         ),
-    ])
+    ];
+    // Last: it is read once Settings is open, and must not move the others.
+    page(sections.into_iter().chain(default_terminal_section(s)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_terminal_section(_: &Workspace) -> Option<El> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn default_terminal_section(s: &Workspace) -> Option<El> {
+    let (_, status) = s.default_terminal.as_ref()?;
+    Some(section(
+        "Default terminal",
+        [card([setting(
+            "Set as default terminal",
+            if status.tool {
+                "For apps and shortcuts that open a terminal with xdg-terminal-exec. Each opens a new window."
+            } else {
+                "For apps and shortcuts that open a terminal with xdg-terminal-exec, which isn't installed."
+            },
+            Switch::new(status.on)
+                .flat()
+                .label("Set as default terminal")
+                .hide_label()
+                .on_toggle(|s: &mut Workspace| s.toggle_default_terminal())
+                .build(palette().kit())
+                .key("default-terminal"),
+        )])],
+    ))
+}
+
+#[cfg(target_os = "linux")]
+impl Workspace {
+    /// Read the lists once each time Settings opens. Says whether it did.
+    pub(super) fn refresh_default_terminal(&mut self) -> bool {
+        let visible = self
+            .panel
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, super::panel::PanelKind::Settings));
+        // Tests set a place of their own, and never read or change this account's lists.
+        if cfg!(test) || visible == self.default_terminal.is_some() {
+            return false;
+        }
+        self.default_terminal = visible
+            .then(super::platform::default_terminal::Place::here)
+            .flatten()
+            .map(|place| {
+                let status = place.status();
+                (place, status)
+            });
+        self.default_terminal.is_some()
+    }
+
+    fn toggle_default_terminal(&mut self) {
+        let Some((place, status)) = &mut self.default_terminal else {
+            return;
+        };
+        let changed = place.set(!status.on);
+        *status = place.status();
+        if let Err(error) = changed {
+            self.notify(error);
+        }
+    }
 }
 
 /// Where a notification switch keeps its value.
