@@ -1,7 +1,7 @@
 //! Confirm a terminal link against the live pane that offered it.
 use super::{
     panel::PanelKind,
-    platform::open::{PORTAL_SUPPORTED, portal},
+    platform::open::{Handoff, PORTAL_SUPPORTED, portal},
     workspace::{HostId, HostState, Workspace},
 };
 use rex_rune::{
@@ -81,7 +81,7 @@ impl Workspace {
         };
         let title = if matches!(target, Target::App(_)) {
             if self.settings.terminal.links_open_apps == AppLinks::AlwaysOpen {
-                self.send_to_portal(target, false);
+                self.send_to_portal(target, Handoff::Open);
                 return;
             }
             "Open link in an app?"
@@ -100,7 +100,7 @@ impl Workspace {
         );
     }
 
-    pub(super) fn confirm_link(&mut self, reveal: bool, tx: &mut Tx) {
+    pub(super) fn confirm_link(&mut self, handoff: Handoff, tx: &mut Tx) {
         let Some(PanelKind::OpenLink(link)) = self.panel.as_ref().map(|p| &p.kind) else {
             return;
         };
@@ -115,31 +115,36 @@ impl Workspace {
             self.notify("The terminal connection changed. Click the link again.");
             return;
         }
-        self.send_to_portal(target, reveal);
+        self.send_to_portal(target, handoff);
     }
 
     #[cfg(not(test))]
-    fn send_to_portal(&mut self, target: Target, reveal: bool) {
+    fn send_to_portal(&mut self, target: Target, handoff: Handoff) {
         let confirmed = std::time::Instant::now();
         self.on_desktop(
-            if reveal {
+            if handoff == Handoff::Reveal {
                 "show the file"
             } else {
                 "open the link"
             },
-            move || portal::request(target, reveal, confirmed).map_err(|e| e.to_string()),
+            move || portal::request(target, handoff, confirmed).map_err(|e| e.to_string()),
         );
     }
 
     #[cfg(test)]
-    fn send_to_portal(&mut self, target: Target, reveal: bool) {
+    fn send_to_portal(&mut self, target: Target, handoff: Handoff) {
         match target {
             Target::App(uri) => self.opened_links.push(uri.as_str().to_owned()),
-            Target::LocalPath(path) => match portal::prepare(path.as_ref(), reveal) {
-                Ok((_, true)) => self.show_in_folder(path.into()),
-                Ok((_, false)) => self.opened_links.push(path),
-                Err(error) => self.notify(error.to_string()),
-            },
+            Target::LocalPath(path) => {
+                match portal::prepare(path.as_ref(), handoff == Handoff::Reveal) {
+                    Ok((_, true)) => self.show_in_folder(path.into()),
+                    Ok((_, false)) if handoff == Handoff::OpenWith => {
+                        self.opened_links.push(format!("choose:{path}"))
+                    }
+                    Ok((_, false)) => self.opened_links.push(path),
+                    Err(error) => self.notify(error.to_string()),
+                }
+            }
             Target::Url(_) => unreachable!(),
         }
     }

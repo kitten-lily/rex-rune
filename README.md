@@ -90,14 +90,15 @@ client, launcher and icons, never the `rex` server.
   Ctrl+click an absolute path, a `~/` path or a local `file:` link to review the destination.
   Quote paths containing spaces or use `%20` in a URI. Cancel has focus.
   Review the filename and full path. Non-ASCII paths also have an escaped
-  spelling. **Open with…** asks the desktop for an app. Rex Rune blocks
+  spelling. **Open** uses your default app, and **Open with…** asks the desktop for
+  one. A file without a default app also gets the desktop's chooser. Rex Rune blocks
   symbolic links and requests a folder view for files with any execute bit
   set or a launcher, installer or script suffix (`.desktop`, `.AppImage`,
   `.flatpakref`, `.deb`, `.rpm`, `.sh`, `.py`, `.jar` and others). Paths
   printed by any other host are not links. Trust both the file and the chosen app.
-  The desktop receives a read-only descriptor, but another writer can still
-  change the contents and the app may reopen the path.
-  Both actions can access network mounts. If preparation takes more than
+  **Open** passes the path. The other two pass a read-only descriptor, but another
+  writer can still change the contents and the app may reopen the path.
+  All three can access network mounts. If preparation takes more than
   ten seconds, Rex Rune sends no open or reveal request to the desktop.
   Pending filesystem operations may continue and occupy one of four
   file-action slots until they return.

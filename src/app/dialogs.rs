@@ -2,6 +2,7 @@
 use super::widgets::{Pill, glyph, pill};
 use super::{
     panel::{Form, PanelKind},
+    platform::open::Handoff,
     popups::{overlay, target_outline},
     theme::*,
     workspace::{NoticeTone, Workspace},
@@ -532,18 +533,20 @@ fn confirm_link(heading: &str, target: &rex_rune::links::Target, height: f32) ->
                 "Show in folder",
                 Pill::Neutral,
                 32.,
-                |s, tx| s.confirm_link(true, tx),
+                |s, tx| s.confirm_link(Handoff::Reveal, tx),
             )
             .tab_index(2),
         );
+        actions = actions.child(
+            pill("open-with", "Open with…", Pill::Neutral, 32., |s, tx| {
+                s.confirm_link(Handoff::OpenWith, tx)
+            })
+            .tab_index(3),
+        );
     }
-    let open = pill(
-        "open-link",
-        if file { "Open with…" } else { "Open" },
-        Pill::Primary,
-        32.,
-        |s, tx| s.confirm_link(false, tx),
-    );
+    let open = pill("open-link", "Open", Pill::Primary, 32., |s, tx| {
+        s.confirm_link(Handoff::Open, tx)
+    });
     body.child(details)
         .child(
             text(warning)
@@ -551,7 +554,7 @@ fn confirm_link(heading: &str, target: &rex_rune::links::Target, height: f32) ->
                 .color(rgb(muted_on_popover()))
                 .wrap(),
         )
-        .child(actions.child(open.tab_index(if file { 3 } else { 2 })))
+        .child(actions.child(open.tab_index(if file { 4 } else { 2 })))
 }
 
 pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {

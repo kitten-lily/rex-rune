@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Open a linked file in its default app.** On Linux, the question for a file link in the terminal has an **Open** button that starts your default app for that file, and **Open with…** still shows the desktop's chooser. A file without a default app gets the chooser.
 - **The window closes with its command.** A window opened with `-e`/`--exec`, as `xdg-terminal-exec` does, closes when the command ends and its session has closed. It stays when it shows another session by then, when Settings or a dialog is open, while a download runs, and with `--hold`, `--new` or `--keep-session`. A command that fails at once still keeps its window so the error can be read.
 - **App icon in the Flatpak.** Choosing an icon in Settings → Interface now also changes it in the app menu and taskbar when Rex Rune is installed as a Flatpak.
 - **Set as default terminal.** On Linux, Settings → Interface has a switch that makes `xdg-terminal-exec` open Rex Rune, by putting it first in your `xdg-terminals.list`. Your other entries stay, and turning it off goes back to them. It also works in the Flatpak. See [Default terminal](docs/configuration.md#default-terminal).

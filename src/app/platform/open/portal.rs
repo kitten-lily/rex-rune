@@ -1,4 +1,6 @@
-//! Desktop portal for terminal links. Files go by descriptor only.
+//! Desktop portal for terminal links. Files go by descriptor only, except to
+//! the default app.
+use super::Handoff;
 use anyhow::{Context, Result, ensure};
 use rex_rune::links::{AppUri, Target};
 use std::{
@@ -176,6 +178,41 @@ fn validate_handoff(path: &Path, file: &File, reveal: bool) -> Result<bool> {
 // worker counted until it really exits, even when its result is abandoned.
 const PREPARE_LIMIT: Duration = Duration::from_secs(10);
 const CHOOSER_LIMIT: Duration = Duration::from_secs(120);
+const LAUNCH_LIMIT: Duration = Duration::from_secs(20);
+
+/// The portal shows its chooser for a file until the same app was picked three times, so the
+/// default app is started by the desktop's own launcher, on the host from a Flatpak. It takes
+/// the path: `validate_handoff` has just checked that it still names the file.
+fn default_opener(path: &str) -> tokio::process::Command {
+    const LAUNCHER: [&str; 2] = ["gio", "open"];
+    let mut command = if rex_rune::platform::flatpak::app_id().is_some() {
+        let mut command = tokio::process::Command::new("flatpak-spawn");
+        // The sandbox's own folder may not exist on the host.
+        command.args(["--host", "--directory=/"]).args(LAUNCHER);
+        command
+    } else {
+        let mut command = tokio::process::Command::new(LAUNCHER[0]);
+        command.arg(LAUNCHER[1]);
+        command
+    };
+    command
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+/// Whether an app was started. `false` when there is no launcher or no default app, which
+/// leaves the choice to the portal. A launcher that hangs may still open the file, so that is
+/// an error rather than a second request.
+async fn open_by_default(mut command: tokio::process::Command) -> Result<bool> {
+    command.kill_on_drop(true);
+    match tokio::time::timeout(LAUNCH_LIMIT, command.status()).await {
+        Ok(status) => Ok(status.is_ok_and(|status| status.success())),
+        Err(_) => anyhow::bail!("The default app did not start in time."),
+    }
+}
 
 async fn before_dispatch<T>(deadline: Instant, work: impl Future<Output = Result<T>>) -> Result<T> {
     let prepared = tokio::time::timeout_at(deadline.into(), work)
@@ -187,26 +224,26 @@ async fn before_dispatch<T>(deadline: Instant, work: impl Future<Output = Result
 }
 
 #[cfg_attr(test, allow(dead_code))]
-pub fn request(target: Target, reveal: bool, confirmed: Instant) -> Result<()> {
+pub fn request(target: Target, handoff: Handoff, confirmed: Instant) -> Result<()> {
     static SLOTS: super::UrlOpenerSlots = super::UrlOpenerSlots::new();
     let slot = SLOTS.reserve().context("Too many pending link requests.")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(portal(target, reveal, confirmed, slot));
+    let result = runtime.block_on(portal(target, handoff, confirmed, slot));
     // Dropping a runtime normally waits for blocking filesystem work.
     runtime.shutdown_background();
     result
 }
 
 enum Prepared {
-    File(File, bool),
+    File(File, String, bool),
     App(AppUri),
 }
 
 async fn portal(
     target: Target,
-    reveal: bool,
+    handoff: Handoff,
     confirmed: Instant,
     slot: super::UrlOpenerSlot<'static>,
 ) -> Result<()> {
@@ -255,11 +292,12 @@ async fn portal(
             Target::App(uri) => (Prepared::App(uri), slot),
             Target::LocalPath(path) => {
                 tokio::task::spawn_blocking(move || {
-                    let path = Path::new(&path);
-                    let (file, reveal) = prepare_until(path, reveal, deadline)?;
+                    let name = Path::new(&path);
+                    let reveal = handoff == Handoff::Reveal;
+                    let (file, reveal) = prepare_until(name, reveal, deadline)?;
                     check_deadline(deadline)?;
-                    let reveal = validate_handoff(path, &file, reveal)?;
-                    Ok::<_, anyhow::Error>((Prepared::File(file, reveal), slot))
+                    let reveal = validate_handoff(name, &file, reveal)?;
+                    Ok::<_, anyhow::Error>((Prepared::File(file, path, reveal), slot))
                 })
                 .await??
             }
@@ -268,6 +306,14 @@ async fn portal(
         Ok::<_, anyhow::Error>((desktop, request, replies, prepared, slot))
     };
     let (desktop, request, mut replies, prepared, _slot) = before_dispatch(deadline, setup).await?;
+    if handoff == Handoff::Open
+        && let Prepared::File(_, path, false) = &prepared
+    {
+        check_deadline(deadline)?;
+        if open_by_default(default_opener(path)).await? {
+            return Ok(());
+        }
+    }
     let mut options = HashMap::from([("handle_token", Variant::from(token.as_str()))]);
     let interaction = async {
         check_deadline(deadline)?;
@@ -277,7 +323,7 @@ async fn portal(
                     .call("OpenURI", &("", uri.as_str(), options))
                     .await?
             }
-            Prepared::File(file, reveal) => {
+            Prepared::File(file, _, reveal) => {
                 let method = if reveal {
                     "OpenDirectory"
                 } else {
@@ -341,6 +387,17 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn local_file_without_a_default_app_is_left_to_the_portal() {
+        let command = default_opener("/tmp/Build report.md");
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args, ["open", "/tmp/Build report.md"]);
+        for (program, opened) in [("true", true), ("false", false), ("/missing/gio", false)] {
+            let command = tokio::process::Command::new(program);
+            assert_eq!(open_by_default(command).await.unwrap(), opened, "{program}");
+        }
     }
 
     #[test]

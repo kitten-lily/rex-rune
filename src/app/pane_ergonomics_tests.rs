@@ -1,7 +1,7 @@
 //! M2.7 first piece: independent padding and chrome-only active-pane outlines.
 use super::pane_verb_tests::{Camera, framed_terminal, rect};
 use super::*;
-use crate::app::{find, panel::SettingsSection, panes};
+use crate::app::{find, panel::SettingsSection, panes, platform::open::Handoff};
 use rex_rune::{
     connection::Command,
     links::Target,
@@ -777,7 +777,7 @@ fn app_link_policy_requires_a_click_and_keeps_file_confirmation() {
     click_link(&mut rt, 1., true);
     assert!(rt.state.panel.is_some());
     rt.update(|s, _| s.settings.terminal.links_open_apps = AppLinks::NeverOpen);
-    rt.update(|s, tx| s.confirm_link(false, tx));
+    rt.update(|s, tx| s.confirm_link(Handoff::Open, tx));
     click_link(&mut rt, 1., true);
     assert!(rt.state.panel.is_none());
     assert_eq!(rt.state.opened_links.len(), 1);
@@ -946,14 +946,14 @@ fn local_file_actions_require_the_same_live_local_terminal() {
     assert!(ws.panel.is_none());
     ws.settings.hosts[0].shared = None;
     let mut rt = runtime_at(ws, (640., 480.));
-    for reveal in [true, false] {
+    for handoff in [Handoff::Reveal, Handoff::OpenWith, Handoff::Open] {
         rt.update(|s, tx| {
             ask(s);
             assert!(s.panel.is_some());
             // Same block, host and counters, but a different terminal after undo.
             framed_terminal(s, "block:a", &sender, b"replacement");
             publish_link_terminal(s);
-            s.confirm_link(reveal, tx);
+            s.confirm_link(handoff, tx);
             assert!(s.downloads.shown.is_empty() && s.opened_links.is_empty());
         });
     }
@@ -967,11 +967,11 @@ fn local_file_actions_require_the_same_live_local_terminal() {
             .unwrap()
             .terminals
             .clear();
-        s.confirm_link(false, tx);
+        s.confirm_link(Handoff::Open, tx);
         assert!(s.opened_links.is_empty());
         publish_link_terminal(s);
     });
-    for action in ["cancel", "reveal", "stale", "restore", "open"] {
+    for action in ["cancel", "reveal", "stale", "restore", "choose", "open"] {
         rt.update(|s, _| ask(s));
         settle(&mut rt);
         assert!(focused(&rt).is_some_and(|p| p.ends_with("cancel-link")));
@@ -982,7 +982,11 @@ fn local_file_actions_require_the_same_live_local_terminal() {
             assert!(focused(&rt).is_some_and(|p| p.ends_with("reveal-file")));
             if action != "reveal" {
                 press(&mut rt, Key::Tab);
-                assert!(focused(&rt).is_some_and(|p| p.ends_with("open-link")));
+                assert!(focused(&rt).is_some_and(|p| p.ends_with("open-with")));
+                if action != "choose" {
+                    press(&mut rt, Key::Tab);
+                    assert!(focused(&rt).is_some_and(|p| p.ends_with("open-link")));
+                }
             }
             if action == "stale" {
                 rt.update(|s, _| s.hosts[0].model.connection_epoch += 1);
@@ -1000,15 +1004,26 @@ fn local_file_actions_require_the_same_live_local_terminal() {
             }
         }
         assert!(rt.state.panel.is_none());
-        assert_eq!(rt.state.opened_links.len(), usize::from(action == "open"));
+        assert_eq!(
+            rt.state.opened_links.len(),
+            match action {
+                "choose" => 1,
+                "open" => 2,
+                _ => 0,
+            }
+        );
         assert_eq!(
             rt.state.downloads.shown.len(),
             usize::from(action != "cancel")
         );
         settle(&mut rt);
     }
-    assert_eq!(rt.state.opened_links, [path.to_str().unwrap()]);
-    assert_eq!(rt.state.downloads.shown, [path]);
+    let path = path.to_str().unwrap();
+    assert_eq!(
+        rt.state.opened_links,
+        [format!("choose:{path}"), path.to_owned()]
+    );
+    assert_eq!(rt.state.downloads.shown, [std::path::PathBuf::from(path)]);
 }
 
 /// A 3-pane T-junction split tab: `block:a` on the left half, `block:b` top-right,

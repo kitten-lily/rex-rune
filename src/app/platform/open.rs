@@ -5,12 +5,23 @@
 pub mod portal;
 pub const PORTAL_SUPPORTED: bool = cfg!(target_os = "linux");
 
+/// What a confirmed terminal link asks the desktop for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// The default app, or the desktop's chooser when a file has none.
+    Open,
+    /// The desktop's chooser.
+    OpenWith,
+    /// The folder a file is in.
+    Reveal,
+}
+
 #[cfg(not(target_os = "linux"))]
 pub mod portal {
     #[cfg(not(test))]
     pub fn request(
         _: rex_rune::links::Target,
-        _: bool,
+        _: super::Handoff,
         _: std::time::Instant,
     ) -> anyhow::Result<()> {
         anyhow::bail!("Local file links are unavailable on this platform.")
