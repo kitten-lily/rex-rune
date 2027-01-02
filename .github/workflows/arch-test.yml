@@ -2,11 +2,21 @@ name: Arch repository tests
 on:
   pull_request:
     paths:
-      - '.github/workflows/**'
-      - 'scripts/**'
+      - '.github/workflows/arch-test.yml'
+      - 'LICENSE'
       - 'packaging/**'
-      - 'resources/pacman/**'
+      - 'resources/**'
       - 'nix/package.nix'
+      - 'scripts/test-arch-*.py'
+      - 'scripts/test-install-receipt.py'
+      - 'scripts/install*.sh'
+      - 'scripts/package-arch.py'
+      - 'scripts/package_fixtures.py'
+      - 'scripts/package_signing.py'
+      - 'scripts/build-repo-site.py'
+      - 'scripts/minisign-compat.py'
+      - 'scripts/sign-packages.py'
+      - 'scripts/release-manifest.py'
   workflow_dispatch:
   workflow_call:
 

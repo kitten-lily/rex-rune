@@ -54,8 +54,10 @@ fn keys(sidebar: bool, id: &str) -> [String; 4] {
 
 fn chrome(rt: &Runtime<Workspace>) -> Vec<[f32; 4]> {
     ["identity", "commands", "new-tab", "settings", "close-app"]
+        .into_iter()
+        .filter(|key| has(rt, key))
         .map(|key| rect(rt, key))
-        .to_vec()
+        .collect()
 }
 
 #[test]

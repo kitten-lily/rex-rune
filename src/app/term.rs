@@ -1549,9 +1549,9 @@ impl Term {
         Some(frame.selected_text(a, b))
     }
 
-    /// The pointer has just finished a selection (its release was the last selection event):
-    /// ask for its text once, when the frame that carries it arrives. Anything that changes
-    /// or clears the selection before then withdraws the request.
+    /// A selection has just finished (a pointer release or Select all): ask for its text
+    /// once, when the frame that carries it arrives. Anything that changes or clears the
+    /// selection before then withdraws the request.
     pub fn want_selected_text(&mut self) {
         self.copy_wanted = Some(self.selection_revision);
     }

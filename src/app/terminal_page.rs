@@ -717,7 +717,7 @@ pub fn terminal(s: &Workspace) -> El {
             [
                 padding_card(s),
                 footnote(
-                    "Padding ranges from 0 to 32 pt per axis. Only panes this client owns resize.",
+                    "0 to 32 pt per axis; split gaps and divider width live in Interface → Panes.",
                 ),
             ],
         ),

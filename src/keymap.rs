@@ -241,6 +241,17 @@ const PHYSICAL: &[&str] = &[
     "Undo",
 ];
 
+fn named_key(key: &str) -> Option<&'static str> {
+    if let Some(name) = NAMED.iter().copied().find(|n| n.eq_ignore_ascii_case(key)) {
+        return Some(name);
+    }
+    // Rex server's `client.keymap` normalizes "escape" to "esc".
+    if key.eq_ignore_ascii_case("esc") {
+        return Some("escape");
+    }
+    None
+}
+
 impl Chord {
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
@@ -278,7 +289,7 @@ impl Chord {
                     .find(|name| name.eq_ignore_ascii_case(code))
                     .ok_or_else(|| anyhow::anyhow!("unknown physical key {key:?}"))?,
             )
-        } else if let Some(name) = NAMED.iter().copied().find(|n| n.eq_ignore_ascii_case(key)) {
+        } else if let Some(name) = named_key(key) {
             Key::Named(name)
         } else {
             let lower = key.to_lowercase();
@@ -1351,6 +1362,33 @@ mod tests {
         assert!(on(&map, &["ctrl+b"]).is_empty());
         assert_eq!(on(&map, &["ctrl+b", "c"]).len(), 1);
         assert!(map.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn esc_alias_parses_as_escape_and_resolves_server_bindings() {
+        for (alias, canonical) in [
+            ("esc", "escape"),
+            ("ESC", "escape"),
+            ("shift+esc", "shift+escape"),
+            ("ctrl+shift+esc", "ctrl+shift+escape"),
+        ] {
+            let parsed = Chord::parse(alias).unwrap();
+            let expected = Chord::parse(canonical).unwrap();
+            assert_eq!(parsed, expected, "{alias:?}");
+            assert_eq!(parsed.spelling(), canonical, "{alias:?}");
+            assert_eq!(normalize(alias).unwrap(), [canonical], "{alias:?}");
+        }
+        assert_eq!(display(&["esc".into()]), "Escape");
+        assert_eq!(display(&["shift+esc".into()]), "Shift Escape");
+        assert_eq!(display(&["ctrl+shift+esc".into()]), "Ctrl Shift Escape");
+
+        let binding = Binding::new(["shift+esc"], "pane.zoom");
+        let resolved = ResolvedBinding::from(binding.clone());
+        assert_eq!(resolved.binding.keys, binding.keys);
+        assert_eq!(
+            resolved.chords,
+            Some(vec![Chord::parse("shift+escape").unwrap()])
+        );
     }
 
     #[test]

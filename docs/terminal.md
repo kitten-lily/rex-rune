@@ -94,11 +94,13 @@ Right-click opens that pane's menu, even when a terminal program tracks the
 mouse. **Shift+right-click** sends the click to the program instead, while it is
 live and tracks the mouse. This is separate from Shift+drag for local selection.
 
-**Copy on selection** copies only a completed pointer selection, on release.
-**Primary selection** additionally owns the desktop's PRIMARY selection and pastes
-it on a middle click, never during a drag or over a mouse-reporting program. Both
-copy options default off. X11 clipboard acceptance is verified; Wayland PRIMARY
-depends on compositor support and is not yet validated.
+**Copy on selection** copies a completed pointer selection on release, and
+**Select all** (`pane.select_all`), up to the 8 MiB copy limit. **Primary
+selection** sets the desktop's PRIMARY selection on pointer release and **Select
+all** (with the same 8 MiB limit) and pastes it on a middle click, never during
+a drag or over a mouse-reporting program. Both copy options default off. X11
+clipboard acceptance is verified; Wayland PRIMARY depends on compositor support
+and is not yet validated.
 
 With **Primary selection** on, **Shift+middle-click paste** (also off by default)
 lets Shift+middle-click paste PRIMARY into a program that tracks the mouse. It

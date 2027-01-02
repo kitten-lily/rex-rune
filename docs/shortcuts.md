@@ -177,8 +177,10 @@ zoom.
 In **Settings → Shortcuts**, press a row’s keys to replace or remove them, or
 **Record shortcut** to give an unbound action a key. The recorder opens in that
 row. Type a chord or a sequence of up to four chords, shown with **›** between
-them. Press **Enter** or choose **Save** on the status line to save. **Escape**,
-the Cancel icon or a click outside cancels. **Backspace** takes back a chord.
+them. Press **Enter** or choose **Save** on the status line to save. **Escape** (even
+with modifiers held), the Cancel icon or a click outside cancels, so shortcuts
+that use Escape (such as `shift+escape` or `shift+esc`) are configured in
+`shortcuts.json` or your Rex config. **Backspace** takes back a chord.
 With none typed it removes the old binding, as the Remove icon does.
 Start with Ctrl, Alt, Super (on macOS:
 Cmd, Ctrl, Option), a function key or Shift with a named key. Plain typing and IME

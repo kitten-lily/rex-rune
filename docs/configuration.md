@@ -77,9 +77,15 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   `"flat"`, `"auto"`, or absent for By host), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
-  horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
-  vertical padding (`interface.pane_padding_vertical`; absent follows the legacy
-  horizontal value on all four sides);
+  horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt), optional
+  vertical outer padding (`interface.pane_padding_vertical`; absent follows the
+  legacy horizontal value on all four sides), optional inner split gaps
+  (`interface.pane_inner_gap` and `interface.pane_inner_gap_vertical`, 0–32 pt,
+  omitted when unset so existing configs follow outer padding identically;
+  setting `pane_inner_gap` alone applies to both axes until
+  `pane_inner_gap_vertical` is set) and optional compact split divider width
+  (`interface.split_divider_width`, 0–8 pt where 0 hides the resting line,
+  omitted at the default 1 pt);
 - terminal font family (`font_family`), ordered fallback families
   (`font_fallbacks`), font size (`font_size`, in points; `font_size_unit` is
   `"pt"` once it is, and a size without it, saved off macOS by an older
@@ -167,7 +173,7 @@ these pages:
   beside an available Tailscale HTTPS address; [scope and
   evidence](parity-2026-11/M3.3-server-settings.md).
 - **Interface**: chrome theme, zoom, font smoothing, rounded window corners, background
-  opacity, background blur, app icon, toolbar visibility, pane density, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, session list, tab icon
+  opacity, background blur, app icon, toolbar visibility, pane density, split divider width, inner split gaps, pane headers, active-pane outline, header fading, animation style, sidebar, tab position, session list, tab icon
   count, tab fill, close confirmation, download folder and notice corner.
 - **Terminal**: font picker, style, size, Advanced font settings and ordered
   fallbacks, pane padding, theme, cursor, selection, sequence hints, each host's
@@ -526,6 +532,28 @@ keeps pane cards. A single, unzoomed pane stays edge to edge in either mode, unl
 Pane headers is Always; in Comfortable it has its header row across the top (8 pt
 down while the toolbar is hidden or shown on hover, clear of the edge that reveals
 it).
+
+**Split divider width**, **Horizontal split gap** and **Vertical split gap**
+in Interface → Panes separate internal split spacing from the outer padding in
+Terminal → Layout. **Split divider width** (`interface.split_divider_width`,
+0 to 8 pt, omitted at the default 1 pt) sets the thickness of the straight
+separator line between compact and flush workspace split panes; setting it to
+**Off** (`0`) hides the resting line while keeping drag-resize and double-click
+equalize over the seam. Widths above 1 pt reserve their exact integer span
+between pane cards and trim T-junctions so the divider never overlaps terminal
+grids or headers. Floating layers keep rounded cards and hover-only dividers
+in both densities. **Horizontal split gap** (`interface.pane_inner_gap`) and
+**Vertical split gap** (`interface.pane_inner_gap_vertical`, each 0 to 32 pt
+and omitted until set; writing `pane_inner_gap` alone in `workspace.json`
+applies to both axes until `pane_inner_gap_vertical` is set) control inner
+spacing along split boundaries without affecting outer window edges or
+single-pane tabs. When a divider is enabled, in Comfortable density with card
+borders or inside floating layers, the full inner gap sits on each side of the
+boundary; on flat splits (Compact or flush workspace tiles) with the divider
+Off, each unheaded side takes half so the total space between adjacent grids
+equals the configured gap (a headed stacked split keeps the full vertical gap
+above the lower pane's header row). When unset, inner gaps follow outer padding
+so existing configurations render identically.
 
 **Active pane outline** in Interface offers Auto (the existing density-following
 default), On and Off. Auto outlines Comfortable cards and keeps an outline on

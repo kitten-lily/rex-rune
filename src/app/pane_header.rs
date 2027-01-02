@@ -101,11 +101,11 @@ pub fn glyph_fits(width: f32, lead: f32, buttons: usize, extras: f32) -> bool {
         >= lead + GLYPH + NAME_ROOM + action_width(buttons) + HEADER_TAIL + HEADER_GAP * 3. + extras
 }
 
-/// A header's leading pad: clear of a card's 12 pt corner, or lined up with the terminal's text
-/// under a header drawn edge to edge.
-pub fn lead(s: &Workspace, full_bleed: bool) -> f32 {
+/// A header's leading pad: clear of a card's 12 pt corner, or lined up with the terminal's
+/// left inset under a header drawn edge to edge (single pane, Compact split or workspace tile).
+pub fn lead(full_bleed: bool, left_inset: f32) -> f32 {
     if full_bleed {
-        s.settings.padding().0.max(8.)
+        left_inset.max(8.)
     } else {
         HEADER_LEAD
     }

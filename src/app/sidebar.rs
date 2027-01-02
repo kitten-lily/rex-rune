@@ -509,6 +509,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
     // While the sidebar lists tabs, a session heads them and can fold them away.
     let heading = s.settings.vertical_tabs;
     let collapsed = heading && s.session_collapsed(index, id);
+    let show_new_tab = s.settings.vertical_tabs && host.model.connected && !transfer;
     let mut e = row()
         .key(format!("session:{index}:{id}"))
         .role("button")
@@ -526,7 +527,7 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
         })
         .h(ROW)
         .pl(if heading { 2. } else { 10. })
-        .pr(10.)
+        .pr(if show_new_tab { 2. } else { 10. })
         .gap(if heading { 6. } else { 10. })
         .center_y()
         .radius(8.)
@@ -670,6 +671,38 @@ fn session_row(s: &Workspace, index: usize, id: &str, label: &str, prefixed: boo
                 .color(rgb(secondary)),
         );
     }
+    if show_new_tab {
+        let host_id = host.id;
+        let session_id = id.to_owned();
+        let new_tab_label = format!("New tab in {label}");
+        let new_tab_help = if selected {
+            s.shortcut_help(&new_tab_label, "client.tab.new")
+        } else {
+            new_tab_label.clone()
+        };
+        e = e.child(
+            row()
+                .key(format!("session-new-tab:{index}:{id}"))
+                .role("button")
+                .label(new_tab_label)
+                .help(new_tab_help)
+                .size(24., 24.)
+                .center()
+                .radius(6.)
+                .continuous_corners()
+                .cursor(Cursor::Pointer)
+                .hover_group()
+                .hover(tint(0.08))
+                .press(tint(0.12))
+                .preserve_focus_on_press(true)
+                .tab_index(-1)
+                .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+                    s.open_new_tab_for_session(host_id, &session_id, tx);
+                    tx.blur();
+                })
+                .child(glyph(&PLUS, 14., rgb(muted_on_rail())).group_color(rgb(ink()))),
+        );
+    }
     if transfer {
         e = e.child(
             row()
@@ -747,6 +780,10 @@ fn window_row(
             )
         })
         .flatten();
+    let show_close = model.connected;
+    let trailing_pad = if show_close { 2. } else { 8. };
+    let hover_key = (host_id, session.to_owned(), id.to_owned());
+    let hovered = s.hovered_sidebar_tab.as_ref() == Some(&hover_key);
     let mut row = row()
         .key(format!("sidebar-tab:{index}:{session}:{id}"))
         .role("tab")
@@ -759,16 +796,24 @@ fn window_row(
         .h(ROW)
         .ml(TAB_INDENT)
         .pl(10.)
-        .pr(8.)
+        .pr(trailing_pad)
         .gap(8.)
         .center_y()
         .radius(8.)
         .continuous_corners()
         .cursor(Cursor::Pointer)
+        .hover_group()
         .preserve_focus_on_press(true)
         .help_when_truncated(label.clone())
         .tab_index(-1)
         .pointer_buttons([PointerButton::Middle])
+        .on_hover_change(move |s: &mut Workspace, inside, _| {
+            if inside {
+                s.hovered_sidebar_tab = Some(hover_key.clone());
+            } else if s.hovered_sidebar_tab.as_ref() == Some(&hover_key) {
+                s.hovered_sidebar_tab = None;
+            }
+        })
         .on_press(move |s: &mut Workspace, tx: &mut Tx| {
             // Middle-click closes, behind the same confirmation as Close tab.
             if tx.button() == PointerButton::Middle {
@@ -804,8 +849,8 @@ fn window_row(
             Some(digits),
         ));
     }
-    // First tighten spacing around a large icon set. Keep a reported word
-    // whole even with numbers, five program icons and a 200 pt rail.
+    // First tighten spacing around a large icon set. Keep a reported word and the inline close
+    // button whole even with numbers, five program icons and a 200 pt rail.
     let mut icons = tab_icons::icons_of(
         &tab_programs(model, tab),
         s.settings.interface.tab_icon_count,
@@ -815,10 +860,43 @@ fn window_row(
         .map(|(word, _)| rune::text::measure(word, &[], medium(10.5), None).0)
         .or(quiet.then_some(14.));
     let numbers = number.map_or(0., |(_, digits)| super::tabs::number_width(digits) + 8.);
-    let room = width(s) - 16. - TAB_INDENT - numbers - mark.map_or(0., |w| w + 8.);
-    if room < 18. + tab_icons::leading_width(icons.len()) + 20. {
-        row = row.px(4.).gap(2.);
-        icons.truncate(((room - 8.) / 17.) as usize);
+    let trailing_normal = match (mark, show_close) {
+        (Some(w), true) => w + 4. + 24. + 8.,
+        (Some(w), false) => w + 8.,
+        (None, true) => 24. + 4.,
+        (None, false) => 0.,
+    };
+    let room = width(s) - 16. - TAB_INDENT - numbers - trailing_normal;
+    let compact = room < 10. + trailing_pad + tab_icons::leading_width(icons.len()) + 12.;
+    let mut overlay_close = false;
+    let close_size = if compact { 18. } else { 24. };
+    if compact {
+        let trailing_without_close = mark.map_or(0., |w| w + 2.);
+        let trailing_with_close = match (mark, show_close) {
+            (Some(w), true) => w + 2. + close_size + 2.,
+            (Some(w), false) => w + 2.,
+            (None, true) => close_size + 2.,
+            (None, false) => 0.,
+        };
+        let row_w = width(s) - 16. - TAB_INDENT - numbers;
+        let max_with_close =
+            ((row_w - trailing_with_close - 4. - trailing_pad) / 17.).max(0.) as usize;
+        let max_without_close = ((row_w - trailing_without_close - 8.) / 17.).max(0.) as usize;
+        if show_close
+            && mark.is_some()
+            && icons.len() > max_with_close
+            && max_without_close > max_with_close
+        {
+            // When a row packs multiple icons and a status word into a 200 pt rail, keep all
+            // icons and the status word intact at rest and swap in the close button on hover
+            // at the trailing edge so nothing clips or overlaps.
+            overlay_close = true;
+            row = row.px(4.).gap(2.);
+            icons.truncate(max_without_close);
+        } else {
+            row = row.pl(4.).pr(trailing_pad).gap(2.);
+            icons.truncate(max_with_close);
+        }
     }
     let secondary = if model.connected || active {
         muted_on_rail()
@@ -834,7 +912,7 @@ fn window_row(
         if model.connected { 1. } else { 0.65 },
     )
     .child(
-        text(label)
+        text(label.clone())
             .key(format!("sidebar-tab-name:{index}:{session}:{id}"))
             .font(if active { medium(12.5) } else { ui(12.5) })
             .color(rgb(if model.connected && (active || in_slot) {
@@ -846,23 +924,54 @@ fn window_row(
             .grow(1.)
             .min_w(0.),
     );
-    if let Some((word, tone)) = word {
-        row = row.child(if dots_for(&s.settings.notifications, &word) {
-            working_dots(
-                format!("sidebar-tab-working:{index}:{id}"),
-                rgb(activity_ink(accent(), muted_on_rail())),
-                word.into_owned(),
-            )
+    let always_visible = !overlay_close && (active || targeted);
+    let close_revealed = always_visible || hovered;
+    let close = show_close.then(|| {
+        let size = if overlay_close { 24. } else { close_size };
+        if close_revealed {
+            tab_close_button(s, index, session, id, &label, active, always_visible, size)
         } else {
-            text(word).font(medium(10.5)).color(rgb(if model.connected {
-                activity_ink(tone, muted_on_rail())
+            el().size(size, size).inert()
+        }
+    });
+    if word.is_some() || quiet {
+        let mut trailing = rune::row().gap(if compact { 2. } else { 4. }).center_y();
+        if let Some((word, tone)) = word {
+            let mut w = if dots_for(&s.settings.notifications, &word) {
+                working_dots(
+                    format!("sidebar-tab-working:{index}:{id}"),
+                    rgb(activity_ink(accent(), muted_on_rail())),
+                    word.into_owned(),
+                )
             } else {
-                secondary
-            }))
-        });
-    }
-    if quiet {
-        row = row.child(muted_mark(id));
+                text(word).font(medium(10.5)).color(rgb(if model.connected {
+                    activity_ink(tone, muted_on_rail())
+                } else {
+                    secondary
+                }))
+            };
+            if overlay_close && hovered {
+                w = w.opacity(0.);
+            }
+            trailing = trailing.child(w);
+        }
+        if quiet {
+            let mut mark = muted_mark(id);
+            if overlay_close && hovered {
+                mark = mark.opacity(0.);
+            }
+            trailing = trailing.child(mark);
+        }
+        if overlay_close {
+            row = row.child(trailing);
+            if hovered && let Some(close) = close {
+                row = row.child(close.pin(None, Some(4.), Some(2.), Some(4.)));
+            }
+        } else {
+            row = row.child(trailing.children(close));
+        }
+    } else if let Some(close) = close {
+        row = row.child(if compact { close } else { close.ml(-4.) });
     }
     if shown && let Some(progress) = tab_progress(&activity) {
         row = row.child(progress_bar(format!("tab-progress:{id}"), progress, 10.));
@@ -880,6 +989,75 @@ fn window_row(
         row = row.opacity(drag::DIM);
     }
     drag::attach(s.rearrange.measure_item(row, item.clone()), item)
+}
+
+/// The inline close (`×`) button on the right edge of a vertical tab row: always visible on the
+/// active or targeted tab and mounted on hover for inactive tabs without shifting layout.
+#[allow(clippy::too_many_arguments)]
+fn tab_close_button(
+    s: &Workspace,
+    index: usize,
+    session: &str,
+    window: &str,
+    label: &str,
+    active: bool,
+    always_visible: bool,
+    size: f32,
+) -> El {
+    let host_id = s.hosts[index].id;
+    let session_id = session.to_owned();
+    let window_id = window.to_owned();
+    let close_label = format!("Close {label}");
+    let help = if active {
+        s.shortcut_help(&close_label, "client.tab.close")
+    } else {
+        close_label.clone()
+    };
+    let inner = (size - 2.).max(14.);
+    let icon_size = if size < 24. { 12. } else { 15. };
+    row()
+        .key(format!("sidebar-tab-close:{index}:{session}:{window}"))
+        .role("button")
+        .label(close_label)
+        .help(help)
+        .size(size, size)
+        .center()
+        .radius(6.)
+        .continuous_corners()
+        .cursor(Cursor::Pointer)
+        .hover_group()
+        .press_scale(0.96)
+        .preserve_focus_on_press(true)
+        .tab_index(-1)
+        .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+            let Some(host) = s.host_index(host_id) else {
+                return;
+            };
+            if !s.hosts[host].model.connected {
+                return;
+            }
+            // First-contact touch on an unrevealed close area selects the tab instead of closing it.
+            if !always_visible && tx.touch_tap() {
+                s.leave_for_server(tx);
+                s.select_window(host, session_id.clone(), window_id.clone(), tx);
+                tx.blur();
+                return;
+            }
+            if let Some(target) = s.tab_target(host, &session_id, &window_id) {
+                s.perform(Intent::Window(target, TabAction::Close), tx);
+            }
+            if s.panel.is_none() {
+                tx.blur();
+            }
+        })
+        .child(
+            el().size(inner, inner)
+                .radius(6.)
+                .continuous_corners()
+                .center()
+                .group_fill(rgb(danger()).alpha(0.22))
+                .child(glyph(&CLOSE, icon_size, rgb(muted_on_rail())).group_color(rgb(ink()))),
+        )
 }
 
 fn note(text_: &str, color: u32) -> El {
