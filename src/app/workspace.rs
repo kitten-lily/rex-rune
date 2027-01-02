@@ -46,6 +46,17 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostId(pub u64);
 
+/// How long the launched command's session may take to close and still close the window.
+const CLOSE_WITH_SESSION_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// See [`Workspace::closing_with`].
+pub(super) struct ClosingWith {
+    host: HostId,
+    epoch: u64,
+    session: String,
+    asked: std::time::Instant,
+}
+
 pub struct HostState {
     pub id: HostId,
     pub connection: HostConnection,
@@ -386,6 +397,9 @@ pub struct Workspace {
     pub theme_swatches: HashMap<String, [u32; 2]>,
     pub updates: super::updates::Updates,
     pub restart: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// The launched command's session, closing because the command ended while this window
+    /// showed only that. The window closes once Rex says the session is gone.
+    pub(super) closing_with: Option<ClosingWith>,
     /// What this launch's downloads have told the person, and what finished rows may offer.
     pub downloads: super::downloads::Downloads,
     /// Arrival-ordered `rex.ui` prompt queue and modal drafts (kept outside `Panel`).
@@ -720,6 +734,7 @@ impl Workspace {
             theme_swatches: HashMap::new(),
             updates: Default::default(),
             restart: Default::default(),
+            closing_with: None,
             downloads: Default::default(),
             prompts: Default::default(),
             links: Default::default(),
@@ -1419,6 +1434,7 @@ impl Workspace {
         self.reconcile_copy_mode();
         self.reconcile_focus_history(index, tx);
         self.reconcile_clipboard_read(tx);
+        self.close_with_session(index, tx);
         if let Some(request) = auto_close {
             self.finish_auto_close(index, request);
         }
@@ -4051,6 +4067,17 @@ impl Workspace {
         if !ready {
             return;
         }
+        if index == self.active
+            && self.model().selected.as_ref() == Some(&request.session)
+            && self.only_shows_the_launch()
+        {
+            self.closing_with = Some(ClosingWith {
+                host: self.hosts[index].id,
+                epoch: request.epoch,
+                session: request.session.clone(),
+                asked: std::time::Instant::now(),
+            });
+        }
         self.send_close(
             index,
             HumanClose::Session,
@@ -4060,6 +4087,44 @@ impl Workspace {
                 undo_for_secs: Some(0),
             },
         );
+    }
+
+    /// Nothing is open over the terminals and no file is being downloaded.
+    fn only_shows_the_launch(&self) -> bool {
+        self.panel.is_none()
+            && self
+                .hosts
+                .iter()
+                .all(|host| rex_rune::download::active(&host.model.downloads) == 0)
+    }
+
+    /// Close the window once the session [`Self::finish_auto_close`] closed is gone. Waiting
+    /// for that means the close can't be lost with the connection. A lost connection, a close
+    /// that took too long or something opened meanwhile keeps the window.
+    fn close_with_session(&mut self, index: usize, tx: &mut Tx) {
+        let Some(closing) = &self.closing_with else {
+            return;
+        };
+        let host = &self.hosts[index];
+        if closing.host != host.id {
+            return;
+        }
+        let model = &host.model;
+        let current = model.connected
+            && model.connection_epoch == closing.epoch
+            && closing.asked.elapsed() < CLOSE_WITH_SESSION_LIMIT;
+        if current
+            && model
+                .sessions
+                .iter()
+                .any(|session| session.session_id == closing.session)
+        {
+            return;
+        }
+        self.closing_with = None;
+        if current && index == self.active && self.only_shows_the_launch() {
+            tx.close_window();
+        }
     }
 
     fn confirm_session_close(&mut self, target: SessionTarget, blocks: Blocks) {

@@ -49,8 +49,10 @@ one they would have. A session made by `--exec` without `--hold`,
 `--keep-session` or `--new` is disposable: when its launched command exits and
 the session has zero blocks and zero windows, Rex Rune closes that session once
 through the normal close path; it closes only that empty, windowless session,
-so nothing is lost, and it asks for no undo hold. It never closes a session on
-a reconnect, and any remaining tab, block or detached block keeps it open. No
+so nothing is lost, and it asks for no undo hold. Once Rex says the session is
+gone, the window closes too, unless it shows another session by then, Settings or
+a dialog is open, a download is running or the connection was lost meanwhile. It
+never closes a session on a reconnect, and any remaining tab, block or detached block keeps it open. No
 other session is auto-closed.
 
 Without an endpoint override, a plain launch also restores the active host's
@@ -335,6 +337,9 @@ shows the package's own icon. KDE Plasma is notified to reload its icon
 theme through `org.kde.KIconLoader.iconChanged(0)`. Some desktops cache
 icons or use the launcher for the taskbar and window switcher. If an update
 replaces a per-user launcher, select the same icon again to reapply it.
+In this fork's Flatpak the override is always a marked one, made from the app's own
+launcher to start the command Flatpak exports; it is hidden once the Flatpak is
+uninstalled.
 
 **Animation style** in **Settings → Interface → Animation** controls pane zoom,
 restore, sidebar movement, popovers, highlights and the floating toolbar.

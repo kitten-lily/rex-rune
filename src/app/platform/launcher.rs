@@ -4,10 +4,10 @@
 //! writes a marked per-user override only while that choice is active, and refreshes it from
 //! the current system launcher on later starts. Removing the override returns to the package
 //! launcher. Session-bus signals tell KDE's icon loader that the theme changed.
-use crate::app::{APP_ID, app_icon, workspace::Workspace};
+use crate::app::{APP_ID, app_icon, own_app_id, workspace::Workspace};
 use anyhow::{Result, ensure};
 use rex_rune::{
-    platform::dirs,
+    platform::{dirs, flatpak},
     settings::{Settings, interface::AppIcon},
 };
 use rune::Icon;
@@ -32,12 +32,13 @@ pub fn update_launcher(s: &Workspace) -> Result<()> {
     if !editable(s) {
         return Ok(());
     }
-    let data = dirs::xdg_data_dir();
-    let dirs = system_data_dirs(&data, std::env::var_os("XDG_DATA_DIRS").as_deref());
+    let Some((data, system)) = here() else {
+        return Ok(());
+    };
     update(
         &data,
         s.settings.interface.app_icon,
-        &dirs,
+        &system,
         &emit_icon_changed,
     )
 }
@@ -48,20 +49,77 @@ pub fn sync_launcher(s: &Workspace) -> Result<()> {
     if !editable(s) {
         return Ok(());
     }
-    let data = dirs::xdg_data_dir();
-    let dirs = system_data_dirs(&data, std::env::var_os("XDG_DATA_DIRS").as_deref());
+    let Some((data, system)) = here() else {
+        return Ok(());
+    };
     sync_managed(
         &data,
         s.settings.interface.app_icon,
-        &dirs,
+        &system,
         &emit_icon_changed,
     )
 }
 
+/// The launcher Rex Rune was installed with.
+struct System {
+    /// Its name, without `.desktop`.
+    id: &'static str,
+    /// The data folders it is looked for in.
+    dirs: Vec<PathBuf>,
+    /// In Flatpak, the host's command for this app. The sandbox can't see the launcher Flatpak
+    /// exports, so an override is made from the app's own copy, which doesn't name it.
+    program: Option<PathBuf>,
+}
+
+/// This account's data folder and the installed launcher, or `None` when a Flatpak can't tell
+/// how the host starts it.
+fn here() -> Option<(PathBuf, System)> {
+    let id = own_app_id();
+    if flatpak::app_id().is_some() {
+        let program = flatpak::exported_program()?;
+        return Some((
+            dirs::host_data_dir(),
+            System {
+                id,
+                dirs: vec!["/app/share".into()],
+                program: Some(program),
+            },
+        ));
+    }
+    let data = dirs::xdg_data_dir();
+    let dirs = system_data_dirs(&data, std::env::var_os("XDG_DATA_DIRS").as_deref());
+    Some((
+        data,
+        System {
+            id,
+            dirs,
+            program: None,
+        },
+    ))
+}
+
+/// The app's own launcher as the host has to start it.
+fn for_host(entry: &str, id: &str, program: &Path) -> Option<String> {
+    let program = flatpak::entry_program(program)?;
+    let mut out = String::with_capacity(entry.len() + 2 * program.len());
+    let mut main = false;
+    for line in entry.lines().filter(|line| !line.starts_with("TryExec=")) {
+        match line.strip_prefix("Exec=rex-rune") {
+            Some(arguments) => out.push_str(&format!("Exec=\"{program}\"{arguments}")),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+        if line == "[Desktop Entry]" && !main {
+            main = true;
+            // Hides the override once the Flatpak is uninstalled.
+            out.push_str(&format!("TryExec={program}\nX-Flatpak={id}\n"));
+        }
+    }
+    Some(out)
+}
+
 fn editable(s: &Workspace) -> bool {
-    // Flatpak exports the launcher, and a copy made in here could not start the app.
     !(cfg!(test)
-        || rex_rune::platform::flatpak::app_id().is_some()
         || s.options.app_id.is_some()
         || s.options.config.is_some()
         || std::env::var_os("REX_CONFIG_DIR").is_some()
@@ -87,12 +145,12 @@ fn name(icon: &Icon) -> String {
     format!("{APP_ID}-{}", icon.name.to_ascii_lowercase())
 }
 
-fn own_icon(value: &str) -> bool {
-    value == APP_ID || app_icon::ICONS.iter().any(|(_, icon)| value == name(icon))
+fn own_icon(value: &str, id: &str) -> bool {
+    value == APP_ID || value == id || app_icon::ICONS.iter().any(|(_, icon)| value == name(icon))
 }
 
-fn has_own_icon(entry: &str) -> bool {
-    main_icon_span(entry).is_some_and(|(start, end)| own_icon(&entry[start..end]))
+fn has_own_icon(entry: &str, id: &str) -> bool {
+    main_icon_span(entry).is_some_and(|(start, end)| own_icon(&entry[start..end], id))
 }
 
 fn is_managed(entry: &str) -> bool {
@@ -178,12 +236,14 @@ fn real_dirs_under(data: &Path, parts: &[&str]) -> bool {
 }
 
 /// The first packaged launcher in `$XDG_DATA_DIRS`, following symlinks as Nix profiles do.
-fn managed_from_system(dirs: &[PathBuf], next: &str) -> SystemDesktop {
-    for dir in dirs {
+fn managed_from_system(system: &System, next: &str) -> SystemDesktop {
+    for dir in &system.dirs {
         if !dir.is_absolute() {
             continue;
         }
-        let path = dir.join("applications").join(format!("{APP_ID}.desktop"));
+        let path = dir
+            .join("applications")
+            .join(format!("{}.desktop", system.id));
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -192,14 +252,18 @@ fn managed_from_system(dirs: &[PathBuf], next: &str) -> SystemDesktop {
         if !meta.is_file() {
             continue;
         }
-        let system = match fs::read_to_string(&path) {
-            Ok(system) => system,
+        let entry = match fs::read_to_string(&path) {
+            Ok(entry) => entry,
             Err(error) => return SystemDesktop::IoError(error),
         };
-        if !has_own_icon(&system) {
+        let entry = match &system.program {
+            Some(program) => for_host(&entry, system.id, program),
+            None => Some(entry),
+        };
+        let Some(entry) = entry.filter(|entry| has_own_icon(entry, system.id)) else {
             return SystemDesktop::MissingOrIncompatible;
-        }
-        return match marked_entry(&system, next) {
+        };
+        return match marked_entry(&entry, next) {
             Some(entry) => SystemDesktop::Found(entry),
             None => SystemDesktop::MissingOrIncompatible,
         };
@@ -296,17 +360,12 @@ fn remove_override(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn create_override(
-    data: &Path,
-    choice: AppIcon,
-    dirs: &[PathBuf],
-    notify: &dyn Fn(),
-) -> Result<()> {
+fn create_override(data: &Path, choice: AppIcon, system: &System, notify: &dyn Fn()) -> Result<()> {
     if choice == AppIcon::default() || !real_dirs_under(data, &["applications"]) {
         return Ok(());
     }
     let next = name(app_icon::svg(choice));
-    let entry = match managed_from_system(dirs, &next) {
+    let entry = match managed_from_system(system, &next) {
         SystemDesktop::Found(entry) => entry,
         SystemDesktop::MissingOrIncompatible => return Ok(()),
         SystemDesktop::IoError(error) => return Err(error.into()),
@@ -316,7 +375,7 @@ fn create_override(
     }
     let applications = data.join("applications");
     fs::create_dir_all(&applications)?;
-    let path = applications.join(format!("{APP_ID}.desktop"));
+    let path = applications.join(format!("{}.desktop", system.id));
     if !create_atomic(
         &path,
         &applications,
@@ -330,18 +389,18 @@ fn create_override(
     Ok(())
 }
 
-fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> Result<()> {
+fn update(data: &Path, choice: AppIcon, system: &System, notify: &dyn Fn()) -> Result<()> {
     if !data.is_absolute() || !real_dirs_under(data, &["applications"]) {
         return Ok(());
     }
     let applications = data.join("applications");
-    let path = applications.join(format!("{APP_ID}.desktop"));
+    let path = applications.join(format!("{}.desktop", system.id));
     let next = name(app_icon::svg(choice));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return create_override(data, choice, dirs, notify);
+            return create_override(data, choice, system, notify);
         }
         Err(error) => return Err(error.into()),
     };
@@ -350,7 +409,7 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
     let Some(span) = main_icon_span(&entry) else {
         return Ok(());
     };
-    if !own_icon(&entry[span.0..span.1]) {
+    if !own_icon(&entry[span.0..span.1], system.id) {
         return Ok(());
     }
     if is_managed(&entry) {
@@ -361,7 +420,7 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
             &meta,
             &entry,
             choice,
-            dirs,
+            system,
             notify,
         );
     }
@@ -381,17 +440,17 @@ fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> 
 }
 
 /// Refresh or create a managed override at startup, leaving unmarked files untouched.
-fn sync_managed(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> Result<()> {
+fn sync_managed(data: &Path, choice: AppIcon, system: &System, notify: &dyn Fn()) -> Result<()> {
     if !data.is_absolute() || !real_dirs_under(data, &["applications"]) {
         return Ok(());
     }
     let applications = data.join("applications");
-    let path = applications.join(format!("{APP_ID}.desktop"));
+    let path = applications.join(format!("{}.desktop", system.id));
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return create_override(data, choice, dirs, notify);
+            return create_override(data, choice, system, notify);
         }
         Err(error) => return Err(error.into()),
     };
@@ -402,7 +461,7 @@ fn sync_managed(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn(
     let Some(span) = main_icon_span(&entry) else {
         return Ok(());
     };
-    if !own_icon(&entry[span.0..span.1]) {
+    if !own_icon(&entry[span.0..span.1], system.id) {
         return Ok(());
     }
     refresh_managed(
@@ -412,7 +471,7 @@ fn sync_managed(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn(
         &meta,
         &entry,
         choice,
-        dirs,
+        system,
         notify,
     )
 }
@@ -425,7 +484,7 @@ fn refresh_managed(
     meta: &fs::Metadata,
     entry: &str,
     choice: AppIcon,
-    dirs: &[PathBuf],
+    system: &System,
     notify: &dyn Fn(),
 ) -> Result<()> {
     if choice == AppIcon::default() {
@@ -435,8 +494,8 @@ fn refresh_managed(
         return Ok(());
     }
     let next = name(app_icon::svg(choice));
-    let target = match managed_from_system(dirs, &next) {
-        SystemDesktop::Found(system) => system,
+    let target = match managed_from_system(system, &next) {
+        SystemDesktop::Found(entry) => entry,
         SystemDesktop::MissingOrIncompatible => {
             if remove_override(path)? {
                 notify();
@@ -514,6 +573,69 @@ mod tests {
         process::{Child, Command, Stdio},
         time::{Instant, SystemTime},
     };
+
+    /// An ordinary install with its launcher in `dirs`.
+    fn system(dirs: &[PathBuf]) -> System {
+        System {
+            id: APP_ID,
+            dirs: dirs.to_vec(),
+            program: None,
+        }
+    }
+
+    fn update(data: &Path, choice: AppIcon, dirs: &[PathBuf], notify: &dyn Fn()) -> Result<()> {
+        super::update(data, choice, &system(dirs), notify)
+    }
+
+    fn sync_managed(
+        data: &Path,
+        choice: AppIcon,
+        dirs: &[PathBuf],
+        notify: &dyn Fn(),
+    ) -> Result<()> {
+        super::sync_managed(data, choice, &system(dirs), notify)
+    }
+
+    #[test]
+    fn a_flatpak_override_starts_the_exported_command() -> Result<()> {
+        let id = "io.example.App";
+        let folder = Folder::new("launcher-flatpak");
+        let data = folder.join("data");
+        let app = folder.join("app");
+        fs::create_dir_all(app.join("applications"))?;
+        // As packaging/flatpak/build.sh makes it.
+        fs::write(
+            app.join(format!("applications/{id}.desktop")),
+            ENTRY.replace(APP_ID, id).replace("TryExec=rex-rune\n", ""),
+        )?;
+        let system = System {
+            id,
+            dirs: vec![app],
+            program: Some("/home/a/exports/bin/io.example.App".into()),
+        };
+        let path = data.join(format!("applications/{id}.desktop"));
+        super::sync_managed(&data, AppIcon::Shell, &system, &|| {})?;
+        assert!(!path.exists(), "the exported launcher has the default icon");
+        super::update(&data, AppIcon::Vibe, &system, &|| {})?;
+        let entry = fs::read_to_string(&path)?;
+        for line in [
+            OVERRIDE_MARKER,
+            "TryExec=/home/a/exports/bin/io.example.App",
+            "Exec=\"/home/a/exports/bin/io.example.App\" %u",
+            "X-Flatpak=io.example.App",
+            "Icon=dev.shuv.rex-rune-vibe",
+            "StartupWMClass=io.example.App",
+            "X-TerminalArgDir=--dir=",
+        ] {
+            assert_eq!(entry.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+        assert!(svg_path(&data, AppIcon::Vibe).is_file());
+        super::sync_managed(&data, AppIcon::Vibe, &system, &|| {})?;
+        assert_eq!(fs::read_to_string(&path)?, entry);
+        super::update(&data, AppIcon::Shell, &system, &|| {})?;
+        assert!(!path.exists(), "back to the exported launcher");
+        Ok(())
+    }
 
     const ENTRY: &str = include_str!("../../../resources/dev.shuv.rex-rune.desktop");
 

@@ -69,6 +69,18 @@ pub fn xdg_data_dir() -> PathBuf {
         .unwrap_or_else(|| home().join(".local/share"))
 }
 
+/// [`xdg_data_dir`] as the host's desktop knows it. Flatpak gives the app one of its own, and
+/// passes the host's under another name when it is set.
+pub fn host_data_dir() -> PathBuf {
+    if super::flatpak::app_id().is_none() {
+        return xdg_data_dir();
+    }
+    std::env::var_os("HOST_XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".local/share"))
+}
+
 /// Where the window state and the update and download records live.
 pub fn state() -> PathBuf {
     state_base().join(APP)

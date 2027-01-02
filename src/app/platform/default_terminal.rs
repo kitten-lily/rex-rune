@@ -51,9 +51,7 @@ impl Place {
         if let Some(app) = flatpak::app_id() {
             let program = flatpak::exported_program()?;
             let id = format!("{app}.terminal.desktop");
-            // `XDG_DATA_HOME` is the sandbox's own; the host's is passed under another name.
-            let data =
-                set("HOST_XDG_DATA_HOME").unwrap_or_else(|| dirs::home().join(".local/share"));
+            let data = dirs::host_data_dir();
             return Some(Self {
                 lists,
                 launcher: Some((
@@ -164,11 +162,7 @@ fn on_path(path: Option<&OsStr>) -> bool {
 
 /// The hidden launcher for a Flatpak whose exported command is `program`.
 fn launcher(app: &str, program: &Path) -> Option<String> {
-    let program = program.to_str()?;
-    // Characters a desktop entry would need escaped. No Flatpak installation has them.
-    if program.contains(['"', '`', '$', '\\', '%']) || program.chars().any(char::is_control) {
-        return None;
-    }
+    let program = flatpak::entry_program(program)?;
     Some(format!(
         "[Desktop Entry]\n\
          # Written by Rex Rune: Settings > Interface > Default terminal, which also removes it.\n\

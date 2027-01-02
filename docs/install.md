@@ -214,9 +214,8 @@ flatpak run io.github.kitten_lily.rex-rune
   A machine-wide server's `/run/rex` is only seen if it exists when the app starts.
 - **Settings** are the native install's (`~/.config/rex-rune`). Window state is copied from it on
   the first start and then kept in `~/.var/app/io.github.kitten_lily.rex-rune`.
-- **Not available:** opening links to system files (`/etc`, `/usr`, `/var`), changing the
-  launcher's icon, and seeing a Rex unit installed in `/usr`
-  (Settings → Server → **Keep on after restarts**).
+- **Not available:** opening links to system files (`/etc`, `/usr`, `/var`) and
+  seeing a Rex unit installed in `/usr` (Settings → Server → **Keep on after restarts**).
 - **Default terminal:** use [the switch in Settings](configuration.md#default-terminal), not the
   exported launcher's name, so that folders and titles are passed on.
 - Only the newest build is kept. Older binaries are on the fork's releases page.

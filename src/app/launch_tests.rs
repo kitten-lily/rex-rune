@@ -276,6 +276,84 @@ fn a_disposable_exec_session_auto_closes_once_through_send_close() {
     }
 }
 
+/// How the window goes with the command it was opened for: only once its session is gone, and
+/// only while nothing else is open in it.
+#[test]
+fn the_window_closes_with_the_launched_commands_session() {
+    use rex_rune::connection::{HostModel, auto_close::CloseRequest};
+
+    let created = "session:00000000-0000-0000-0000-000000000004";
+    let closes = |before: fn(&mut Workspace), change: fn(&mut HostModel)| {
+        let mut ws = workspace();
+        let commands = capture_host(&mut ws, 0);
+        let model = &mut ws.hosts[0].model;
+        model.connected = true;
+        model.connection_epoch = 7;
+        model.sessions = vec![session("other"), session(created)];
+        model.selected = Some(created.into());
+        model.views.insert(
+            created.into(),
+            rexrs::api::session::ViewResponse {
+                revision: 4,
+                ..Default::default()
+            },
+        );
+        before(&mut ws);
+        {
+            let mut shared = ws.hosts[0].connection.model.lock().unwrap();
+            *shared = ws.hosts[0].model.clone();
+            shared.auto_close = Some(CloseRequest {
+                epoch: 7,
+                session: created.into(),
+                view_revision: 4,
+            });
+        }
+        let mut rt = runtime_at(ws, (1024., 700.));
+        rt.update(|s, tx| s.sync(0, tx));
+        assert!(
+            commands
+                .try_iter()
+                .any(|c| matches!(c, HostCommand::Close { .. })),
+            "the session is closed either way"
+        );
+        rt.update(|s, tx| s.sync(0, tx));
+        assert_eq!(rt.shell_request, None, "not before Rex says it is gone");
+        rt.update(|s, tx| {
+            change(&mut s.hosts[0].connection.model.lock().unwrap());
+            s.sync(0, tx);
+        });
+        let closed = rt.shell_request == Some(rune::Shell::Close);
+        assert!(rt.state.closing_with.is_none() || !closed);
+        closed
+    };
+    fn gone(model: &mut HostModel) {
+        model.sessions.truncate(1);
+        model.selected = Some("other".into());
+    }
+    assert!(closes(|_| {}, gone));
+    assert!(
+        !closes(|ws| ws.hosts[0].model.selected = Some("other".into()), gone),
+        "another session is shown"
+    );
+    assert!(
+        !closes(
+            |ws| ws.perform(Intent::Settings, &mut rune::Tx::default()),
+            gone
+        ),
+        "Settings is open"
+    );
+    assert!(
+        !closes(
+            |_| {},
+            |model| {
+                gone(model);
+                model.connection_epoch += 1;
+            }
+        ),
+        "the connection was lost"
+    );
+}
+
 #[test]
 fn an_unusable_app_id_falls_back_to_rex_runes_own() {
     let id = |requested: Option<&str>| {

@@ -60,6 +60,14 @@ pub fn exported_program() -> Option<PathBuf> {
     exported(sandbox.path.as_ref()?, &sandbox.app)
 }
 
+/// `program` as a desktop entry can hold it: `None` with characters that would need escaping.
+/// No Flatpak installation has them.
+pub fn entry_program(program: &std::path::Path) -> Option<&str> {
+    program
+        .to_str()
+        .filter(|p| !p.contains(['"', '`', '$', '\\', '%']) && !p.chars().any(char::is_control))
+}
+
 /// `app-path` is `<installation>/app/<id>/<arch>/<branch>/<commit>/files`.
 fn exported(path: &std::path::Path, app: &str) -> Option<PathBuf> {
     let root = path

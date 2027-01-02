@@ -261,7 +261,8 @@ or windows left, unless `--keep-session` or `--new` was given or another tab,
 block or detached block remains. The close goes through the normal session close
 path and closes only that empty, windowless session, so nothing is lost; it
 asks for no undo hold, and reconnect leaves the session alone. The Rex Rune
-window stays open. `--app-id` sets the window's app id or X11 class on Linux and
+window then closes too, if it still shows that session with nothing open over it
+and no download is running. `--app-id` sets the window's app id or X11 class on Linux and
 the BSDs; macOS and Windows ignore it. Rex's own `--exec` and `--hold` terminal
 exit behavior was checked against Rex 1.0.2-snapshot.3043 (API 37) and an older
 snapshot that negotiates API 21; Rex Rune's auto-close path is covered by the
@@ -284,8 +285,9 @@ which keeps its window and session open), and the empty disposable session
 closes automatically unless `--keep-session` or `--new` was given or another
 tab or block remains. Closing the running tab or pane by hand also leads to
 that auto-close. The close goes through the normal session close path and
-closes only the empty, windowless session, with no undo hold; the Rex Rune
-window stays open. Opening the terminal with no program runs plain `rex-rune`,
+closes only the empty, windowless session, with no undo hold. The window closes
+with it, unless it shows another session by then, Settings or a dialog is open,
+or a download is running. Opening the terminal with no program runs plain `rex-rune`,
 which opens the saved workspace as usual.
 
 ### Session and tab links

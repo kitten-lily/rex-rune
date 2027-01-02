@@ -4,6 +4,8 @@
 
 ### Added
 
+- **The window closes with its command.** A window opened with `-e`/`--exec`, as `xdg-terminal-exec` does, closes when the command ends and its session has closed. It stays when it shows another session by then, when Settings or a dialog is open, while a download runs, and with `--hold`, `--new` or `--keep-session`. A command that fails at once still keeps its window so the error can be read.
+- **App icon in the Flatpak.** Choosing an icon in Settings → Interface now also changes it in the app menu and taskbar when Rex Rune is installed as a Flatpak.
 - **Set as default terminal.** On Linux, Settings → Interface has a switch that makes `xdg-terminal-exec` open Rex Rune, by putting it first in your `xdg-terminals.list`. Your other entries stay, and turning it off goes back to them. It also works in the Flatpak. See [Default terminal](docs/configuration.md#default-terminal).
 - **`~/` paths are file links.** On Linux, Ctrl+click on a path such as `~/.local/bin/rex-rune` in a pane on this computer's own server works as it does on an absolute path. The tooltip and the question show the full path.
 - **Set up Rex on this computer.** On Linux, the first-launch view, the disconnected pane and the command palette offer **Set up Rex on this computer…** while this computer's own server isn't connected. After a confirmation it runs Rex's own installer for your account, without root, or sets up the server when Rex is already installed, then connects. It says it is done only once the server answers, and shows why when it does not. It stops early when systemd does not look for services in your home folder, and leaves lingering off on systemd-homed accounts. See [Hosts](docs/hosts.md#set-up-rex-on-this-computer).
