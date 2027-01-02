@@ -161,6 +161,10 @@ pub const DEFAULT_BACKGROUND_OPACITY: f32 = 1.0;
 pub const MAX_BACKGROUND_BLUR: u16 = 200;
 /// What turning Background blur on writes where the desktop sets the strength.
 pub const BACKGROUND_BLUR_ON: u16 = 100;
+/// Default separator width between compact (and flush workspace) split panes, in points.
+pub const DEFAULT_SPLIT_DIVIDER_WIDTH: u8 = 1;
+/// Maximum separator width between split panes, in points.
+pub const MAX_SPLIT_DIVIDER_WIDTH: u8 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -263,6 +267,30 @@ pub struct InterfaceConfig {
     /// `pane_padding` is horizontal only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_padding_vertical: Option<f32>,
+    /// Horizontal inner gap between side-by-side split panes (`0..=32` pt). None follows
+    /// `pane_padding` so existing configs render identically.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_optional_padding"
+    )]
+    pub pane_inner_gap: Option<f32>,
+    /// Vertical inner gap between stacked split panes (`0..=32` pt). None follows
+    /// `pane_inner_gap`, or vertical outer padding when neither is set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_optional_padding"
+    )]
+    pub pane_inner_gap_vertical: Option<f32>,
+    /// Width of the separator line between compact (and flush workspace) split panes, in
+    /// points (`0..=8`, default `1`; `0` hides the line). Omitted at the default.
+    #[serde(
+        default,
+        skip_serializing_if = "is_default_split_divider_width",
+        deserialize_with = "deserialize_split_divider_width"
+    )]
+    pub split_divider_width: Option<u8>,
     /// None follows density: Comfortable cards are outlined, Compact panes are not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight_active_pane: Option<bool>,
@@ -322,6 +350,39 @@ fn deserialize_background_blur<'de, D: serde::Deserializer<'de>>(d: D) -> Result
         .map_or(0, |v| normalize_background_blur(v.round())))
 }
 
+fn lenient_optional_padding<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<f32>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .map(|v| (v as f32).clamp(0., 32.)))
+}
+
+fn is_default_split_divider_width(value: &Option<u8>) -> bool {
+    normalize_split_divider_width(*value).is_none()
+}
+
+fn deserialize_split_divider_width<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u8>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_f64().filter(|v| v.is_finite()).and_then(|v| {
+        let clamped = v.round().clamp(0., f64::from(MAX_SPLIT_DIVIDER_WIDTH)) as u8;
+        normalize_split_divider_width(Some(clamped))
+    }))
+}
+
+/// Normalize a split divider width override: clamp to `0..=MAX_SPLIT_DIVIDER_WIDTH` and
+/// fold the default `1` pt back to `None` so it is omitted from `workspace.json`.
+pub fn normalize_split_divider_width(width: Option<u8>) -> Option<u8> {
+    width.and_then(|w| {
+        let clamped = w.min(MAX_SPLIT_DIVIDER_WIDTH);
+        (clamped != DEFAULT_SPLIT_DIVIDER_WIDTH).then_some(clamped)
+    })
+}
+
 /// Clamp a Background blur percentage into `0..=MAX_BACKGROUND_BLUR`, reading anything that is
 /// not a finite number as 0 (off).
 pub fn normalize_background_blur(percent: f64) -> u16 {
@@ -373,6 +434,9 @@ impl Default for InterfaceConfig {
             tab_icon_color: TabIconColor::default(),
             tab_icon_tiles: false,
             pane_padding_vertical: None,
+            pane_inner_gap: None,
+            pane_inner_gap_vertical: None,
+            split_divider_width: None,
             highlight_active_pane: None,
             fade_inactive_pane_headers: false,
             fade_pane_headers_in_inactive_window: false,
@@ -393,6 +457,15 @@ impl InterfaceConfig {
             .pane_padding_vertical
             .filter(|padding| padding.is_finite())
             .map(|padding| padding.clamp(0., 32.));
+        self.pane_inner_gap = self
+            .pane_inner_gap
+            .filter(|gap| gap.is_finite())
+            .map(|gap| gap.clamp(0., 32.));
+        self.pane_inner_gap_vertical = self
+            .pane_inner_gap_vertical
+            .filter(|gap| gap.is_finite())
+            .map(|gap| gap.clamp(0., 32.));
+        self.split_divider_width = normalize_split_divider_width(self.split_divider_width);
     }
 }
 
@@ -417,6 +490,61 @@ impl super::Settings {
             self.interface.pane_padding_vertical = Some(ends);
             self.pane_padding = (horizontal + step).clamp(0., 32.);
         }
+    }
+
+    /// Inner split gap as (horizontal, vertical), in points.
+    ///
+    /// When neither inner gap is set, follows outer padding so legacy configs render
+    /// identically. Setting `pane_inner_gap` alone applies to both axes until
+    /// `pane_inner_gap_vertical` is set independently.
+    pub fn inner_gap(&self) -> (f32, f32) {
+        let (outer_x, outer_y) = self.padding();
+        let x = self
+            .interface
+            .pane_inner_gap
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0., 32.))
+            .unwrap_or(outer_x);
+        let y = self
+            .interface
+            .pane_inner_gap_vertical
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0., 32.))
+            .unwrap_or_else(|| {
+                self.interface
+                    .pane_inner_gap
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0., 32.))
+                    .unwrap_or(outer_y)
+            });
+        (x, y)
+    }
+
+    /// Step one inner split gap axis without disturbing the other axis or outer padding.
+    pub fn step_inner_gap(&mut self, vertical: bool, step: f32) {
+        let (horizontal, ends) = self.inner_gap();
+        if vertical {
+            self.interface.pane_inner_gap_vertical = Some((ends + step).clamp(0., 32.));
+        } else {
+            self.interface.pane_inner_gap_vertical = Some(ends);
+            self.interface.pane_inner_gap = Some((horizontal + step).clamp(0., 32.));
+        }
+    }
+
+    /// Effective separator width between compact (and flush workspace) split panes, in
+    /// points (`0..=8`, default `1`; `0` hides the line).
+    pub fn split_divider_width(&self) -> u8 {
+        self.interface
+            .split_divider_width
+            .map(|w| w.min(MAX_SPLIT_DIVIDER_WIDTH))
+            .unwrap_or(DEFAULT_SPLIT_DIVIDER_WIDTH)
+    }
+
+    /// Step the split divider width within `0..=8` pt, omitting the default `1` pt on save.
+    pub fn step_split_divider_width(&mut self, step: i8) {
+        let current = i16::from(self.split_divider_width());
+        let next = (current + i16::from(step)).clamp(0, i16::from(MAX_SPLIT_DIVIDER_WIDTH)) as u8;
+        self.interface.split_divider_width = normalize_split_divider_width(Some(next));
     }
 
     pub fn highlights_active_pane(&self) -> bool {
@@ -1187,5 +1315,149 @@ mod tests {
             assert!(saved.interface.hide_idle_activity);
             assert_eq!(saved.tab_position(), TabPosition::ByState);
         }
+    }
+
+    #[test]
+    fn inner_gaps_and_split_divider_width_defaults_omit_and_follow_legacy_padding() {
+        for value in [
+            json!({}),
+            json!({"pane_padding": 0, "pane_density": "compact"}),
+            json!({"pane_padding": 14, "interface": {"pane_padding_vertical": 4}}),
+            json!({
+                "pane_padding": 10,
+                "interface": {
+                    "pane_inner_gap": null,
+                    "pane_inner_gap_vertical": "bad",
+                    "split_divider_width": 1
+                }
+            }),
+            json!({
+                "pane_padding": 10,
+                "interface": {
+                    "split_divider_width": "thick"
+                }
+            }),
+        ] {
+            let settings: Settings = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(settings.inner_gap(), settings.padding(), "{value}");
+            assert_eq!(
+                settings.split_divider_width(),
+                DEFAULT_SPLIT_DIVIDER_WIDTH,
+                "{value}"
+            );
+            let encoded = serde_json::to_value(&settings).unwrap();
+            for key in [
+                "pane_inner_gap",
+                "pane_inner_gap_vertical",
+                "split_divider_width",
+            ] {
+                assert!(encoded["interface"].get(key).is_none(), "{key} in {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn inner_gaps_and_split_divider_width_clamp_step_roundtrip_and_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let disk = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+
+        // Single-key inner gap sets both axes while outer padding stays independent.
+        let single: Settings = serde_json::from_value(json!({
+            "pane_padding": 0,
+            "interface": {"pane_inner_gap": 8, "split_divider_width": 3}
+        }))
+        .unwrap();
+        assert_eq!(single.padding(), (0., 0.));
+        assert_eq!(single.inner_gap(), (8., 8.));
+        assert_eq!(single.split_divider_width(), 3);
+
+        // Bounds and clamping on load.
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "pane_padding": 0,
+                "interface": {
+                    "pane_inner_gap": 99,
+                    "pane_inner_gap_vertical": -4,
+                    "split_divider_width": 25
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.inner_gap(), (32., 0.));
+        assert_eq!(loaded.split_divider_width(), MAX_SPLIT_DIVIDER_WIDTH);
+
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "interface": {
+                    "pane_inner_gap": -3,
+                    "pane_inner_gap_vertical": 45,
+                    "split_divider_width": -2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.inner_gap(), (0., 32.));
+        assert_eq!(loaded.split_divider_width(), 0);
+
+        // Independent stepping does not disturb outer padding or the other axis.
+        let mut s = Settings {
+            pane_padding: 0.,
+            ..Settings::default()
+        };
+        assert_eq!(s.inner_gap(), (0., 0.));
+        s.step_inner_gap(false, 6.);
+        assert_eq!(s.padding(), (0., 0.));
+        assert_eq!(s.inner_gap(), (6., 0.));
+        s.step_inner_gap(true, 4.);
+        assert_eq!(s.inner_gap(), (6., 4.));
+        s.step_inner_gap(false, -100.);
+        s.step_inner_gap(true, 100.);
+        assert_eq!(s.inner_gap(), (0., 32.));
+
+        // Divider stepping reaches 0 (Off), 8 (max), and omits key when back at 1.
+        s.step_split_divider_width(-1);
+        assert_eq!(s.split_divider_width(), 0);
+        assert_eq!(s.interface.split_divider_width, Some(0));
+        s.step_split_divider_width(-1);
+        assert_eq!(s.split_divider_width(), 0);
+        s.step_split_divider_width(1);
+        assert_eq!(s.split_divider_width(), 1);
+        assert_eq!(s.interface.split_divider_width, None);
+        s.step_split_divider_width(20);
+        assert_eq!(s.split_divider_width(), MAX_SPLIT_DIVIDER_WIDTH);
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.padding(), (0., 0.));
+        assert_eq!(back.inner_gap(), (0., 32.));
+        assert_eq!(back.split_divider_width(), MAX_SPLIT_DIVIDER_WIDTH);
+        assert_eq!(disk()["interface"]["pane_inner_gap"], 0.0);
+        assert_eq!(disk()["interface"]["pane_inner_gap_vertical"], 32.0);
+        assert_eq!(disk()["interface"]["split_divider_width"], 8);
+
+        // Merged saves preserve independent edits and drop split_divider_width at default 1.
+        Settings::default().save(&path).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.interface.pane_inner_gap = Some(10.);
+        a.interface.split_divider_width = Some(0);
+        a.save_merged(&path).unwrap();
+        b.interface.pane_inner_gap_vertical = Some(6.);
+        b.save_merged(&path).unwrap();
+        let merged = Settings::load(&path).unwrap();
+        assert_eq!(merged.inner_gap(), (10., 6.));
+        assert_eq!(merged.split_divider_width(), 0);
+        a.step_split_divider_width(1);
+        a.save_merged(&path).unwrap();
+        assert!(disk()["interface"].get("split_divider_width").is_none());
+        assert_eq!(Settings::load(&path).unwrap().inner_gap(), (10., 6.));
     }
 }

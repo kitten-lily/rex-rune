@@ -89,6 +89,129 @@ fn card_rect_in(s: &Workspace, area: [f32; 4], rect: [f64; 4]) -> [f32; 4] {
     c
 }
 
+/// Which sides of a pane touch an internal split boundary inside its layer (as opposed to
+/// the layer's outer edge). Single-pane tabs, zoomed panes and single-pane floating layers
+/// have all four sides false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SplitEdges {
+    pub left: bool,
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+impl SplitEdges {
+    pub(super) fn of(rect: [f64; 4], bounds: [f64; 4]) -> Self {
+        const EPS: f64 = 1e-6;
+        let [x, y, w, h] = rect;
+        let [bx, by, bw, bh] = bounds;
+        Self {
+            left: x > bx + EPS,
+            top: y > by + EPS,
+            right: x + w < bx + bw - EPS,
+            bottom: y + h < by + bh - EPS,
+        }
+    }
+}
+
+pub(super) fn layer_bounds(window: &Window, placement: &layout::Placement) -> [f64; 4] {
+    if layout::full_window_zoom(window).is_some() {
+        return [0., 0., 1., 1.];
+    }
+    let Some(layer) = window.layers.get(placement.layer_index) else {
+        return [0., 0., 1., 1.];
+    };
+    if layer.kind == "tiled" && layout::tiled_zoom(window).is_some() {
+        return [0., 0., 1., 1.];
+    }
+    layer
+        .bounds
+        .as_slice()
+        .try_into()
+        .unwrap_or([0., 0., 1., 1.])
+}
+
+/// Cross-axis width of the pointer hit band around a split divider. Always even so its
+/// midpoint lands on the exact seam coordinate.
+pub(super) fn divider_band(width: u8) -> f32 {
+    if width <= 6 { 10. } else { 12. }
+}
+
+/// How many points a flat split divider of `width` pt reserves on the before side (left/top)
+/// and after side (right/bottom) of the seam.
+///
+/// The default 1 pt hairline keeps `(0, 0)` so existing Compact and flush workspace layouts
+/// stay identical; widths above 1 pt reserve their exact integer span on both sides so the
+/// divider never overlaps adjacent pane cards, headers or terminal grids.
+pub(super) fn divider_clearance(width: u8) -> (f32, f32) {
+    if width <= 1 {
+        return (0., 0.);
+    }
+    let before = f32::from(width / 2);
+    let after = f32::from(width) - before;
+    (before, after)
+}
+
+/// Per-side terminal padding `(left, top, right, bottom)` for one pane.
+///
+/// Outer edges of the layer use `(outer_x, outer_y)` from `settings.padding()`. Internal split
+/// edges use `settings.inner_gap()`: on each side of an enabled divider (classic graphic
+/// design rule) or card border, or halved on each side when a flat split divider is turned off
+/// (`0` pt) so the total gap between grids equals `inner_gap`. On a headed stacked split, the
+/// lower pane's header row sits flush with the seam so only the upper pane's bottom edge
+/// carries the vertical split gap and stays full `inner_y`.
+pub(super) fn pane_insets(
+    s: &Workspace,
+    edges: SplitEdges,
+    flat_split: bool,
+    headed: bool,
+) -> [f32; 4] {
+    let (outer_x, outer_y) = s.settings.padding();
+    let (mut inner_x, mut inner_y) = s.settings.inner_gap();
+    if flat_split && s.settings.split_divider_width() == 0 {
+        inner_x /= 2.;
+        if !headed {
+            inner_y /= 2.;
+        }
+    }
+    [
+        if edges.left { inner_x } else { outer_x },
+        if edges.top && !headed {
+            inner_y
+        } else {
+            outer_y
+        },
+        if edges.right { inner_x } else { outer_x },
+        if edges.bottom { inner_y } else { outer_y },
+    ]
+}
+
+/// Leading inset of a pane's header row so flat/Compact/workspace headers align with the
+/// terminal's actual left inset (including horizontal inner split gap).
+pub(super) fn header_lead(
+    s: &Workspace,
+    cx: SlotCtx<'_>,
+    window: &Window,
+    placement: &layout::Placement,
+    card_bleed: bool,
+    headed: bool,
+) -> f32 {
+    let floating = window
+        .layers
+        .get(placement.layer_index)
+        .is_some_and(layers::floating);
+    let compact = s.settings.pane_density == PaneDensity::Compact;
+    let flat_split = !floating && (cx.id.is_some() || compact);
+    let bleed = !floating && (card_bleed || cx.id.is_some() || compact);
+    let edges = if card_bleed {
+        SplitEdges::default()
+    } else {
+        SplitEdges::of(placement.rect, layer_bounds(window, placement))
+    };
+    let left_inset = pane_insets(s, edges, flat_split, headed)[0];
+    pane_header::lead(bleed, left_inset)
+}
+
 /// A workspace slot already supplies the outer frame. Only its tiled layer
 /// docks against that frame. Floating cards still use their sizing and grips.
 pub(super) fn flush(s: &Workspace, window: &Window, layer: usize) -> bool {
@@ -101,7 +224,12 @@ pub(super) fn placement_rect(
     window: &Window,
     placement: &layout::Placement,
 ) -> [f32; 4] {
-    if flush(s, window, placement.layer_index) {
+    let floating = window
+        .layers
+        .get(placement.layer_index)
+        .is_some_and(layers::floating);
+    let docked = flush(s, window, placement.layer_index);
+    let mut c = if docked {
         let [x, y, w, h] = placement.rect;
         [
             x as f32 * area[2],
@@ -111,7 +239,31 @@ pub(super) fn placement_rect(
         ]
     } else {
         card_rect_in(s, area, placement.rect)
+    };
+    let flat = docked || (!floating && s.settings.pane_density == PaneDensity::Compact);
+    if flat {
+        let (before, after) = divider_clearance(s.settings.split_divider_width());
+        if before > 0. || after > 0. {
+            let edges = SplitEdges::of(placement.rect, layer_bounds(window, placement));
+            if edges.left {
+                c[0] += after;
+                c[2] -= after;
+            }
+            if edges.right {
+                c[2] -= before;
+            }
+            if edges.top {
+                c[1] += after;
+                c[3] -= after;
+            }
+            if edges.bottom {
+                c[3] -= before;
+            }
+            c[2] = c[2].max(0.);
+            c[3] = c[3].max(0.);
+        }
     }
+    c
 }
 
 enum CardState {
@@ -539,6 +691,7 @@ fn pane_card(
     window: &Window,
     block: &str,
     rect: [f32; 4],
+    edges: SplitEdges,
     m: &Metrics,
     state: CardState,
     input: bool,
@@ -550,6 +703,7 @@ fn pane_card(
     let translucent = s.background_opacity() < 1.0 && !floating;
     let flat = card_bleed || cx.id.is_some() && !floating;
     let compact = s.settings.pane_density == PaneDensity::Compact;
+    let flat_split = !floating && (cx.id.is_some() || compact);
     let bleed = !floating && (flat || compact);
     let radius = if bleed { 0. } else { floating_drag::radius(s) };
     let height = if cx.id.is_some() && !floating {
@@ -557,7 +711,6 @@ fn pane_card(
     } else {
         CARD_HEADER
     };
-    let lead = pane_header::lead(s, flat);
     let key = cx.key(block);
     let slot = cx.id;
     // The search field has the terminal's top-right corner, so nothing floats over it.
@@ -569,6 +722,8 @@ fn pane_card(
         placement => placement,
     };
     let headed = placement == Placement::Row;
+    let [pad_l, pad_t, pad_r, pad_b] = pane_insets(s, edges, flat_split, headed);
+    let lead = pane_header::lead(bleed, pad_l);
     if let Some(stack) = toasts
         && matches!(placement, Placement::Row | Placement::Floating)
     {
@@ -775,9 +930,8 @@ fn pane_card(
             if reveal && !s.in_copy_mode() {
                 // Rune delivers the existing grid drag through Up first, then
                 // reports a tap on the same target only if it was not a drag.
-                let pad_y = s.settings.padding().1;
                 grid = grid.on_press(move |s: &mut Workspace, tx: &mut Tx| {
-                    pane_header::touch_reveal(s, tx, top, pad_y);
+                    pane_header::touch_reveal(s, tx, top, pad_t);
                 });
             }
             let grid = grid
@@ -1075,7 +1229,6 @@ fn pane_card(
                     true
                 })
                 .child(term::grid(&format!("g{block}"), t, m, look));
-            let (pad_x, pad_y) = s.settings.padding();
             // The card draws a background of its own colour, edge included; any other sits
             // inside the card's border, never over it.
             let fill = t.body(&colors);
@@ -1102,16 +1255,27 @@ fn pane_card(
                     veil
                 }
             });
-            let (body, top, side, lead, foot) = if fill == card() {
-                (col().w_full().px(pad_x).pb(pad_y), pad_y, pad_x, 0., pad_y)
+            let (body, top, left_inset, right_inset, lead, foot) = if fill == card() {
+                (
+                    col().w_full().pl(pad_l).pr(pad_r).pb(pad_b),
+                    pad_t,
+                    pad_l,
+                    pad_r,
+                    0.,
+                    pad_b,
+                )
             } else {
+                let pl = (pad_l - edge).max(0.);
+                let pr = (pad_r - edge).max(0.);
+                let pb = (pad_b - edge).max(0.);
                 let mut body = col()
                     .self_stretch()
                     .mx(edge)
                     .mb(edge)
                     .mt(above)
-                    .px((pad_x - edge).max(0.))
-                    .pb((pad_y - edge).max(0.))
+                    .pl(pl)
+                    .pr(pr)
+                    .pb(pb)
                     .corners([crown, crown, radius, radius])
                     .continuous_corners();
                 if translucent {
@@ -1130,10 +1294,11 @@ fn pane_card(
                 }
                 (
                     body,
-                    (pad_y - above).max(0.),
-                    edge + (pad_x - edge).max(0.),
+                    (pad_t - above).max(0.),
+                    edge + pl,
+                    edge + pr,
                     above,
-                    edge + (pad_y - edge).max(0.),
+                    edge + pb,
                 )
             };
             // The grid and Find share one layout box, but the bar is not a child
@@ -1144,7 +1309,7 @@ fn pane_card(
                     let above = if headed { height + clear } else { 0. } + lead + top;
                     let pane = find::Pane {
                         size: (
-                            (rect[2] - 2. * side).max(0.),
+                            (rect[2] - left_inset - right_inset).max(0.),
                             (rect[3] - above - foot).max(0.),
                         ),
                         cell: m.cell,
@@ -1153,7 +1318,7 @@ fn pane_card(
                     if let Some(stack) = toasts {
                         let [x, y, w, h] = pane.bar(t.find.corner);
                         stack.avoid([
-                            cx.area[0] + rect[0] + side + x,
+                            cx.area[0] + rect[0] + left_inset + x,
                             cx.area[1] + rect[1] + above + y,
                             w,
                             h,
@@ -2185,12 +2350,18 @@ fn slot_area(
                     .motion(STILL),
             );
         }
+        let edges = if card_bleed {
+            SplitEdges::default()
+        } else {
+            SplitEdges::of(placement.rect, layer_bounds(current, placement))
+        };
         let (card, span, ring) = pane_card(
             s,
             cx,
             current,
             &placement.block,
             rect,
+            edges,
             m,
             state,
             is_focus && s.panel.is_none(),
@@ -2250,6 +2421,10 @@ fn slot_area(
     };
 
     let emit_divider = |divider: &layout::Divider, controls: &[(String, [f32; 3])]| {
+        let floating = current
+            .layers
+            .get(divider.layer_index)
+            .is_some_and(layers::floating);
         let docked = flush(s, current, divider.layer_index);
         let [ix, iy, iw, ih] = if docked {
             [0., 0., cx.area[2], cx.area[3]]
@@ -2262,22 +2437,52 @@ fn slot_area(
             .drag
             .as_ref()
             .is_some_and(|d| d.divider.key() == divider.key());
-        let flat = docked || s.settings.pane_density == PaneDensity::Compact;
+        let flat = docked || (!floating && s.settings.pane_density == PaneDensity::Compact);
+        let resting_width = flat.then(|| s.settings.split_divider_width());
+        let band = resting_width.map_or(10., divider_band);
+        let half_band = band / 2.;
+        let (before, after) = resting_width.map_or((0., 0.), divider_clearance);
+        let layer_rect: [f64; 4] = current
+            .layers
+            .get(divider.layer_index)
+            .and_then(|layer| layer.bounds.as_slice().try_into().ok())
+            .unwrap_or([0., 0., 1., 1.]);
+        let edges = SplitEdges::of(divider.rect, layer_rect);
         let seam = iy + (y + h * divider.ratio) as f32 * ih;
-        let left = ix + x as f32 * iw;
-        let width = w as f32 * iw;
+        let mut left = ix + x as f32 * iw;
+        let mut width = w as f32 * iw;
+        let mut top = iy + y as f32 * ih;
+        let mut height = h as f32 * ih;
+        if before > 0. || after > 0. {
+            if horizontal {
+                if edges.top {
+                    top += after;
+                    height -= after;
+                }
+                if edges.bottom {
+                    height -= before;
+                }
+                height = height.max(0.);
+            } else {
+                if edges.left {
+                    left += after;
+                    width -= after;
+                }
+                if edges.right {
+                    width -= before;
+                }
+                width = width.max(0.);
+            }
+        }
         let handle = if horizontal {
-            el().absolute(
-                ix + (x + w * divider.ratio) as f32 * iw - 5.,
-                iy + y as f32 * ih,
-            )
-            .w(10.)
-            .h(h as f32 * ih)
+            el().absolute(ix + (x + w * divider.ratio) as f32 * iw - half_band, top)
+                .w(band)
+                .h(height)
         } else {
-            el().absolute(left, seam - 5.).size(width, 10.)
+            el().absolute(left, seam - half_band).size(width, band)
         };
         let d = divider.clone();
-        let handle = divider_handle(
+        let handle = divider_handle_sized(
             // Keep the resize band on the live seam.
             handle
                 .key(format!("divider:{}", divider.key()))
@@ -2285,17 +2490,25 @@ fn slot_area(
                 .transition(no_presence()),
             horizontal,
             dragging,
-            flat,
+            resting_width,
+            band,
         );
         if !cx.focused {
             return handle.inert();
         }
         let split = divider.clone();
-        // A flush lower header starts its buttons just 1 pt below the seam.
+        // A flush lower header starts its buttons right below the divider.
         // Keep one painted line, but shift the hit band only over the controls.
+        let control_shift = (half_band - after - 1.).max(0.);
+        let lower_top = seam + after;
         let mut spans = controls
             .iter()
-            .filter(|(_, [top, start, _])| *top == seam && *start >= left && *start < left + width)
+            .filter(|(_, [top, start, _])| {
+                control_shift > 0.
+                    && (*top - lower_top).abs() < 0.5
+                    && *start >= left
+                    && *start < left + width
+            })
             .peekable();
         let (rail, hit) = if !horizontal && flat && spans.peek().is_some() {
             (
@@ -2373,20 +2586,20 @@ fn slot_area(
                     hit.clone()
                         .key(format!("before:{block}"))
                         .absolute(at, 0.)
-                        .size(start - left - at, 10.),
+                        .size(start - left - at, band),
                 )
                 .child(
                     hit.clone()
                         .key(format!("controls:{block}"))
-                        .absolute(start - left, -4.)
-                        .size(end - start, 10.),
+                        .absolute(start - left, -control_shift)
+                        .size(end - start, band),
                 );
             at = end - left;
         }
         rail.child(
             hit.key("trailing")
                 .absolute(at, 0.)
-                .size((width - at).max(0.), 10.),
+                .size((width - at).max(0.), band),
         )
     };
 
@@ -2463,9 +2676,25 @@ fn dragged_ratio(start: f64, delta: f64, span: f64) -> Option<f64> {
 
 /// A drag target with a permanent straight separator in Compact density, otherwise a hover line.
 pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool) -> El {
+    divider_handle_sized(e, vertical_line, dragging, compact.then_some(1), 10.)
+}
+
+/// A drag target with an optional permanent straight separator (`resting_width` pt in Compact
+/// or flush workspace splits, `None` for hover-only handles like Comfortable splits and the
+/// sidebar edge). `band` is the handle's cross-axis width.
+pub fn divider_handle_sized(
+    e: El,
+    vertical_line: bool,
+    dragging: bool,
+    resting_width: Option<u8>,
+    band: f32,
+) -> El {
+    let flat = resting_width.is_some();
+    let resting = resting_width.unwrap_or(0);
+    let active_size = f32::from(resting).max(2.);
     let line = |size: f32| {
-        let offset = (5. - size / 2.).round();
-        let inset = if compact { 0. } else { 8. };
+        let offset = (band / 2. - size / 2.).round();
+        let inset = if flat { 0. } else { 8. };
         let bar = if vertical_line {
             el().pin(Some(offset), Some(inset), None, Some(inset))
                 .w(size)
@@ -2484,13 +2713,17 @@ pub fn divider_handle(e: El, vertical_line: bool, dragging: bool, compact: bool)
         .hover_group()
         .preserve_focus_on_press(true);
     if dragging {
-        handle.child(line(2.).key("divider-line").fill(rgb(accent())))
+        handle.child(line(active_size).key("divider-line").fill(rgb(accent())))
     } else {
         handle
-            .children(compact.then(|| line(1.).key("divider-line").fill(border_subtle())))
+            .children((resting > 0).then(|| {
+                line(f32::from(resting))
+                    .key("divider-line")
+                    .fill(border_subtle())
+            }))
             .child(
-                line(2.)
-                    .key(if compact {
+                line(active_size)
+                    .key(if flat {
                         "divider-hover"
                     } else {
                         "divider-line"
