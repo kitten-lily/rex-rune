@@ -1,6 +1,5 @@
-//! What selecting text with the pointer copies, when Settings → Terminal says so: the
-//! clipboard (Copy on selection) and the desktop's primary selection, which a middle-click
-//! pastes.
+//! What selecting text copies, when Settings → Terminal says so: the clipboard (Copy on
+//! selection) and the desktop's primary selection, which a middle-click pastes.
 //!
 //! A selection's text is made by the pane's worker and arrives with a frame, so the copy
 //! happens when that frame does, once. Nothing here is input to a program or a request to a
@@ -18,14 +17,20 @@ impl Workspace {
         selection::AVAILABLE && self.settings.terminal.primary_selection
     }
 
+    /// Whether finishing a selection or selecting all asks for the selection's text to copy
+    /// to the clipboard or the primary selection.
+    pub fn copies_selection(&self) -> bool {
+        self.settings.terminal.copy_on_selection || self.primary_selection()
+    }
+
     /// Whether Shift+middle-click pastes the primary selection over a program that tracks the
     /// mouse, which otherwise gets nothing from it.
     pub fn shift_middle_click_paste(&self) -> bool {
         self.primary_selection() && self.settings.terminal.shift_middle_click_paste
     }
 
-    /// A pane's worker has a new frame. With it may come the text of a selection the
-    /// pointer just finished.
+    /// A pane's worker has a new frame. With it may come the text of a selection that just
+    /// finished.
     pub fn terminal_woke(&mut self, key: &(HostId, String), tx: &mut Tx) {
         self.refresh_terminal(key);
         self.reconcile_clipboard_read(tx);

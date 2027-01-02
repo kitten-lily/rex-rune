@@ -811,7 +811,7 @@ fn pane_card(
                     }
                     let cell = s.metrics().cell;
                     let focused = s.focused_key().as_ref() == Some(&k2);
-                    let copies = s.settings.terminal.copy_on_selection || s.primary_selection();
+                    let copies = s.copies_selection();
                     let button = match tx.button() {
                         PointerButton::Primary => "left",
                         PointerButton::Middle => "middle",

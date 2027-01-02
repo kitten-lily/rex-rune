@@ -681,19 +681,230 @@ fn copy_on_selection_copies_a_finished_selection_once_its_text_arrives() {
     assert!(!pane.rt.state.terminals.values().any(|t| t.has_selection()));
     assert_eq!(pane.clipboard(), "beta");
 
-    // Select all from the menu is not a pointer selection: nothing is copied.
+    // Select all copies once its worker frame arrives, and no second time after that.
     pane.clipboard.set_text("kept");
-    pane.rt.update(|s, _| {
-        let key = s.term_key("block:a");
-        s.terminals.get_mut(&key).unwrap().select_all();
+    pane.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
     });
+    assert_eq!(pane.clipboard(), "kept", "not before the worker's frame");
     pane.worker();
-    assert_eq!(pane.clipboard(), "kept");
+    assert_eq!(pane.clipboard(), "alpha beta gamma");
+    assert_eq!(memory::get(), "primary sentinel");
+    pane.clipboard.set_text("after select all");
+    pane.worker();
+    assert_eq!(pane.clipboard(), "after select all");
 
     // Selecting is no input to the program and no request to the server: the pane was
     // sent selection events only, so nothing claimed it or resized it.
     assert!(pane.others.is_empty(), "{:?}", pane.others);
     std::fs::remove_file(&pane.rt.state.settings_path).ok();
+}
+
+#[test]
+fn select_all_honors_copy_on_selection_and_primary_selection_without_regressing_explicit_copy() {
+    let mut history = Vec::new();
+    for n in 0..12 {
+        history.extend_from_slice(format!("line-{n:02}\r\n").as_bytes());
+    }
+    history.extend_from_slice(b"tail");
+    let check_all = |got: &str| {
+        assert!(got.starts_with("line-00\nline-01"), "{got:?}");
+        assert!(got.ends_with("line-11\ntail"), "{got:?}");
+    };
+    let choose_menu_row = |rt: &mut Runtime<Workspace>, label: &str| {
+        let index = rt
+            .state
+            .entries()
+            .iter()
+            .position(|e| e.label == label)
+            .unwrap_or_else(|| panic!("no row {label}"));
+        click(rt, &format!("entry:{index}"));
+    };
+
+    // 1. Both options disabled: pane.select_all selects screen + scrollback without copying,
+    //    and explicit pane.copy still copies the selected text.
+    let mut both_off = Pane::new(&history, |_| {});
+    both_off.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    both_off.worker();
+    assert!(
+        both_off
+            .rt
+            .state
+            .terminals
+            .values()
+            .all(|t| t.has_selection())
+    );
+    assert_eq!(both_off.clipboard(), "sentinel");
+    assert_eq!(memory::get(), "primary sentinel");
+    both_off.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.copy",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    both_off.rt.frame(1. / 60.);
+    check_all(&both_off.clipboard());
+    assert_eq!(memory::get(), "primary sentinel");
+    assert!(both_off.others.is_empty(), "{:?}", both_off.others);
+
+    // 2. Copy on selection only (via the right-click pane menu): copies to clipboard once the
+    //    menu closes and the frame arrives, leaving PRIMARY untouched.
+    let mut copy_only = Pane::new(&history, |ws| {
+        ws.settings.terminal.copy_on_selection = true;
+    });
+    secondary_click(&mut copy_only.rt, "grid:block:a");
+    choose_menu_row(&mut copy_only.rt, "Select all");
+    assert!(copy_only.rt.state.panel.is_none());
+    assert_eq!(copy_only.clipboard(), "sentinel");
+    copy_only.worker();
+    check_all(&copy_only.clipboard());
+    assert_eq!(memory::get(), "primary sentinel");
+    assert!(copy_only.others.is_empty(), "{:?}", copy_only.others);
+    assert!(copy_only.rt.state.last_terminal_input.is_none());
+
+    // 3. Primary selection only (via Commands, where supported): sets PRIMARY and middle-click
+    //    pastes it, leaving the clipboard untouched.
+    if crate::app::platform::selection::AVAILABLE {
+        let mut primary_only = Pane::new(&history, |ws| {
+            ws.settings.terminal.primary_selection = true;
+        });
+        primary_only.rt.update(|s, _| s.picker(false));
+        primary_only.rt.frame(1. / 60.);
+        for c in "select all".chars() {
+            press(&mut primary_only.rt, Key::Text(c.to_string()));
+        }
+        press(&mut primary_only.rt, Key::Enter);
+        assert!(primary_only.rt.state.panel.is_none());
+        assert_eq!(memory::get(), "primary sentinel");
+        primary_only.worker();
+        check_all(&memory::get());
+        assert_eq!(primary_only.clipboard(), "sentinel");
+        primary_only.middle_click(2.);
+        let sent = other_commands(&primary_only.sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].starts_with("block:a paste line-00\nline-01"),
+            "{sent:?}"
+        );
+    }
+
+    // 4. Both enabled: sets clipboard and PRIMARY, withdraws if cleared before the worker
+    //    frame arrives, and does nothing on an empty terminal.
+    let mut both_on = Pane::new(&history, |ws| {
+        ws.settings.terminal.copy_on_selection = true;
+        ws.settings.terminal.primary_selection = true;
+    });
+    both_on.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    both_on.worker();
+    check_all(&both_on.clipboard());
+    if crate::app::platform::selection::AVAILABLE {
+        check_all(&memory::get());
+    }
+
+    both_on.clipboard.set_text("kept clipboard");
+    memory::set("kept primary".into());
+    both_on.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    both_on.click(2.);
+    both_on.worker();
+    assert_eq!(both_on.clipboard(), "kept clipboard");
+    assert_eq!(memory::get(), "kept primary");
+
+    let mut empty = Pane::new(b"", |ws| {
+        ws.settings.terminal.copy_on_selection = true;
+        ws.settings.terminal.primary_selection = true;
+    });
+    empty.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    empty.worker();
+    assert!(!empty.rt.state.terminals.values().any(|t| t.has_selection()));
+    assert_eq!(empty.clipboard(), "sentinel");
+    assert_eq!(memory::get(), "primary sentinel");
+}
+
+#[test]
+fn select_all_and_pointer_selection_respect_the_eight_mib_copy_limit() {
+    let mut pane = Pane::new(b"", |ws| {
+        ws.settings.terminal.copy_on_selection = true;
+        ws.settings.terminal.primary_selection = true;
+    });
+    pane.terminal
+        .set_scrollback_max_bytes(Some(64 * 1024 * 1024))
+        .unwrap();
+    let line = format!("{}\r\n", "█".repeat(40));
+    pane.terminal.vt_write(line.repeat(75_000).as_bytes());
+    pane.terminal.vt_write("████ tail".as_bytes());
+    pane.worker();
+
+    pane.rt.update(|s, tx| {
+        assert!(crate::app::actions::run(
+            s,
+            "pane.select_all",
+            &serde_json::Value::Null,
+            tx
+        ));
+    });
+    pane.worker();
+    assert_eq!(pane.clipboard(), "sentinel");
+    assert_eq!(memory::get(), "primary sentinel");
+    let key = pane.rt.state.term_key("block:a");
+    assert!(
+        pane.rt.state.terminals[&key]
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("8 MiB copy limit")),
+        "{:?}",
+        pane.rt.state.terminals[&key].notice
+    );
+
+    // A small pointer selection on the visible screen still copies as usual.
+    let grid = rect(&pane.rt, "grid:block:a");
+    let cell = pane.rt.state.metrics().cell;
+    let y = grid[1] + cell.1 * 3.5;
+    let (x0, x1) = (grid[0] + cell.0 * 0.1, grid[0] + cell.0 * 3.9);
+    pane.rt.pointer_down(x0, y);
+    pane.rt.pointer_move((x0 + x1) / 2., y);
+    pane.rt.pointer_move(x1, y);
+    pane.rt.pointer_up(x1, y);
+    pane.rt.frame(1. / 60.);
+    pane.worker();
+    assert_eq!(pane.clipboard(), "████");
+    if crate::app::platform::selection::AVAILABLE {
+        assert_eq!(memory::get(), "████");
+    }
 }
 
 #[test]

@@ -117,8 +117,12 @@ impl Workspace {
             }
             PaneAction::SelectAll => {
                 self.focus_pane(&target);
+                let copies = self.copies_selection();
                 if let Some(term) = self.terminals.get_mut(&key) {
                     term.select_all();
+                    if copies {
+                        term.want_selected_text();
+                    }
                 }
             }
             PaneAction::CopyId => {

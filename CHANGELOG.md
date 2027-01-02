@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- **Select all honours Copy on selection and Primary selection ([#529](https://github.com/shuv1337/rex-rune/issues/529)).** With **Copy on selection** or **Primary selection** on, **Select all** (`pane.select_all`, in the pane menu, Commands or a shortcut) now copies the selected screen and scrollback to the clipboard and/or the primary selection once the pane's frame arrives, under the same 8 MiB copy limit and active-window rules as a completed pointer selection. With both options off, **Select all** only selects text as before. Thanks to Nemo Feng ([@nemofq](https://github.com/nemofq)) for the report.
+
 ### Fixed
 
 - **Shortcuts on Escape now match server-normalized `esc` bindings ([#540](https://github.com/shuv1337/rex-rune/issues/540)).** Rex server's `client.keymap` normalizes `"escape"` to `"esc"` (for example, `shift+escape` becomes `shift+esc`), which Rex Rune previously rejected as an unknown key and dropped from matching. `Chord::parse` now accepts `esc` as a case-insensitive alias for `escape`, so server-returned Escape shortcuts resolve, display and trigger as expected. Thanks to [@bartoszmagier](https://github.com/bartoszmagier) for the report.

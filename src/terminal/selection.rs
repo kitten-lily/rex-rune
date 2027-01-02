@@ -374,6 +374,29 @@ mod select_all_tests {
         selection.apply(&terminal, input(Phase::Clear)).unwrap();
         assert!(text(&terminal, &mut buffer).unwrap().is_none());
     }
+
+    #[test]
+    fn select_all_enforces_the_eight_mib_copy_limit_without_unbounded_growth() {
+        let mut terminal = Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 40,
+            rows: 5,
+            max_scrollback: 64 * 1024 * 1024,
+        })
+        .unwrap();
+        let line = format!("{}\r\n", "█".repeat(40));
+        // 75_000 * 40 * 3 bytes > 8 MiB of formatted UTF-8 text.
+        terminal.vt_write(line.repeat(75_000).as_bytes());
+        let mut selection = Controller::new().unwrap();
+        selection.apply(&terminal, input(Phase::All)).unwrap();
+        let mut buffer = Vec::new();
+        let err = text(&terminal, &mut buffer).unwrap_err().to_string();
+        assert!(err.contains("8 MiB copy limit"), "{err}");
+        assert!(
+            buffer.len() <= 4096,
+            "buffer grew past cap: {}",
+            buffer.len()
+        );
+    }
 }
 
 #[cfg(test)]
