@@ -984,3 +984,53 @@ fn turkish_and_greek_caps_lock_stays_on_the_base_key() {
         false
     ));
 }
+
+#[test]
+fn server_normalized_shift_esc_binding_matches_shift_escape_press() {
+    use rex_rune::keymap::ResolvedBinding;
+    use rexrs::api::client::Binding;
+
+    let resolved = ResolvedBinding::from(Binding::new(["shift+esc"], "pane.zoom"));
+    let chords = resolved.chords.as_deref().expect("shift+esc parses");
+    assert_eq!(chords.len(), 1);
+
+    let shift_escape = KeyEvent {
+        key: Key::Escape,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    let shift_input = Input {
+        event: &shift_escape,
+        code: Some(Code::Escape),
+        base: None,
+        repeat: false,
+        alt_graph: false,
+    };
+    assert!(matches(&chords[0], shift_input));
+
+    let bare_escape = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    let bare_input = Input {
+        event: &bare_escape,
+        code: Some(Code::Escape),
+        base: None,
+        repeat: false,
+        alt_graph: false,
+    };
+    assert!(!matches(&chords[0], bare_input));
+
+    let mut map = Resolved::default();
+    map.bindings.push(resolved);
+    let mut seq = Sequence::default();
+    assert_eq!(
+        seq.advance(&map, shift_input, |_| true),
+        Step::Run {
+            index: 0,
+            sequence: false,
+        }
+    );
+}

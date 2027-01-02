@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Shortcuts on Escape now match server-normalized `esc` bindings ([#540](https://github.com/shuv1337/rex-rune/issues/540)).** Rex server's `client.keymap` normalizes `"escape"` to `"esc"` (for example, `shift+escape` becomes `shift+esc`), which Rex Rune previously rejected as an unknown key and dropped from matching. `Chord::parse` now accepts `esc` as a case-insensitive alias for `escape`, so server-returned Escape shortcuts resolve, display and trigger as expected. Thanks to [@bartoszmagier](https://github.com/bartoszmagier) for the report.
+
 ## 0.25.1 - 2026-12-31
 
 Rex Rune 0.25.1 adds optional smooth cursor movement, a Font smoothing setting with live Hinted text, separate light and dark terminal themes that follow the system appearance, and live reload of imported and desktop themes, Omarchy included. Linux starts faster by reading only the fonts a launch names, new tabs no longer arrive labelled "Shell" for other Rex clients, and the Nix package gains ICU for complex-script interface text. Paste shortcuts now stay in a focused terminal find field, the active tab border stays opaque under translucency, a hidden toolbar's title strip fits a 640 pt window, and tab scroll arrows no longer flicker near the boundary.
