@@ -767,19 +767,18 @@ fn lay_out(ws: &mut Workspace, layout: &str) {
 /// arrows keep their place, and the window still has its space to drag.
 fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
     let note = &format!("{note} [{:?}]", rt.state.window_buttons);
-    for key in [
-        "toggle-sidebar",
-        "identity",
-        "commands",
-        "new-tab",
-        "settings",
-    ] {
+    for key in ["toggle-sidebar", "identity", "commands", "settings"] {
         assert_eq!(
             has(rt, key),
             !rt.state.settings.interface.hide_toolbar_buttons,
             "{note}: {key} follows Hide toolbar buttons"
         );
     }
+    assert_eq!(
+        has(rt, "new-tab"),
+        crate::app::toolbar::shows_new_tab(&rt.state),
+        "{note}: new-tab follows toolbar visibility"
+    );
     assert!(
         rt.state.multi_server_enabled() || !has(rt, "workspace-split"),
         "{note}: Split workspace is drawn only with multi-server workspaces"

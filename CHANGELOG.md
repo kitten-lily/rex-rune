@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Inline New tab and close buttons for vertical tabs in the sidebar ([#538](https://github.com/shuv1337/rex-rune/issues/538), [#539](https://github.com/shuv1337/rex-rune/issues/539)).** With the **Sidebar** tab position open, each connected session row now includes an inline **New tab** (`+`) button aligned with the **Sessions** and host header `+` buttons, opening a new tab in that session, and the top-right toolbar hides its `+` button while tabs are shown exclusively in the sidebar (keeping it in the toolbar with horizontal tabs, **Keep tabs in toolbar**, **By state**, multi-server workspaces, a collapsed sidebar, or a collapsed active host). Each vertical tab row on a connected host also adds an inline close (`×`) button at its trailing edge, visible on the active tab and revealed on hover for inactive tabs without layout shift (swapping in on hover over the trailing status word when a narrow 200 pt rail packs multiple program icons beside a status word), closing that tab directly through the normal close-confirmation and undo-close path without switching to it first. Thanks to William Feht ([@wmfeht](https://github.com/wmfeht)) for the requests.
+
 ### Changed
 
 - **Select all honours Copy on selection and Primary selection ([#529](https://github.com/shuv1337/rex-rune/issues/529)).** With **Copy on selection** or **Primary selection** on, **Select all** (`pane.select_all`, in the pane menu, Commands or a shortcut) now copies the selected screen and scrollback to the clipboard and/or the primary selection once the pane's frame arrives, under the same 8 MiB copy limit and active-window rules as a completed pointer selection. With both options off, **Select all** only selects text as before. Thanks to Nemo Feng ([@nemofq](https://github.com/nemofq)) for the report.
-
 ### Fixed
 
 - **Shortcuts on Escape now match server-normalized `esc` bindings ([#540](https://github.com/shuv1337/rex-rune/issues/540)).** Rex server's `client.keymap` normalizes `"escape"` to `"esc"` (for example, `shift+escape` becomes `shift+esc`), which Rex Rune previously rejected as an unknown key and dropped from matching. `Chord::parse` now accepts `esc` as a case-insensitive alias for `escape`, so server-returned Escape shortcuts resolve, display and trigger as expected. Thanks to [@bartoszmagier](https://github.com/bartoszmagier) for the report.

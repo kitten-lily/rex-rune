@@ -230,7 +230,7 @@ fn app_buttons(s: &Workspace, bar: El) -> El {
         CONTROL,
         |s, _| s.picker(false),
     ))
-    .child(toolbar::new_tab_button(s))
+    .children(toolbar::shows_new_tab(s).then(|| toolbar::new_tab_button(s)))
     .child(chrome_button(
         "settings",
         &SETTINGS,

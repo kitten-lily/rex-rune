@@ -81,6 +81,25 @@ pub(super) fn ordinary_tabs(s: &Workspace) -> bool {
     !s.slots.in_workspace() && (!s.sidebar_tabs() || s.settings.interface.keep_tabs_in_toolbar)
 }
 
+/// Whether the toolbar draws its own New tab (`+`) button. When vertical tabs are shown
+/// exclusively in the open sidebar (outside By state, which has no session rows, and outside a
+/// multi-server workspace, whose slots carry their own tab strips), each session row carries an
+/// inline `+` button adjacent to its tabs instead, unless the active host is collapsed in the
+/// sidebar and hides its session rows.
+pub(super) fn shows_new_tab(s: &Workspace) -> bool {
+    let active_host_collapsed = s
+        .settings
+        .hosts
+        .get(s.active)
+        .is_some_and(|host| host.collapsed);
+    !s.settings.interface.hide_toolbar_buttons
+        && (s.slots.in_workspace()
+            || !s.sidebar_tabs()
+            || s.by_state()
+            || s.settings.interface.keep_tabs_in_toolbar
+            || active_host_collapsed)
+}
+
 fn item_count(s: &Workspace) -> usize {
     let pins = s.shown_pins();
     let model = s.model();
@@ -114,6 +133,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
     let strip = super::toolbar_reveal::title_strip_alone(s);
     let toggle = !s.settings.interface.hide_toolbar_buttons;
     let buttons = toggle && !strip;
+    let app_buttons = 2 + usize::from(buttons && shows_new_tab(s));
     let unified = s.unified_title;
     let sequence = has_sequence(s);
     let download = super::downloads_view::chip_label(s).map(|chip| {
@@ -154,11 +174,9 @@ fn over(s: &Workspace, split: bool) -> f32 {
         Some(DRAG_SPACE),
         (split && (unified || !buttons)).then_some(if unified { 28. } else { 34. }),
         buttons.then_some(if unified {
-            28. * 3. + GAP * 2.
-        } else if split {
-            136.
+            28. * app_buttons as f32 + GAP * (app_buttons - 1) as f32
         } else {
-            102.
+            34. * (app_buttons + usize::from(split)) as f32
         }),
         divider.then_some(7.),
         merged.then_some(action_width(FULL_BUTTONS)),
@@ -1003,7 +1021,7 @@ pub fn toolbar(s: &Workspace, cx: &Cx<Workspace>) -> El {
                         ButtonTone::Plain,
                         |s, _| s.picker(false),
                     ))
-                    .child(new_tab_button(s))
+                    .children(shows_new_tab(s).then(|| new_tab_button(s)))
                     .child(bar_button(
                         "settings",
                         &SETTINGS,

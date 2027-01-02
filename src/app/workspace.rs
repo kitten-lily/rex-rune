@@ -306,6 +306,9 @@ pub struct Workspace {
     /// The Shortcuts row that is taking a new key.
     pub recorder: Option<super::recorder::Recorder>,
     pub sidebar_drag_start: Option<f32>,
+    /// The vertical sidebar tab row currently under the pointer, so its inline close button
+    /// is only mounted as an interactive target while revealed.
+    pub hovered_sidebar_tab: Option<(HostId, String, String)>,
     scratch: TextEdit,
     next_host: u64,
     pub settings_section: SettingsSection,
@@ -634,6 +637,7 @@ impl Workspace {
             shortcut_filter: TextEdit::new(""),
             recorder: None,
             sidebar_drag_start: None,
+            hovered_sidebar_tab: None,
             scratch: TextEdit::new(""),
             next_host: 0,
             settings_section: SettingsSection::default(),
@@ -2651,6 +2655,51 @@ impl Workspace {
         }
     }
 
+    /// Open a new tab in `session` on `host_id` from a sidebar session row's inline `+` button.
+    /// Acts on the active session via [`Self::new_tab_on_screen`] when that session is on screen
+    /// (including the focused slot in a multi-server workspace), and otherwise creates a tab in
+    /// that session without switching away from the active one or leaving copy mode.
+    pub(super) fn open_new_tab_for_session(&mut self, host_id: HostId, session: &str, tx: &mut Tx) {
+        let Some(index) = self.host_index(host_id) else {
+            return;
+        };
+        let (on_screen, from) = {
+            let model = &self.hosts[index].model;
+            if !model.connected || !model.sessions.iter().any(|s| s.session_id == session) {
+                return;
+            }
+            let on_screen = index == self.active && model.selected.as_deref() == Some(session);
+            let from = (!on_screen)
+                .then(|| {
+                    let slot_window = self.slots.in_workspace().then(|| {
+                        self.slots.leaves.iter().find_map(|slot| {
+                            (slot.host == host_id && slot.session.as_deref() == Some(session))
+                                .then_some(slot.window.as_deref())
+                                .flatten()
+                        })
+                    });
+                    model.views.get(session).and_then(|view| {
+                        let preferred = slot_window
+                            .flatten()
+                            .or_else(|| model.active_window_id(session));
+                        view.windows
+                            .iter()
+                            .find(|w| w.window_id.as_deref() == preferred)
+                            .or_else(|| view.windows.first())
+                            .and_then(|w| w.focused_block_id.clone())
+                    })
+                })
+                .flatten();
+            (on_screen, from)
+        };
+        self.clear_focus_history_walk();
+        if on_screen {
+            self.new_tab_on_screen(None, tx);
+            return;
+        }
+        self.open_new_tab(index, session, from.as_deref(), None);
+    }
+
     /// One new terminal for `host`: its default shell, with the declared theme unless the
     /// host refused themes.
     pub fn new_terminal(&mut self, host: usize) -> Value {
@@ -2970,6 +3019,7 @@ impl Workspace {
 
     pub fn set_tab_position(&mut self, position: TabPosition) {
         self.cancel_rearrange();
+        self.hovered_sidebar_tab = None;
         self.settings.set_tab_position(position);
         if position != TabPosition::Top {
             self.sidebar.set_open(true);
@@ -2981,6 +3031,7 @@ impl Workspace {
     pub fn toggle_sidebar(&mut self) {
         self.clear_focus_history_walk();
         self.cancel_rearrange();
+        self.hovered_sidebar_tab = None;
         self.sidebar.toggle();
         self.layout_sidebar();
         self.save_state();
